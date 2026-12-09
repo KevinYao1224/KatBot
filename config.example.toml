@@ -110,25 +110,37 @@ sleep_start_hour = 1
 sleep_end_hour = 8
 rest_maintenance_interval_sec = 600.0
 
-[homeostasis]
-# 自我统计与社交电量负反馈稳态控制器
+[energy]
+# Token 双池精力引擎、心情条、预期消耗 ROI 与开发者投喂配置（v1.3.0）
 enabled = true
-# 近 15 分钟发满 4 句起触发温和负反馈，发满 8 句进入高疲劳冷却
-soft_msgs_15m = 4
-hard_msgs_15m = 8
-soft_msgs_60m = 14
-# 近 30 分钟活跃时间占比基线 (12%) 与满负荷线 (35%)
-target_active_ratio_30m = 0.12
-max_active_ratio_30m = 0.35
-# 中/高疲劳时普通心跳至少需要多少条未读才唤醒（未达门槛 0 Token 跳过）
-mid_fatigue_min_unread = 3
-high_fatigue_min_unread = 6
-# 高疲劳时心跳间隔与 @ 冷却最高拉长倍率
-max_tick_multiplier = 2.5
-# 连续安静超过 45 分钟后略微上浮单次发言配额 (+1) 与步数 (+2)
-quiet_boost_minutes = 45.0
-quiet_quota_bonus = 1
-quiet_steps_bonus = 2
+# 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
+prompt_weight = 1.0
+cached_weight = 0.2
+completion_weight = 3.0
+# 小时滑动预算与当日基础预算（等效 Token；开发者投喂会直接叠加到当日预算上）
+hourly_effective_budget = 80000
+daily_effective_budget = 600000
+# 四级精力阈值：>=0.70 充沛 / 0.35-0.70 平稳 / 0.15-0.35 疲惫 / <0.15 告急休眠
+abundant_threshold = 0.70
+normal_threshold = 0.35
+tired_threshold = 0.15
+# 极简 15 分钟防刷屏刹车（与 Token 精力正交，仅限短时发言密度）
+chatter_soft_msgs_15m = 6
+chatter_hard_msgs_15m = 10
+# 心情条基线与自然回归半衰期（小时）
+mood_baseline = 50.0
+mood_half_life_hours = 4.0
+# 预期性价比 ROI 基准单轮能耗与探索加成权重
+roi_base_cost_tokens = 8000.0
+roi_prior_alpha = 1.5
+roi_prior_beta = 1.5
+roi_decay = 0.85
+roi_exploration_weight = 0.12
+# 开发者每投喂 1 万等效 Token 增加的心情值及单次上限
+feed_mood_per_10k = 1.5
+feed_mood_max_bonus = 12.0
+# 精力处于平稳段时后台记忆巩固的蓄水最小消息数
+consolidation_batch_min_msgs = 10
 
 [profiles]
 # 群成员个人印象档案 + 个体 @ 硬性概率忽略与负反馈稳态门控

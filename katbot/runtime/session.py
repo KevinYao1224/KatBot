@@ -92,7 +92,8 @@ class AgentSessionRunner:
             {"role": "user", "content": wake_obs},
         ]
 
-        # 由 BotState（身心稳态）统一裁定本轮预算（支持对话中主动切入 ACTIVE 时动态升级）
+        # 由 BotState（Token 双池精力 + 补课补偿）统一裁定本轮预算
+        session_tokens_before = self._state.get_today_effective_tokens(started_at)
         budget = self._state.begin_session(signal, started_at)
         ctx.is_admin_wake = signal.reason == WakeReason.ADMIN_MESSAGE
         ctx.session_active_mode = budget.is_active
@@ -225,7 +226,10 @@ class AgentSessionRunner:
             close_reason = "error"
         finally:
             ended_at = time.time()
-            # 1. 经由 BotState 同步落盘：社交电量遥测 + 短期交接截断 + 上一次唤醒行为记录
+            session_tokens_after = self._state.get_today_effective_tokens(ended_at)
+            session_eff_tokens = max(0.0, session_tokens_after - session_tokens_before)
+            trigger_uid = str((signal.meta or {}).get("sender_id") or "").strip() or None
+            # 1. 经由 BotState 同步落盘：防刷屏 + 心情条 + 预期性价比 ROI + 短期交接 + 上次唤醒行为
             handoff, last_wake = self._state.finish_session(
                 session_id=session_id,
                 signal=signal,
@@ -236,6 +240,8 @@ class AgentSessionRunner:
                 focus_chat_id=ctx.focus_chat_id,
                 sent_messages=ctx.sent_messages,
                 close_payload=ctx.close_payload,
+                visited_chat_ids=list(ctx.visited_chat_ids),
+                session_effective_tokens=session_eff_tokens,
             )
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint
@@ -250,6 +256,8 @@ class AgentSessionRunner:
                     observed_spans=list(ctx.observed_spans),
                     sent_messages=list(ctx.sent_messages),
                     short_term_memo=handoff.short_term_memo,
+                    trigger_user_id=trigger_uid,
+                    focus_chat_id=focus_chat_id,
                 )
             )
             self._trace(

@@ -43,6 +43,7 @@ class ToolExecutionContext:
     started_at: float = field(default_factory=time.time)
     focus_chat_id: str | None = None
     focus_chat_type: str | None = None
+    visited_chat_ids: list[str] = field(default_factory=list)
     viewports: dict[str, ChatViewport] = field(default_factory=dict)
     observed_spans: list[ObservedSpan] = field(default_factory=list)
     active_dynamic_tools: set[str] = field(default_factory=set)

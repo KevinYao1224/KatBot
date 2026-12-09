@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+UsageCallback = Callable[[str, str, int, int, int, int], None]
 
 
 @dataclass(slots=True)
@@ -32,7 +35,27 @@ class LLMResponse:
 
 
 class BaseLLMClient(ABC):
-    """多模型路由网关基类（role 支持 'main' / 'skim' / 'memory'）。"""
+    """多模型路由网关基类（role 支持 'main' / 'skim' / 'memory' / 'embedding'）。"""
+
+    _on_usage: UsageCallback | None = None
+
+    def set_on_usage(self, callback: UsageCallback | None) -> None:
+        """注册轻量 Token 用量回调：(role, model, prompt, cached, completion, reasoning)。"""
+        self._on_usage = callback
+
+    def _emit_usage(
+        self,
+        *,
+        role: str,
+        model: str,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
+    ) -> None:
+        cb = getattr(self, "_on_usage", None)
+        if cb is not None and (prompt_tokens > 0 or completion_tokens > 0):
+            cb(role, model, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens)
 
     @abstractmethod
     async def chat(

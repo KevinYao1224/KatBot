@@ -381,6 +381,39 @@
       font-size: 13px;
     }
     .scroll-box { max-height: 68vh; overflow-y: auto; padding-right: 4px; }
+    .chart-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 4px;
+      height: 86px;
+      padding: 8px 4px 2px;
+      background: rgba(11, 16, 27, 0.55);
+      border: 1px solid rgba(36, 50, 74, 0.7);
+      border-radius: 8px;
+    }
+    .chart-col {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      height: 100%;
+      justify-content: flex-end;
+    }
+    .chart-bar {
+      width: 100%;
+      min-height: 2px;
+      border-radius: 3px 3px 0 0;
+      background: linear-gradient(180deg, var(--accent), #2563eb);
+    }
+    .feed-toast {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      display: none;
+    }
+    .feed-toast.ok { display: block; background: var(--green-soft); color: var(--green); border: 1px solid rgba(52,211,153,0.3); }
+    .feed-toast.err { display: block; background: var(--red-soft); color: var(--red); border: 1px solid rgba(248,113,113,0.3); }
   </style>
 </head>
 <body>
@@ -417,10 +450,39 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-title">
-            <span>拟人身心状态（节律 + 社交电量稳态）</span>
+            <span>拟人身心状态（Token 双池精力 + 节律 + 心情）</span>
             <span id="ov-psyche-badge" class="badge b-blue"></span>
           </div>
           <div id="ov-psyche-body"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>开发者投喂 Token（即时提升今日额度 + 心情 + 下次醒来通知）</span>
+            <span id="ov-feed-pending-badge" class="badge b-muted">0 待感知</span>
+          </div>
+          <div class="search-bar" style="margin-bottom:8px">
+            <button class="btn" data-feed-preset="20000">+20k</button>
+            <button class="btn" data-feed-preset="50000">+50k</button>
+            <button class="btn" data-feed-preset="100000">+100k</button>
+            <input type="number" id="feed-amount" value="50000" min="1000" max="10000000" step="10000" style="width:120px" />
+          </div>
+          <div class="search-bar" style="margin-bottom:8px">
+            <input type="text" id="feed-note" class="grow" placeholder="可选留言（如：今天接梗不错，加个鸡腿！）" />
+            <button class="btn btn-primary" id="btn-feed-submit">投喂 Token</button>
+          </div>
+          <div id="feed-toast" class="feed-toast"></div>
+          <div id="ov-feeds-list" style="margin-top:10px"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>今日 Token 账本与 24 小时消耗趋势</span>
+            <span id="ov-cache-badge" class="badge b-green">Cache -</span>
+          </div>
+          <div id="ov-token-ledger"></div>
         </div>
 
         <div class="card">
@@ -450,22 +512,12 @@
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-title">
-            <span>近 2 小时 Session 运行记录</span>
-            <span class="muted" style="font-size:12px">Homeostasis 滑动窗口</span>
-          </div>
-          <div id="ov-recent-sessions"></div>
+      <div class="card">
+        <div class="card-title">
+          <span>运行配置与技能概览（只读脱敏）</span>
+          <span id="ov-pack-badge" class="badge b-muted"></span>
         </div>
-
-        <div class="card">
-          <div class="card-title">
-            <span>运行配置与技能概览（只读脱敏）</span>
-            <span id="ov-pack-badge" class="badge b-muted"></span>
-          </div>
-          <div id="ov-system-meta"></div>
-        </div>
+        <div id="ov-system-meta"></div>
       </div>
     </section>
 
@@ -645,8 +697,10 @@
       state.overview = data;
       const now = data.now;
       const r = data.psyche.rhythm;
-      const h = data.psyche.homeostasis;
+      const e = data.psyche.energy;
+      const mood = data.psyche.mood;
       const counts = data.counts;
+      const tok = data.token_usage.today;
 
       $('hdr-version').textContent = `v${data.meta.version}`;
       $('hdr-meta').textContent = `${data.meta.bot_name} · 运行 ${fmtDur(data.meta.uptime_sec)} · 更新于 ${fmtTime(now)}`;
@@ -672,48 +726,91 @@
         lBadge.textContent = '单意识锁空闲';
       }
 
+      const moodColor = mood.score >= 65 ? 'var(--green)' : (mood.score >= 40 ? 'var(--accent)' : (mood.score >= 20 ? 'var(--amber)' : 'var(--red)'));
+
       // Top KPIs
       $('kpi-row').innerHTML = `
         <div class="card">
-          <div class="kpi-label">精力值 / 社交电量</div>
-          <div class="kpi-value" style="color:${energyColor(h.energy_pct)}">${h.energy_pct}%</div>
-          <div class="bar-track"><div class="bar-fill" style="width:${h.energy_pct}%;background:${energyColor(h.energy_pct)}"></div></div>
-          <div class="kpi-sub">fatigue = <span class="mono">${h.fatigue >= 0 ? '+' : ''}${h.fatigue}</span> · 静默 ${h.quiet_minutes >= 900 ? '刚上线' : h.quiet_minutes + ' min'}</div>
+          <div class="kpi-label">Token 双池精力（${esc(e.tier)}）</div>
+          <div class="kpi-value" style="color:${energyColor(e.energy_pct)}">${e.energy_pct}%</div>
+          <div class="bar-track" title="小时池 ${e.hour_energy_pct}%"><div class="bar-fill" style="width:${e.hour_energy_pct}%;background:${energyColor(e.hour_energy_pct)}"></div></div>
+          <div class="kpi-sub">小时池 <span class="mono">${e.hour_energy_pct}%</span> (${Math.round(e.used_60m).toLocaleString()}/${e.hourly_budget.toLocaleString()})</div>
+          <div class="bar-track" style="height:6px;margin:5px 0" title="今日池 ${e.day_energy_pct}%"><div class="bar-fill" style="width:${e.day_energy_pct}%;background:${energyColor(e.day_energy_pct)}"></div></div>
+          <div class="kpi-sub">今日池 <span class="mono">${e.day_energy_pct}%</span> · 剩余 <span class="mono">${Math.round(e.remaining_today).toLocaleString()}</span>${e.fed_today > 0 ? ` (含投喂 +${e.fed_today.toLocaleString()})` : ''}</div>
         </div>
         <div class="card">
-          <div class="kpi-label">近期发言与活跃占比</div>
-          <div class="kpi-value">${h.msgs_15m} <span style="font-size:14px;color:var(--muted)">/ 15m</span></div>
-          <div class="kpi-sub">60m 发言 <span class="mono">${h.msgs_60m}</span> 句 · 30m 活跃占比 <span class="mono">${(h.active_ratio_30m * 100).toFixed(1)}%</span></div>
-          <div class="kpi-sub" style="margin-top:4px">非活跃配额 <span class="mono">${h.effective_max_messages_rest}</span> 句 · 活跃配额 <span class="mono">${h.effective_max_messages_active}</span> 句</div>
+          <div class="kpi-label">连续心情条（自然回归基线 50）</div>
+          <div class="kpi-value" style="color:${moodColor}">${mood.score} <span style="font-size:14px;color:var(--muted)">/ 100 · ${esc(mood.label)}</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${mood.score}%;background:${moodColor}"></div></div>
+          <div class="kpi-sub">最近反馈: <span class="mono">${esc(mood.last_vibe)}</span> · 更新 ${fmtRel(mood.updated_at, now)}</div>
+          <div class="kpi-sub" style="margin-top:4px">15m 防刷屏: <span class="mono">${e.msgs_15m}</span> 句 ${e.chatter_throttled ? '<span class="badge b-amber">略克制</span>' : ''}</div>
         </div>
         <div class="card">
-          <div class="kpi-label">长期记忆与人物档案</div>
+          <div class="kpi-label">今日等效 Token 与 KV Cache</div>
+          <div class="kpi-value">${Math.round(tok.effective_tokens).toLocaleString()} <span style="font-size:13px;color:var(--muted)">eff</span></div>
+          <div class="kpi-sub">调用 <span class="mono">${tok.calls}</span> 次 · Cache 命中率 <span class="mono" style="color:var(--green)">${(tok.cache_hit_rate * 100).toFixed(1)}%</span></div>
+          <div class="kpi-sub" style="margin-top:4px">入 <span class="mono">${tok.prompt_tokens.toLocaleString()}</span> (缓存 ${tok.cached_tokens.toLocaleString()}) · 出 <span class="mono">${tok.completion_tokens.toLocaleString()}</span></div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">记忆 · 用户 · 消息库</div>
           <div class="kpi-value">${counts.memories} <span style="font-size:14px;color:var(--muted)">条记忆</span></div>
-          <div class="kpi-sub">认识的用户 <span class="mono">${counts.user_profiles}</span> 人 · 待办计划 <span class="mono">${data.plans.pending.length}</span> 条</div>
-          <div class="kpi-sub" style="margin-top:4px">Embedding: <span class="mono">${esc(data.meta.models.embedding)}</span></div>
-        </div>
-        <div class="card">
-          <div class="kpi-label">消息蓄水池与会话</div>
-          <div class="kpi-value">${counts.messages} <span style="font-size:14px;color:var(--muted)">条消息</span></div>
-          <div class="kpi-sub">会话数 <span class="mono">${counts.chats}</span> · 速览缓存 <span class="mono">${counts.skim_cache}</span> 条</div>
-          <div class="kpi-sub" style="margin-top:4px">当前 @ 全局冷却 <span class="mono">${data.runtime.current_at_cooldown_sec}s</span></div>
+          <div class="kpi-sub">用户 <span class="mono">${counts.user_profiles}</span> 人 · 会话 <span class="mono">${counts.chats}</span> · 消息 <span class="mono">${counts.messages}</span></div>
+          <div class="kpi-sub" style="margin-top:4px">当前 @ 冷却 <span class="mono">${data.runtime.current_at_cooldown_sec}s</span> · 巩固模式 <span class="mono">${esc(e.consolidation_mode)}</span></div>
         </div>
       `;
 
       // Psyche detail
-      $('ov-psyche-badge').textContent = r.state.toUpperCase();
+      $('ov-psyche-badge').textContent = `${r.state.toUpperCase()} · ${e.tier.toUpperCase()}`;
       $('ov-psyche-body').innerHTML = `
-        <div style="margin-bottom:10px;color:#cbd8ee">${esc(h.state_label)}</div>
+        <div style="margin-bottom:10px;color:#cbd8ee">${esc(e.state_label)}</div>
         <div class="kv-grid">
           <div class="kv"><div class="k">生物节律</div><div class="v">${esc(r.state_label)}</div></div>
-          <div class="kv"><div class="k">是否深夜睡眠时段</div><div class="v">${r.is_sleep_hour ? '是 (' + data.meta.rhythm_cfg.sleep_start_hour + ':00-' + data.meta.rhythm_cfg.sleep_end_hour + ':00)' : '否'}</div></div>
+          <div class="kv"><div class="k">活跃允许 / 速览模型 / 记忆巩固</div><div class="v">${e.allow_active ? '允许ACTIVE' : '禁ACTIVE'} · ${e.allow_skim_llm ? '可速览' : '仅缓存'} · ${esc(e.consolidation_mode)}</div></div>
           <div class="kv"><div class="k">活跃已持续 / 上限</div><div class="v">${fmtDur(r.active_elapsed_sec)} / ${fmtDur(data.meta.rhythm_cfg.active_max_duration_sec)}</div></div>
-          <div class="kv"><div class="k">距上次互动 / 空闲衰减</div><div class="v">${r.idle_sec != null ? fmtDur(r.idle_sec) : '-'} / ${fmtDur(data.meta.rhythm_cfg.active_idle_decay_sec)}</div></div>
           <div class="kv"><div class="k">ACTIVE 心跳 / 短歇(active_soon)</div><div class="v">${data.meta.rhythm_cfg.active_tick_min_sec}-${data.meta.rhythm_cfg.active_tick_max_sec}s / ${data.meta.rhythm_cfg.active_brief_rest_min_sec}-${data.meta.rhythm_cfg.active_brief_rest_max_sec}s</div></div>
-          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃)</div><div class="v">${h.min_unread_to_wake_rest} 条 / ${h.min_unread_to_wake_active} 条</div></div>
-          <div class="kv"><div class="k">单轮发言配额 (休息 / 活跃)</div><div class="v">${h.effective_max_messages_rest} 句 / ${h.effective_max_messages_active} 句</div></div>
-          <div class="kv"><div class="k">步数上限 (休息 / 活跃) & 倍率</div><div class="v">${h.effective_max_steps_rest} / ${h.effective_max_steps_active} · tick×${h.tick_multiplier}</div></div>
+          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃)</div><div class="v">${e.min_unread_to_wake_rest >= 9999 ? '冻结(告急)' : e.min_unread_to_wake_rest + ' 条'} / ${e.min_unread_to_wake_active} 条</div></div>
+          <div class="kv"><div class="k">单轮发言配额 (休息 / 活跃)</div><div class="v">${e.effective_max_messages_rest} 句 / ${e.effective_max_messages_active} 句</div></div>
+          <div class="kv"><div class="k">步数上限 (休息 / 活跃) & 倍率</div><div class="v">${e.effective_max_steps_rest} / ${e.effective_max_steps_active} · tick×${e.tick_multiplier}</div></div>
+          <div class="kv"><div class="k">@ 精力系数 F_energy / 冷却倍率</div><div class="v">×${e.at_energy_multiplier} / ×${e.at_cooldown_multiplier}</div></div>
         </div>
+      `;
+
+      // Feeds panel
+      const pendFeeds = (data.feeds && data.feeds.pending) || [];
+      const recFeeds = (data.feeds && data.feeds.recent) || [];
+      $('ov-feed-pending-badge').className = pendFeeds.length ? 'badge b-green' : 'badge b-muted';
+      $('ov-feed-pending-badge').textContent = pendFeeds.length ? `${pendFeeds.length} 条待下次醒来感知` : '无待感知投喂';
+      $('ov-feeds-list').innerHTML = recFeeds.length
+        ? recFeeds.slice(0, 6).map((f) => `
+            <div class="tail-item ${!f.consumed_at ? 'unread' : ''}">
+              <div class="row">
+                <span><strong>+${Number(f.amount).toLocaleString()}</strong> Token <span class="badge b-purple">+${f.mood_bonus} 心情</span></span>
+                <span class="badge ${!f.consumed_at ? 'b-amber' : 'b-muted'}">${!f.consumed_at ? '待醒来看到' : '已感知'} · ${esc(f.source)}</span>
+              </div>
+              <div class="muted" style="font-size:12px;margin-top:2px">${esc(f.note || '(无附言)')} · ${fmtRel(f.created_at, now)}</div>
+            </div>
+          `).join('')
+        : '<div class="empty" style="padding:10px">暂无投喂记录（也可用命令行 katbot feed 50000 -m "加鸡腿"）</div>';
+
+      // Token ledger + 24h bar chart
+      $('ov-cache-badge').textContent = `Cache ${(tok.cache_hit_rate * 100).toFixed(1)}%`;
+      const buckets = data.token_usage.hourly_24h || [];
+      const maxB = Math.max(1, ...buckets.map((b) => b.effective_tokens || 0));
+      const barsHtml = buckets.map((b) => {
+        const hPct = Math.max(3, Math.round(((b.effective_tokens || 0) / maxB) * 100));
+        const hr = new Date(b.bucket_ts * 1000).getHours();
+        return `<div class="chart-col" title="${hr}:00 · ${Math.round(b.effective_tokens).toLocaleString()} eff (${b.calls}次)"><div class="chart-bar" style="height:${hPct}%"></div></div>`;
+      }).join('');
+      const roles = Object.entries(tok.by_role || {});
+      const roleTable = roles.length
+        ? `<table style="margin-top:10px"><thead><tr><th>角色</th><th>调用</th><th>输入 (缓存)</th><th>输出</th><th>等效 Token</th></tr></thead><tbody>${
+            roles.map(([rk, rv]) => `<tr><td class="mono">${esc(rk)}</td><td class="mono">${rv.calls}</td><td class="mono">${rv.prompt_tokens.toLocaleString()} (${rv.cached_tokens.toLocaleString()})</td><td class="mono">${rv.completion_tokens.toLocaleString()}</td><td class="mono"><strong>${Math.round(rv.effective_tokens).toLocaleString()}</strong></td></tr>`).join('')
+          }</tbody></table>`
+        : '<div class="empty" style="padding:10px">今日暂无 LLM 调用记录</div>';
+      $('ov-token-ledger').innerHTML = `
+        <div class="kpi-label" style="margin-bottom:5px">近 24 小时逐小时等效 Token 消耗</div>
+        <div class="chart-bars">${barsHtml}</div>
+        ${roleTable}
       `;
 
       // Last Wake
@@ -787,27 +884,6 @@
         `).join('');
       }
       $('ov-plans').innerHTML = plansHtml;
-
-      // Recent sessions
-      const sess = h.recent_sessions || [];
-      if (sess.length) {
-        $('ov-recent-sessions').innerHTML = `
-          <table>
-            <thead><tr><th>结束时间</th><th>时长</th><th>发言数</th></tr></thead>
-            <tbody>
-              ${sess.map((s) => `
-                <tr>
-                  <td class="mono">${fmtTime(s.end)} <span class="muted">(${fmtRel(s.end, now)})</span></td>
-                  <td class="mono">${fmtDur(Math.max(0, s.end - s.start))}</td>
-                  <td class="mono">${Math.round(s.sent)} 句</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        `;
-      } else {
-        $('ov-recent-sessions').innerHTML = '<div class="empty">近 2 小时内暂无 Session 运行记录</div>';
-      }
 
       // System meta
       $('ov-pack-badge').textContent = `Pack: ${data.meta.prompt_pack}`;
@@ -995,8 +1071,8 @@
         const formulaHtml = g.exempt
           ? `<div class="formula-box">特殊豁免对象（开发者/特别私聊）→ P_accept = 100% | 忽略概率 = 0%</div>`
           : `<div class="formula-box">
-              P_accept = clip(P0 × F_rate × F_spam × exp(β·affinity), P_min, P_max)<br/>
-              = clip(${g.base_prob} × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong>)
+              P_accept = clip(P0 × F_rate × F_spam × exp(β·aff) × F_energy × F_roi, P_min, P_max)<br/>
+              = clip(${g.base_prob} × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong> × <strong>${g.energy_factor}</strong> × <strong>${g.roi_factor}</strong>)
               = <strong style="color:var(--green)">${(g.accept_prob * 100).toFixed(1)}%</strong>
               （当前 @ 忽略概率 <strong style="color:var(--red)">${(g.ignore_prob * 100).toFixed(1)}%</strong>）
             </div>`;
@@ -1029,6 +1105,8 @@
             <div class="kv"><div class="k">F_spam 连刷惩罚 (15m 总@尝试)</div><div class="v">${g.spam_factor} (${g.attempts_15m} 次)</div></div>
             <div class="kv"><div class="k">好感修正倍数 exp(β·affinity)</div><div class="v">×${g.affinity_mult}</div></div>
             <div class="kv"><div class="k">近 60 分钟正常发言条数（对数加成）</div><div class="v">${g.normal_msgs_60m} 条</div></div>
+            <div class="kv"><div class="k">全局精力缩放 F_energy / ROI 修正 F_roi</div><div class="v">×${g.energy_factor} / ×${g.roi_factor}</div></div>
+            <div class="kv"><div class="k">预期心情概率 P(joy|u) / 单轮预期能耗 / ROI</div><div class="v">${(g.p_joy * 100).toFixed(1)}% / ${Math.round(g.expected_cost_tokens).toLocaleString()} / ${g.roi}</div></div>
           </div>
 
           <div class="grid-2" style="margin-bottom:12px">
@@ -1087,9 +1165,10 @@
               <span>游标 #${c.last_read_seq} / #${c.latest_seq}</span>
             </div>
             <div class="row muted" style="font-size:11.5px;margin-top:3px">
-              <span>总消息 ${c.total_messages} · 速览缓存 ${c.skim_count}</span>
-              <span>活跃于 ${fmtRel(c.last_active_at)}</span>
+              <span>总消息 ${c.total_messages} · 速览 ${c.skim_count}</span>
+              <span>${c.roi ? `P(joy)=${Math.round(c.roi.p_joy * 100)}% · ROI=${c.roi.roi} · 优先分=${c.roi.priority_score}` : ''}</span>
             </div>
+            ${c.roi && c.roi.vibe_tag ? `<div style="margin-top:3px"><span class="badge b-purple">${esc(c.roi.vibe_tag)}</span> <span class="muted mono" style="font-size:11px">预期能耗 ${Math.round(c.roi.expected_cost_tokens).toLocaleString()}</span></div>` : ''}
           </div>
         `;
       }).join('');
@@ -1218,6 +1297,36 @@
     $('user-filter').oninput = renderUsersList;
     $('trace-filter').onchange = renderTraces;
     $('btn-trace-reload').onclick = loadTraces;
+
+    document.querySelectorAll('[data-feed-preset]').forEach((btn) => {
+      btn.onclick = () => { $('feed-amount').value = btn.dataset.feedPreset; };
+    });
+    $('btn-feed-submit').onclick = async () => {
+      const amount = parseInt($('feed-amount').value || '0', 10);
+      const note = ($('feed-note').value || '').trim();
+      const toast = $('feed-toast');
+      if (!amount || amount <= 0) {
+        toast.className = 'feed-toast err';
+        toast.textContent = '请输入大于 0 的等效 Token 数量。';
+        return;
+      }
+      try {
+        const resp = await fetch('/api/feed', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount, note }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        toast.className = 'feed-toast ok';
+        toast.textContent = `投喂成功！+${amount.toLocaleString()} 等效 Token，心情 +${data.feed.mood_bonus}（当前 ${data.mood.score}/100），Bot 下次醒来会看到。`;
+        $('feed-note').value = '';
+        await refreshActiveTab();
+      } catch (e) {
+        toast.className = 'feed-toast err';
+        toast.textContent = `投喂失败：${e.message}`;
+      }
+    };
 
     refreshActiveTab();
     setupTimer();

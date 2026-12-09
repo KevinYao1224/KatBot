@@ -26,7 +26,7 @@ from ..store.models import UserProfile
 
 @dataclass(slots=True)
 class AtGateEvaluation:
-    """单次普通群友 @ 的个体概率门控与交流频率评估结果（含全部惩罚因子拆解）。"""
+    """单次普通群友 @ 的个体概率门控与交流频率评估结果（含全部惩罚与 ROI/精力因子拆解）。"""
 
     user_id: str
     exempt: bool  # True 表示开发者或特殊用户，100% 豁免（忽略概率=0）
@@ -41,6 +41,11 @@ class AtGateEvaluation:
     rate_factor: float = 1.0  # F_rate(u): 近 60m 成功 @ 频率负反馈惩罚因子
     spam_factor: float = 1.0  # F_spam(u): 近 15m 刷 @ 惩罚因子
     affinity_mult: float = 1.0  # exp(beta * affinity): 好感度指数修正倍数
+    energy_factor: float = 1.0  # F_energy: 当前全局 Token 精力缩放因子 (1.0 / 0.6 / 0.0)
+    roi_factor: float = 1.0  # F_roi(u): 该用户历史心情收益/能耗性价比修正因子
+    p_joy: float = 0.5  # 该用户历史触发心情增加的条件概率
+    expected_cost_tokens: float = 8000.0  # 响应该用户 @ 的预期等效 Token 消耗
+    roi: float = 0.5  # 相对性价比比值
 
 
 class PeopleStateManager:
@@ -239,8 +244,18 @@ class PeopleStateManager:
             prof,
         )
 
-    def evaluate_at_gate(self, user_id: str, now: float | None = None) -> AtGateEvaluation:
-        """计算某用户此刻 @Bot 的接受概率与忽略概率（不产生副作用）。"""
+    def evaluate_at_gate(
+        self,
+        user_id: str,
+        now: float | None = None,
+        *,
+        energy_factor: float = 1.0,
+        roi_factor: float = 1.0,
+        p_joy: float = 0.5,
+        expected_cost_tokens: float = 8000.0,
+        roi: float = 0.5,
+    ) -> AtGateEvaluation:
+        """计算某用户此刻 @Bot 的接受概率与忽略概率（支持融合全局精力与预期 ROI 性价比因子）。"""
         uid = str(user_id)
         ts = now if now is not None else time.time()
 
@@ -261,6 +276,11 @@ class PeopleStateManager:
                 rate_factor=1.0,
                 spam_factor=1.0,
                 affinity_mult=1.0,
+                energy_factor=1.0,
+                roi_factor=1.0,
+                p_joy=p_joy,
+                expected_cost_tokens=expected_cost_tokens,
+                roi=roi,
             )
 
         prof = self._get_or_create(uid)
@@ -277,12 +297,25 @@ class PeopleStateManager:
         spam_factor = 1.0 / (1.0 + 0.5 * max(0, attempts_15m - 2))
         affinity = max(-1.0, min(1.0, prof.affinity))
         affinity_mult = math.exp(self._cfg.affinity_weight * affinity)
+        e_fac = max(0.0, float(energy_factor))
+        r_fac = max(0.25, float(roi_factor))
 
-        raw_prob = self._cfg.base_at_accept_prob * rate_factor * spam_factor * affinity_mult
-        accept_prob = max(
-            self._cfg.min_at_accept_prob,
-            min(self._cfg.max_at_accept_prob, raw_prob),
-        )
+        if e_fac <= 0.0:
+            # 电量告急（<15%）：直接冻结普通群友 @（0 Token 保电）
+            accept_prob = 0.0
+        else:
+            raw_prob = (
+                self._cfg.base_at_accept_prob
+                * rate_factor
+                * spam_factor
+                * affinity_mult
+                * e_fac
+                * r_fac
+            )
+            accept_prob = max(
+                self._cfg.min_at_accept_prob,
+                min(self._cfg.max_at_accept_prob, raw_prob),
+            )
         return AtGateEvaluation(
             user_id=uid,
             exempt=False,
@@ -297,6 +330,11 @@ class PeopleStateManager:
             rate_factor=round(rate_factor, 4),
             spam_factor=round(spam_factor, 4),
             affinity_mult=round(affinity_mult, 4),
+            energy_factor=round(e_fac, 4),
+            roi_factor=round(r_fac, 4),
+            p_joy=round(p_joy, 4),
+            expected_cost_tokens=round(expected_cost_tokens, 1),
+            roi=round(roi, 4),
         )
 
     def roll_at_acceptance(
@@ -305,10 +343,23 @@ class PeopleStateManager:
         *,
         now: float | None = None,
         rng_value: float | None = None,
+        energy_factor: float = 1.0,
+        roi_factor: float = 1.0,
+        p_joy: float = 0.5,
+        expected_cost_tokens: float = 8000.0,
+        roi: float = 0.5,
     ) -> tuple[bool, AtGateEvaluation]:
         """登记一次 @ 尝试并按个体概率门控决定是否接受唤醒。"""
         ts = now if now is not None else time.time()
-        ev = self.evaluate_at_gate(user_id, ts)
+        ev = self.evaluate_at_gate(
+            user_id,
+            ts,
+            energy_factor=energy_factor,
+            roi_factor=roi_factor,
+            p_joy=p_joy,
+            expected_cost_tokens=expected_cost_tokens,
+            roi=roi,
+        )
         if ev.exempt:
             return True, ev
 

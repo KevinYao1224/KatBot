@@ -1,18 +1,20 @@
 """KatBot 统一状态门面（BotState）。
 
-将机器人的 6 大核心状态域收口到单一独立模块，供调度器（CognitiveScheduler）、
-Wake 上下文编排器（WakeContextBuilder）、对话执行器（AgentSessionRunner）以及
-ToolBroker 统一访问，彻底消除状态读写在各层散落的问题：
+将机器人的全部内部状态收口到单一独立模块，供调度器（CognitiveScheduler）、
+Wake 上下文编排器（WakeContextBuilder）、对话执行器（AgentSessionRunner）、
+WebUI 与 ToolBroker 统一访问：
 
 1. `short_term`（短期记忆截断 + 上一次唤醒行为）：Handoff 备忘、最后 5-10 句原文尾巴、LastWakeRecord；
 2. `plans`（计划干的事情）：自主待办计划栈与到点巡检；
 3. `long_term`（长期记忆库）：FTS5 + Embedding 混合检索、随机联想、所见即所记巩固与遗忘归档；
-4. `people`（人物相关印象）：首次硬编码唯一称呼、改名追踪、个人印象、交流频率统计与 @ 回复意愿门控；
-5. `psyche`（拟人身心状态）：生物节律状态机（ACTIVE/RESTING/SLEEPING）+ 社交电量负反馈稳态。
+4. `people`（人物相关印象）：首次硬编码唯一称呼、改名追踪、个人印象、交流频率与融合精力/ROI 的 @ 意愿门控；
+5. `psyche`（拟人身心状态）：生物节律 + Token 双池精力引擎 + 极简防刷屏刹车 + 心情条 + 开发者投喂 Token；
+6. `roi`（预期消耗与心情收益性价比）：统计每个用户与每个群的心情条件概率与能耗比，驱动 @ 意愿、心跳预判与红点选群排序。
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -27,6 +29,7 @@ from ..store.models import (
     Message,
     PlanItem,
     SessionClosedEvent,
+    UnreadSummary,
     UserProfile,
     WakeReason,
     WakeSignal,
@@ -34,7 +37,8 @@ from ..store.models import (
 from .long_term import LongTermMemoryState
 from .people import AtGateEvaluation, PeopleStateManager
 from .plans import PlanStateManager
-from .psyche import PsycheSnapshot, PsycheStateManager, RhythmState
+from .psyche import PsycheSnapshot, PsycheStateManager, RhythmState, local_day_key
+from .roi import ROIEvaluation, ROIStateManager
 from .short_term import ShortTermStateManager
 from .tools import register_state_tools
 
@@ -42,10 +46,12 @@ if TYPE_CHECKING:
     from ..prompts.manager import PromptManager
     from ..tools.registry import ToolBroker
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(slots=True)
 class SessionBudget:
-    """由 BotState（身心稳态）在 Session 启动或切入 ACTIVE 时统一裁定的本轮执行预算。"""
+    """由 BotState（身心稳态 + 未读/唤醒间隔补偿）统一裁定的本轮执行预算。"""
 
     max_messages: int
     max_steps: int
@@ -57,18 +63,20 @@ class SessionBudget:
 
 @dataclass(slots=True)
 class WakeStateSnapshot:
-    """一次唤醒瞬间所需的全部内部状态快照（供 WakeContextBuilder 渲染，无需直接碰各子表）。"""
+    """一次唤醒瞬间所需的全部内部状态快照（供 WakeContextBuilder 渲染）。"""
 
     psyche: PsycheSnapshot
     handoff: HandoffState
     last_wake: LastWakeRecord | None
     pending_plans: list[PlanItem]
     serendipity_sparks: list[MemoryItem]
+    pending_feeds: list[dict[str, Any]]
 
     rhythm_line: str
     handoff_section: str
     plans_section: str
     serendipity_section: str
+    feeds_section: str
 
 
 class BotState:
@@ -85,7 +93,6 @@ class BotState:
         self._cfg = cfg
         self._db = db
 
-        # 组装 6 大状态域（short_term 同时承载 [1] 短期截断 与 [2] 上次唤醒行为）
         self.people = PeopleStateManager(db, cfg.profiles, cfg.bot)
         self.short_term = ShortTermStateManager(
             db, cfg.horizon, bot_cfg=cfg.bot, people=self.people
@@ -101,15 +108,55 @@ class BotState:
             people=self.people,
             short_term=self.short_term,
         )
-        self.psyche = PsycheStateManager(db, cfg.rhythm, cfg.homeostasis, cfg.session)
+        self.psyche = PsycheStateManager(
+            db, cfg.rhythm, cfg.energy, cfg.session, homeostasis_cfg=cfg.homeostasis
+        )
+        self.roi = ROIStateManager(db, cfg.energy)
+
+        # 将全部 LLM / Embedding 真实 Token 消耗自动记账到 TokenEnergyEngine
+        llm.set_on_usage(self._on_llm_usage)
+
+    def _on_llm_usage(
+        self,
+        role: str,
+        model: str,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        reasoning_tokens: int,
+    ) -> None:
+        try:
+            self.psyche.record_llm_usage(
+                role=role,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+            )
+        except Exception:
+            logger.exception("记录 Token 用量异常（已忽略）")
 
     # ------------------------------------------------------------------
     # 工具注册入口：统一向 ToolBroker 暴露状态类 Tool
     # ------------------------------------------------------------------
 
     def register_tools(self, broker: ToolBroker) -> None:
-        """向 ToolBroker 注册所有状态读写 Tool（含隐藏按需工具 rename_person）。"""
         register_state_tools(broker, self)
+
+    # ------------------------------------------------------------------
+    # 开发者投喂 Token 接口（WebUI / CLI 共享，无需重启热生效）
+    # ------------------------------------------------------------------
+
+    def feed_tokens(
+        self,
+        amount: int,
+        *,
+        note: str = "",
+        source: str = "cli",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.psyche.feed_tokens(amount, note=note, source=source, now=now)
 
     # ------------------------------------------------------------------
     # 面向 Plane 1 入站层与聊天工具的统一接口
@@ -124,7 +171,6 @@ class BotState:
         raw_nickname: str = "",
         is_admin: bool = False,
     ) -> UserProfile | None:
-        """收到消息时 0-Token 硬编码首次起名并同步最新名片/别名。"""
         return self.people.observe_sender(
             user_id,
             nickname,
@@ -150,6 +196,25 @@ class BotState:
     def format_speaker_briefs(self, sender_ids: list[str]) -> str:
         return self.people.format_briefs_for_speakers(sender_ids)
 
+    def evaluate_at_gate(
+        self,
+        user_id: str,
+        now: float | None = None,
+    ) -> AtGateEvaluation:
+        """统一评估某用户此刻 @Bot 的接受概率（自动融合当前全局 Token 精力与该用户 ROI 性价比）。"""
+        ts = now if now is not None else time.time()
+        e_snap = self.psyche.energy_engine.evaluate(ts)
+        roi_ev = self.roi.evaluate(f"user:{user_id}", ts)
+        return self.people.evaluate_at_gate(
+            user_id,
+            ts,
+            energy_factor=e_snap.at_energy_multiplier,
+            roi_factor=roi_ev.at_roi_mult,
+            p_joy=roi_ev.p_joy,
+            expected_cost_tokens=roi_ev.expected_cost_tokens,
+            roi=roi_ev.roi,
+        )
+
     def roll_at_acceptance(
         self,
         user_id: str,
@@ -157,14 +222,45 @@ class BotState:
         now: float | None = None,
         rng_value: float | None = None,
     ) -> tuple[bool, AtGateEvaluation]:
-        return self.people.roll_at_acceptance(user_id, now=now, rng_value=rng_value)
+        ts = now if now is not None else time.time()
+        e_snap = self.psyche.energy_engine.evaluate(ts)
+        roi_ev = self.roi.evaluate(f"user:{user_id}", ts)
+        return self.people.roll_at_acceptance(
+            user_id,
+            now=ts,
+            rng_value=rng_value,
+            energy_factor=e_snap.at_energy_multiplier,
+            roi_factor=roi_ev.at_roi_mult,
+            p_joy=roi_ev.p_joy,
+            expected_cost_tokens=roi_ev.expected_cost_tokens,
+            roi=roi_ev.roi,
+        )
 
     def record_at_success(self, user_id: str, now: float | None = None) -> None:
         self.people.record_at_success(user_id, now=now)
 
+    def evaluate_group_roi(self, chat_id: str, now: float | None = None) -> ROIEvaluation:
+        return self.roi.evaluate(chat_id, now)
+
+    def allow_skim_llm(self, now: float | None = None) -> bool:
+        return self.psyche.energy_engine.evaluate(now).allow_skim_llm
+
     async def handle_session_closed(self, event: SessionClosedEvent) -> None:
-        """订阅 SessionClosedEvent：后台异步巩固长期记忆并顺带更新人物印象。"""
-        await self.long_term.handle_session_closed(event)
+        """订阅 SessionClosedEvent：按当前 Token 精力等级执行后台巩固，产出有趣记忆时追加心情与 ROI 正反馈。"""
+        e_snap = self.psyche.energy_engine.evaluate(event.ended_at)
+        res = await self.long_term.handle_session_closed(
+            event,
+            consolidation_mode=e_snap.consolidation_mode,
+            batch_min_msgs=self._cfg.energy.consolidation_batch_min_msgs,
+        )
+        interesting = int(res.get("interesting_memories") or 0)
+        if interesting > 0:
+            bonus = min(6.0, interesting * 3.0)
+            self.psyche.mood.apply_delta(bonus, vibe="memory_spark", now=time.time())
+            if event.focus_chat_id:
+                self.roi.add_memory_joy_bonus(event.focus_chat_id, mood_bonus=bonus)
+            if event.trigger_user_id:
+                self.roi.add_memory_joy_bonus(f"user:{event.trigger_user_id}", mood_bonus=bonus)
 
     # ------------------------------------------------------------------
     # 面向调度器（CognitiveScheduler）的统一接口
@@ -199,11 +295,90 @@ class BotState:
     def get_due_plans(self, now: float | None = None) -> list[PlanItem]:
         return self.plans.get_due(now)
 
+    def should_wake_for_heartbeat(
+        self,
+        unreads: list[UnreadSummary],
+        now: float | None = None,
+    ) -> tuple[bool, str, UnreadSummary | None]:
+        """结合 Token 双池精力等级与各未读群预期 ROI，0-Token 预判本次心跳是否值得唤醒。"""
+        if not unreads:
+            return False, "no_unread", None
+        ts = now if now is not None else time.time()
+        has_at = any(u.has_at_bot for u in unreads)
+        has_admin_dm = any(
+            u.chat_type == "private" and self._cfg.bot.is_admin(u.chat_id.split(":", 1)[-1])
+            for u in unreads
+        )
+        ranked = self.rank_unreads_for_wake(unreads, ts)
+        top_u, top_roi = ranked[0]
+
+        if has_admin_dm:
+            return True, "admin_dm", top_u
+
+        is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
+        e_snap = self.psyche.energy_engine.evaluate(ts, is_active=is_active)
+
+        # 电量告急 (<15%)：冻结所有普通心跳与普通 @ 心跳（仅管理员私聊豁免）
+        if e_snap.tier == "critical":
+            return False, f"energy_critical({e_snap.energy_pct:.0f}%)", top_u
+
+        if has_at:
+            return True, "has_at", top_u
+
+        total_unread = sum(u.unread_count for u in unreads)
+
+        # 充沛或活跃态：正常放行
+        if is_active or e_snap.tier == "abundant":
+            return True, "abundant_or_active", top_u
+
+        # 平稳/疲惫态：综合未读门槛与最佳未读群 ROI 预判
+        # 高性价比好玩群（priority_score >= 0.65）可放宽未读门槛；低性价比水群在精力不足时直接跳过
+        eff_min_unread = e_snap.min_unread_to_wake
+        if top_roi.priority_score >= 0.65:
+            eff_min_unread = max(1, eff_min_unread // 2)
+        elif top_roi.roi < 0.35 and e_snap.energy < 0.50:
+            # 精力已过半且只有低 ROI 水群未读 -> 抬高门槛防止白烧 Token
+            eff_min_unread = max(eff_min_unread, 8)
+
+        if total_unread < eff_min_unread:
+            return (
+                False,
+                f"energy_{e_snap.tier}_unread({total_unread}<{eff_min_unread}, roi={top_roi.roi:.2f})",
+                top_u,
+            )
+        return True, f"roi_pass(roi={top_roi.roi:.2f})", top_u
+
+    def rank_unreads_for_wake(
+        self,
+        unreads: list[UnreadSummary],
+        now: float | None = None,
+    ) -> list[tuple[UnreadSummary, ROIEvaluation]]:
+        """按注意力优先级排列未读会话：开发者私聊 > @了你 > 预期 ROI+探索加成 > 最新时间。"""
+        ts = now if now is not None else time.time()
+        scored: list[tuple[tuple[int, int, float, float], UnreadSummary, ROIEvaluation]] = []
+        for u in unreads:
+            is_admin_dm = (
+                1
+                if (
+                    u.chat_type == "private"
+                    and self._cfg.bot.is_admin(u.chat_id.split(":", 1)[-1])
+                )
+                else 0
+            )
+            has_at = 1 if u.has_at_bot else 0
+            roi_ev = self.roi.evaluate(u.chat_id, ts)
+            key = (is_admin_dm, has_at, roi_ev.priority_score, u.latest_at)
+            scored.append((key, u, roi_ev))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [(u, roi_ev) for _, u, roi_ev in scored]
+
     def run_rest_maintenance(self, now: float | None = None) -> tuple[bool, int]:
-        """检查是否到达休息期维护周期；若到达则执行长期记忆衰减归档，返回 (是否执行, 归档条数)。"""
-        if not self.psyche.should_run_rest_maintenance(now):
+        """检查是否到达休息期维护周期；到达则归档淡忘记忆并清理 30 天前 Token 明细。"""
+        ts = now if now is not None else time.time()
+        if not self.psyche.should_run_rest_maintenance(ts):
             return False, 0
         archived = self.long_term.run_decay_maintenance()
+        self._db.prune_old_token_usage(ts - 30 * 86400.0)
         return True, archived
 
     def on_session_finished(
@@ -214,11 +389,14 @@ class BotState:
         next_wake_hint: str = "",
         now: float | None = None,
     ) -> None:
+        ts = now if now is not None else time.time()
+        allow_active = self.psyche.energy_engine.evaluate(ts).allow_active
         self.psyche.rhythm.on_session_finished(
             sent_any=sent_any,
             next_mode=next_mode,
             next_wake_hint=next_wake_hint,
-            now=now,
+            allow_active=allow_active,
+            now=ts,
         )
 
     # ------------------------------------------------------------------
@@ -229,8 +407,10 @@ class BotState:
         self,
         signal: WakeSignal,
         now: float | None = None,
+        *,
+        consume_feeds: bool = False,
     ) -> WakeStateSnapshot:
-        """一次性采集本次唤醒所需的 6 大状态域快照，供 WakeContextBuilder 直接渲染。"""
+        """一次性采集本次唤醒所需的全部内部状态快照（含未消费的开发者投喂特殊事件）。"""
         ts = now if now is not None else time.time()
         psyche_snap = self.psyche.evaluate(
             ts, is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE)
@@ -243,6 +423,11 @@ class BotState:
             if signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE)
             else []
         )
+        feeds = (
+            self.psyche.consume_pending_feeds(ts)
+            if consume_feeds
+            else self.psyche.list_pending_feeds()
+        )
 
         return WakeStateSnapshot(
             psyche=psyche_snap,
@@ -250,17 +435,16 @@ class BotState:
             last_wake=last_wake,
             pending_plans=pending_plans,
             serendipity_sparks=sparks,
+            pending_feeds=feeds,
             rhythm_line=psyche_snap.combined_label,
             handoff_section=self.short_term.format_wake_section(handoff, last_wake, ts),
             plans_section=self.plans.format_wake_section(pending_plans, ts),
             serendipity_section=self.long_term.format_serendipity_section(sparks, ts),
+            feeds_section=self.psyche.format_feeds_section(feeds, ts),
         )
 
     def compute_catchup_bonus(self, now: float | None = None) -> dict[str, float | int]:
-        """根据当前积压未读总数与距上次唤醒时长，计算额外的工具调用步数与时长补偿。
-
-        未读越多、距上次醒来间隔越长，允许模型进行更多轮翻阅/速览/查记忆工具调用。
-        """
+        """根据当前积压未读总数与距上次唤醒时长，计算额外的工具调用步数与时长补偿。"""
         ts = now if now is not None else time.time()
         unreads = self._db.get_unread_summaries()
         total_unread = sum(u.unread_count for u in unreads)
@@ -285,33 +469,38 @@ class BotState:
             "extra_duration_sec": extra_duration,
         }
 
+    def get_today_effective_tokens(self, now: float | None = None) -> float:
+        return float(self._db.get_day_token_summary(local_day_key(now))["effective_tokens"])
+
     def begin_session(self, signal: WakeSignal, started_at: float) -> SessionBudget:
-        """Session 启动时从身心稳态 + 未读/唤醒间隔补偿统一计算本轮有效预算。"""
+        """Session 启动时从 Token 双池精力 + 未读/唤醒间隔补偿统一计算本轮有效预算。"""
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         psyche_snap = self.psyche.evaluate(
             started_at,
             is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE),
             is_active=is_active,
         )
-        h = psyche_snap.homeostasis
+        e = psyche_snap.energy
         catchup = self.compute_catchup_bonus(started_at)
-        extra_steps = int(catchup["extra_steps"])
-        extra_dur = float(catchup["extra_duration_sec"])
+        # 电量告急时不额外发步数补偿
+        extra_steps = 0 if e.tier == "critical" else int(catchup["extra_steps"])
+        extra_dur = 0.0 if e.tier == "critical" else float(catchup["extra_duration_sec"])
         base_dur = (
             self._cfg.session.active_max_duration_sec
             if is_active
             else self._cfg.session.max_duration_sec
         )
-        max_steps = h.effective_max_steps + extra_steps
+        max_steps = e.effective_max_steps + extra_steps
         max_dur = base_dur + extra_dur
         mode_tag = "ACTIVE" if is_active else self.psyche.rhythm.state.value.upper()
         bonus_tag = f", catchup=+{extra_steps}steps" if extra_steps > 0 else ""
         trace_desc = (
-            f", mode={mode_tag}, fatigue={h.fatigue:+.2f}, quota={h.effective_max_messages}, "
-            f"steps={max_steps}{bonus_tag}, m15={h.msgs_15m}, act30={h.active_ratio_30m:.0%}"
+            f", mode={mode_tag}, energy={e.energy_pct:.0f}%({e.tier}), "
+            f"mood={psyche_snap.mood.score:.0f}, quota={e.effective_max_messages}, "
+            f"steps={max_steps}{bonus_tag}"
         )
         return SessionBudget(
-            max_messages=h.effective_max_messages,
+            max_messages=e.effective_max_messages,
             max_steps=max_steps,
             max_duration=max_dur,
             is_active=is_active,
@@ -324,24 +513,25 @@ class BotState:
         now: float | None = None,
         *,
         is_admin_wake: bool = False,
-    ) -> SessionBudget:
-        """由模型在对话中主动决定进入 ACTIVE 状态，动态升级本轮连续发言/步数/时长上限。"""
+    ) -> SessionBudget | None:
+        """由模型主动决定切入 ACTIVE；若电量告急 (<15%) 则拒绝并返回 None。"""
         ts = now if now is not None else time.time()
-        self.psyche.enter_active(ts)
+        if not self.psyche.enter_active(ts):
+            return None
         psyche_snap = self.psyche.evaluate(ts, is_admin_wake=is_admin_wake, is_active=True)
-        h = psyche_snap.homeostasis
+        e = psyche_snap.energy
         catchup = self.compute_catchup_bonus(ts)
         extra_steps = int(catchup["extra_steps"])
         extra_dur = float(catchup["extra_duration_sec"])
         return SessionBudget(
-            max_messages=h.effective_max_messages,
-            max_steps=h.effective_max_steps + extra_steps,
+            max_messages=e.effective_max_messages,
+            max_steps=e.effective_max_steps + extra_steps,
             max_duration=self._cfg.session.active_max_duration_sec + extra_dur,
             is_active=True,
             psyche=psyche_snap,
             trace_summary=(
-                f", mode=ACTIVE, fatigue={h.fatigue:+.2f}, quota={h.effective_max_messages}, "
-                f"steps={h.effective_max_steps + extra_steps}"
+                f", mode=ACTIVE, energy={e.energy_pct:.0f}%, quota={e.effective_max_messages}, "
+                f"steps={e.effective_max_steps + extra_steps}"
             ),
         )
 
@@ -357,22 +547,57 @@ class BotState:
         focus_chat_id: str | None,
         sent_messages: list[Message],
         close_payload: dict[str, Any],
+        visited_chat_ids: list[str] | None = None,
+        session_effective_tokens: float = 0.0,
     ) -> tuple[HandoffState, LastWakeRecord]:
-        """Session 结束时同步原子落盘：社交电量遥测 + 短期交接截断 + 上一次唤醒行为记录。"""
-        # 1. 登记社交电量与自我统计遥测
-        self.psyche.homeostasis.record_session(
-            started_at=started_at,
-            ended_at=ended_at,
-            sent_timestamps=[m.created_at for m in sent_messages],
+        """Session 结束时同步原子落盘：防刷屏计数 + 心情条 + ROI 预期性价比 + 短期交接 + 上次唤醒行为。"""
+        # 1. 登记近 15 分钟发言时间戳（极简防刷屏刹车）
+        self.psyche.energy_engine.record_sent_messages(
+            [m.created_at for m in sent_messages], now=ended_at
         )
 
-        # 2. 保存短期记忆截断（交接备忘 + 最后 5-10 句原文尾巴）
+        # 2. 更新心情条（由 close_session.session_vibe 驱动，0 额外 LLM 调用）
+        vibe = str(close_payload.get("session_vibe") or "neutral").strip().lower()
+        mood_delta, _mood_snap = self.psyche.apply_session_vibe(vibe, now=ended_at)
+
+        # 3. 更新预期性价比 ROI 统计（用户维度 & 访问过的群维度）
+        eff_cost = (
+            session_effective_tokens
+            if session_effective_tokens > 0
+            else float(steps * 1200.0)  # Mock/未上报 usage 时的轻量估算兜底
+        )
+        trigger_uid = str((signal.meta or {}).get("sender_id") or "").strip()
+        if signal.reason == WakeReason.AT_BOT and trigger_uid:
+            self.roi.record_outcome(
+                f"user:{trigger_uid}",
+                mood_delta=mood_delta,
+                effective_tokens=eff_cost,
+                weight=1.0,
+                now=ended_at,
+            )
+
+        visited = list(dict.fromkeys(visited_chat_ids or []))
+        if focus_chat_id and focus_chat_id not in visited:
+            visited.append(focus_chat_id)
+        if visited:
+            share_cost = eff_cost / max(1, len(visited))
+            for cid in visited:
+                w = 1.0 if cid == focus_chat_id else 0.45
+                self.roi.record_outcome(
+                    cid,
+                    mood_delta=mood_delta,
+                    effective_tokens=share_cost,
+                    weight=w,
+                    now=ended_at,
+                )
+
+        # 4. 保存短期记忆截断（交接备忘 + 最后 5-10 句原文尾巴）
         prev_handoff = self.short_term.load_handoff()
         resolved_focus = focus_chat_id or prev_handoff.last_focus_chat_id
         memo = close_payload.get("short_term_memo") or (
             f"本轮因 {close_reason} 结束，共互动 {len(sent_messages)} 条消息。"
         )
-        mood = close_payload.get("mood") or prev_handoff.mood or "平静"
+        mood_word = close_payload.get("mood") or prev_handoff.mood or "平静"
         resolved_mode = self.psyche.rhythm.resolve_next_mode(
             next_mode=str(close_payload.get("next_mode") or ""),
             next_wake_hint=str(close_payload.get("next_wake_hint") or ""),
@@ -380,11 +605,11 @@ class BotState:
 
         handoff = self.short_term.build_and_save_handoff(
             short_term_memo=memo,
-            mood=mood,
+            mood=mood_word,
             last_focus_chat_id=resolved_focus,
         )
 
-        # 3. 持久化上一次唤醒行为记录
+        # 5. 持久化上一次唤醒行为记录
         last_wake = self.short_term.record_last_wake(
             session_id=session_id,
             wake_reason=signal.reason.value,

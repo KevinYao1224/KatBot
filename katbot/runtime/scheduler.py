@@ -155,28 +155,16 @@ class CognitiveScheduler:
             return None
 
         total_unread = sum(u.unread_count for u in unreads)
-        has_admin_dm = any(
-            u.chat_type == "private" and self._cfg.bot.is_admin(u.chat_id.split(":", 1)[-1])
-            for u in unreads
-        )
-        # 身心稳态负反馈门槛（经由 BotState 查询）
-        if not has_at and not has_admin_dm:
-            psyche_snap = self._state.evaluate_psyche(now)
-            h_snap = psyche_snap.homeostasis
-            if total_unread < h_snap.min_unread_to_wake:
-                logger.debug(
-                    "稳态负反馈跳过心跳：未读 %d < 动态门槛 %d (fatigue=%+.2f)",
-                    total_unread,
-                    h_snap.min_unread_to_wake,
-                    h_snap.fatigue,
-                )
-                return None
+        should_wake, reason_tag, top_unread = self._state.should_wake_for_heartbeat(unreads, now)
+        if not should_wake:
+            logger.debug("Token 精力/ROI 门控跳过本次心跳: %s", reason_tag)
+            return None
 
         return await self.run_session_once(
             WakeSignal(
                 reason=WakeReason.HEARTBEAT,
                 priority=10,
-                chat_id=unreads[0].chat_id,
+                chat_id=(top_unread.chat_id if top_unread else unreads[0].chat_id),
                 summary=f"有 {len(unreads)} 个会话共 {total_unread} 条未读",
             )
         )

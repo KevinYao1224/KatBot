@@ -176,3 +176,5 @@ class SessionClosedEvent:
     observed_spans: list[ObservedSpan] = field(default_factory=list)
     sent_messages: list[Message] = field(default_factory=list)
     short_term_memo: str = ""
+    trigger_user_id: str | None = None
+    focus_chat_id: str | None = None

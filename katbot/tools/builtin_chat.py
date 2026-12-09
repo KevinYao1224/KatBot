@@ -147,10 +147,12 @@ def register_chat_tools(
         return eff_near_msgs, eff_near_age, eff_mid_msgs, eff_mid_age
 
     def _maybe_elevate_active(ctx: ToolExecutionContext, requested: bool) -> str:
-        """若模型显式请求 enter_active=true 且当前尚非 ACTIVE，则立刻切入活跃连聊并升级本轮配额。"""
+        """若模型显式请求 enter_active=true 且当前尚非 ACTIVE，则尝试切入活跃连聊并升级本轮配额。"""
         if not requested or ctx.session_active_mode or state is None:
             return ""
         upgraded = state.elevate_session_to_active(is_admin_wake=ctx.is_admin_wake)
+        if upgraded is None:
+            return "（当前 Token 精力告急，暂不允许切入 ACTIVE 连聊，请简短收尾或直接潜水）"
         ctx.session_active_mode = True
         ctx.max_messages_override = upgraded.max_messages
         ctx.max_steps_override = upgraded.max_steps
@@ -167,6 +169,8 @@ def register_chat_tools(
         cached = db.get_skim_cache(chat_id, start_seq, end_seq)
         if cached:
             return cached
+        if state is not None and not state.allow_skim_llm():
+            return "现在精力实在不太够，懒得细扫前面那一大堆记录了，等缓过来再看吧。"
 
         raw_transcript = _format_messages_verbatim(msgs, bot_cfg=cfg.bot, state=state, profiles=people_mgr)
         skim_system = (
@@ -245,6 +249,8 @@ def register_chat_tools(
         ctx.record_observed(chat_id, chat_type, top_seq, bottom_seq, mode="verbatim")
         ctx.focus_chat_id = chat_id
         ctx.focus_chat_type = chat_type
+        if chat_id not in ctx.visited_chat_ids:
+            ctx.visited_chat_ids.append(chat_id)
 
         header = f"【{chat_name} ({chat_id})】"
         if earlier_unread_cnt > 0:
@@ -612,6 +618,7 @@ def register_chat_tools(
         ctx.close_payload = {
             "short_term_memo": str(args.get("short_term_memo") or "").strip(),
             "mood": str(args.get("mood") or "平静").strip(),
+            "session_vibe": str(args.get("session_vibe") or "neutral").strip().lower(),
             "next_mode": str(args.get("next_mode") or "").strip(),
             "next_wake_hint": str(args.get("next_wake_hint") or "").strip(),
         }
@@ -809,6 +816,15 @@ def register_chat_tools(
                             "description": "50~100字第一人称简短备忘：刚做了什么、还在意什么（最后几句原文系统会自动附带，无需复述原话）",
                         },
                         "mood": {"type": "string", "description": "此刻的一两个字心情标签"},
+                        "session_vibe": {
+                            "type": "string",
+                            "enum": ["great", "good", "neutral", "boring", "annoying"],
+                            "description": (
+                                "本轮互动整体感受（用于更新心情条与后续群/人优先级）："
+                                "great=聊得超开心或群友很捧场/产出有趣梗, good=愉快满意, "
+                                "neutral=平淡逛一圈(默认), boring=纯水群或无聊浪费精力, annoying=刷@烦人"
+                            ),
+                        },
                         "next_mode": {
                             "type": "string",
                             "enum": ["rest", "active_soon", "active", "sleep"],

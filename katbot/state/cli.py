@@ -20,6 +20,23 @@ from ..store.models import HandoffState, LastWakeRecord, MemoryItem, UserProfile
 from ..utils import format_relative_time
 from .long_term import LongTermMemoryState
 from .people import PeopleStateManager
+from .psyche import PsycheStateManager
+
+
+def feed_tokens_cli(
+    cfg: KatBotConfig,
+    amount: int,
+    *,
+    note: str = "",
+    source: str = "cli",
+) -> dict[str, Any]:
+    """命令行热投喂 Token：直接写入 SQLite WAL，无需重启运行中的服务，下次醒来模型立即可感知。"""
+    db = KatBotDB(cfg.db_path)
+    try:
+        psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session)
+        return psyche.feed_tokens(amount, note=note, source=source)
+    finally:
+        db.close()
 
 
 def _serialize_memory(item: MemoryItem, emb_blob: bytes | None) -> dict[str, Any]:

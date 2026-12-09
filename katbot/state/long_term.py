@@ -126,6 +126,9 @@ class LongTermMemoryState:
         self._short_term = short_term or ShortTermStateManager(
             db, horizon_cfg, bot_cfg=bot_cfg, people=self._people
         )
+        # 精力处于 normal/tired 蓄水延迟模式时暂存的待巩固观察区间
+        self._deferred_spans: list[ObservedSpan] = []
+        self._deferred_memos: list[str] = []
 
     # ------------------------------------------------------------------
     # 向后兼容委托：短期交接（实际归属 ShortTermStateManager）
@@ -437,14 +440,49 @@ class LongTermMemoryState:
     # 3. 后台异步巩固（仅处理本 Session 实际观察到的区间）与休息期衰减
     # ------------------------------------------------------------------
 
-    async def handle_session_closed(self, event: SessionClosedEvent) -> None:
-        """订阅 SessionClosedEvent：仅对本轮实际看过/速览过的片段做异步长期记忆沉淀。"""
+    async def handle_session_closed(
+        self,
+        event: SessionClosedEvent,
+        *,
+        consolidation_mode: str = "normal",
+        batch_min_msgs: int = 10,
+    ) -> dict[str, int]:
+        """订阅 SessionClosedEvent：按当前精力模式决定立即/蓄水/暂缓巩固，返回 {applied, interesting_memories}。"""
         if not self._cfg.enable_background_consolidation:
-            return
-        if not event.observed_spans:
-            return
+            return {"applied": 0, "interesting_memories": 0}
+        if not event.observed_spans and not self._deferred_spans:
+            return {"applied": 0, "interesting_memories": 0}
 
-        merged_spans = self._merge_spans(event.observed_spans)
+        if consolidation_mode == "paused":
+            return {"applied": 0, "interesting_memories": 0}
+
+        if consolidation_mode == "deferred":
+            if event.observed_spans:
+                self._deferred_spans.extend(event.observed_spans)
+                if event.short_term_memo:
+                    self._deferred_memos.append(event.short_term_memo)
+                self._deferred_spans = self._deferred_spans[-40:]
+                self._deferred_memos = self._deferred_memos[-10:]
+            return {"applied": 0, "interesting_memories": 0}
+
+        combined_spans = [*self._deferred_spans, *event.observed_spans]
+        if not combined_spans:
+            return {"applied": 0, "interesting_memories": 0}
+
+        if consolidation_mode == "batched":
+            est_msgs = sum(max(1, sp.end_seq - sp.start_seq + 1) for sp in combined_spans)
+            if est_msgs < max(1, batch_min_msgs):
+                self._deferred_spans = combined_spans[-40:]
+                if event.short_term_memo:
+                    self._deferred_memos.append(event.short_term_memo)
+                return {"applied": 0, "interesting_memories": 0}
+
+        # 正式执行巩固并清空蓄水池
+        self._deferred_spans = []
+        merged_memos = [*self._deferred_memos, *([event.short_term_memo] if event.short_term_memo else [])]
+        self._deferred_memos = []
+
+        merged_spans = self._merge_spans(combined_spans)
         transcript_blocks: list[str] = []
         query_seed_parts: list[str] = []
 
@@ -471,7 +509,7 @@ class LongTermMemoryState:
             transcript_blocks.append("\n".join(lines))
 
         if not transcript_blocks:
-            return
+            return {"applied": 0, "interesting_memories": 0}
 
         seed_query = " ".join(query_seed_parts)[:200]
         existing = self._db.search_memories_fts(seed_query, limit=10)
@@ -484,8 +522,9 @@ class LongTermMemoryState:
             else "(暂无相关旧记忆)"
         )
 
+        memo_text = " | ".join(m for m in merged_memos if m) or "(无)"
         user_prompt = (
-            f"【本轮交接备忘】\n{event.short_term_memo or '(无)'}\n\n"
+            f"【本轮交接备忘】\n{memo_text}\n\n"
             f"【相关已有记忆】\n{existing_block}\n\n"
             f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
         )
@@ -505,9 +544,10 @@ class LongTermMemoryState:
                 temperature=0.2,
                 max_tokens=800,
             )
-            await self._apply_consolidation_ops(resp.content)
+            return await self._apply_consolidation_ops(resp.content)
         except Exception:
             logger.exception("后台记忆巩固调用失败（已忽略，不影响主运行）")
+            return {"applied": 0, "interesting_memories": 0}
 
     def _merge_spans(self, spans: list[ObservedSpan]) -> list[ObservedSpan]:
         by_chat: dict[str, list[ObservedSpan]] = {}
@@ -538,17 +578,18 @@ class LongTermMemoryState:
             merged.append(cur)
         return merged
 
-    async def _apply_consolidation_ops(self, raw_text: str) -> int:
+    async def _apply_consolidation_ops(self, raw_text: str) -> dict[str, int]:
         match = _JSON_BLOCK_RE.search(raw_text or "")
         if not match:
-            return 0
+            return {"applied": 0, "interesting_memories": 0}
         try:
             data = json.loads(match.group(0))
         except json.JSONDecodeError:
-            return 0
+            return {"applied": 0, "interesting_memories": 0}
 
         ops = data.get("operations") or []
         applied = 0
+        interesting = 0
         for op in ops:
             if not isinstance(op, dict):
                 continue
@@ -557,17 +598,21 @@ class LongTermMemoryState:
                 content = str(op.get("content") or "").strip()
                 if not content:
                     continue
+                cat = str(op.get("category") or "fact")
+                imp = float(op.get("importance") or 0.55)
                 await self.anote_impression(
                     content=content,
                     scope_type=str(op.get("scope_type") or "self"),
                     scope_id=str(op.get("scope_id") or "global"),
-                    category=str(op.get("category") or "fact"),
+                    category=cat,
                     keywords=str(op.get("keywords") or ""),
-                    importance=float(op.get("importance") or 0.55),
+                    importance=imp,
                     confidence=float(op.get("confidence") or 0.75),
                     ttl_days=float(op["ttl_days"]) if op.get("ttl_days") else None,
                 )
                 applied += 1
+                if imp >= 0.7 or cat in ("meme", "preference", "relation"):
+                    interesting += 1
             elif action == "UPDATE" and op.get("target_id"):
                 new_content = str(op.get("content") or "").strip() or None
                 new_keywords = str(op.get("keywords") or "") or None
@@ -614,7 +659,7 @@ class LongTermMemoryState:
                     prof_applied += 1
         if prof_applied:
             logger.info("后台巩固顺带更新了 %d 位群成员印象档案", prof_applied)
-        return applied + prof_applied
+        return {"applied": applied + prof_applied, "interesting_memories": interesting}
 
     def run_decay_maintenance(self) -> int:
         """休息期周期维护：将衰减到阈值以下或已过期的低价值记忆转入软归档。"""

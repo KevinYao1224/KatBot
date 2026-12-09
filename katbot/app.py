@@ -239,6 +239,7 @@ class KatBotApp:
                     chat_id=saved.chat_id,
                     summary=f"{speaker_label} 在 {chat_name} 发来消息{dm_hint}",
                     interrupt_active=True,
+                    meta={"sender_id": saved.sender_id},
                 )
             )
         elif is_special_private:
@@ -249,6 +250,7 @@ class KatBotApp:
                     chat_id=saved.chat_id,
                     summary=f"{speaker_label} 发来私聊消息",
                     interrupt_active=True,
+                    meta={"sender_id": saved.sender_id},
                 )
             )
         elif saved.is_at_bot:
@@ -278,6 +280,7 @@ class KatBotApp:
                         f"（此人近1小时已成功@你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
                     ),
                     interrupt_active=True,
+                    meta={"sender_id": saved.sender_id},
                 )
             )
             if submitted:
@@ -336,10 +339,17 @@ class KatBotApp:
         reason: WakeReason = WakeReason.HEARTBEAT,
         summary: str = "手动触发唤醒",
         chat_id: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> SessionOutcome:
         """供仿真器、调试或自定义 Hook 直接触发一次清醒周期。"""
         return await self.scheduler.run_session_once(
-            WakeSignal(reason=reason, priority=30, chat_id=chat_id, summary=summary)
+            WakeSignal(
+                reason=reason,
+                priority=30,
+                chat_id=chat_id,
+                summary=summary,
+                meta=dict(meta or {}),
+            )
         )
 
     async def start(self) -> None:

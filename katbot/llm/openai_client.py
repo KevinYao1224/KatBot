@@ -89,14 +89,36 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             )
 
         usage_raw = data.get("usage") or {}
+        prompt_details = usage_raw.get("prompt_tokens_details") or {}
+        completion_details = usage_raw.get("completion_tokens_details") or {}
+        prompt_tokens = int(usage_raw.get("prompt_tokens") or 0)
+        cached_tokens = int(
+            prompt_details.get("cached_tokens")
+            or usage_raw.get("prompt_cache_hit_tokens")
+            or 0
+        )
+        completion_tokens = int(usage_raw.get("completion_tokens") or 0)
+        reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
+
+        self._emit_usage(
+            role=role,
+            model=route.model,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
+
         return LLMResponse(
             content=str(msg.get("content") or ""),
             reasoning_content=str(msg.get("reasoning_content") or ""),
             tool_calls=parsed_calls,
             finish_reason=str(choice.get("finish_reason") or "stop"),
             usage={
-                "prompt_tokens": int(usage_raw.get("prompt_tokens") or 0),
-                "completion_tokens": int(usage_raw.get("completion_tokens") or 0),
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "completion_tokens": completion_tokens,
+                "reasoning_tokens": reasoning_tokens,
             },
         )
 
@@ -127,6 +149,14 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             )
             resp.raise_for_status()
             data = resp.json()
+            emb_usage = data.get("usage") or {}
+            emb_prompt = int(emb_usage.get("prompt_tokens") or emb_usage.get("total_tokens") or 0)
+            if emb_prompt > 0:
+                self._emit_usage(
+                    role="embedding",
+                    model=route.model,
+                    prompt_tokens=emb_prompt,
+                )
             items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
             vectors = [list(map(float, item["embedding"])) for item in items if "embedding" in item]
             return vectors if len(vectors) == len(texts) else None

@@ -65,8 +65,8 @@ class WakeContextBuilder:
         weekday = _WEEKDAYS_CN[dt.weekday()]
         time_str = f"{dt.strftime('%Y-%m-%d %H:%M')} ({weekday})"
 
-        # 一次性从统一状态模块采集全部 6 大状态域快照
-        snap = self._state.build_wake_snapshot(signal, now)
+        # 一次性从统一状态模块采集全部状态快照，并消费待展示的开发者投喂特殊事件
+        snap = self._state.build_wake_snapshot(signal, now, consume_feeds=True)
 
         heartbeat_desc = (
             "休息期例行瞥一眼手机（你可以只看一眼直接潜水，也可以随口回一两句后选 next_mode='rest' 保持休息不进活跃期；"
@@ -87,15 +87,19 @@ class WakeContextBuilder:
         if signal.summary:
             reason_desc += f"（{signal.summary}）"
 
-        # 源码扩展注入的额外状态块
-        cleaned_extras = [b.strip() for b in (extra_blocks or []) if b.strip()]
+        # 开发者投喂特殊事件 + 源码扩展注入的额外状态块
+        cleaned_extras: list[str] = []
+        if snap.feeds_section:
+            cleaned_extras.append(snap.feeds_section)
+        cleaned_extras.extend(b.strip() for b in (extra_blocks or []) if b.strip())
         extra_blocks_section = "\n\n".join(cleaned_extras)
 
-        # 极简未读红点栏（不含消息正文，引导模型按需调用 open_chat）
+        # 极简未读红点栏（按开发者私聊 > @了你 > 预期心情/精力 ROI 排序，不含正文）
         unreads = self._db.get_unread_summaries()
         if unreads:
+            ranked_unreads = self._state.rank_unreads_for_wake(unreads, now)
             unread_lines = []
-            for u in unreads[:12]:
+            for u, roi_ev in ranked_unreads[:12]:
                 tags = []
                 if u.has_at_bot:
                     tags.append("@了你!")
@@ -103,6 +107,8 @@ class WakeContextBuilder:
                     uid = u.chat_id.split(":", 1)[-1]
                     if self._cfg.bot.is_admin(uid):
                         tags.append("开发者私聊·必回!")
+                elif roi_ev.vibe_tag:
+                    tags.append(roi_ev.vibe_tag)
                 tag_str = f" [{' | '.join(tags)}]" if tags else ""
                 rel = format_relative_time(u.latest_at, now)
                 unread_lines.append(

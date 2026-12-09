@@ -940,47 +940,64 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
-    async def test_homeostasis_negative_feedback_recovery_and_quiet_boost(self) -> None:
-        """验证自我统计稳态控制器：久静增配额、短时高频负反馈抬门槛压配额、管理员保底及超时自然恢复。"""
+    async def test_token_dual_pool_energy_engine_tiers_and_chatter_brake(self) -> None:
+        """验证 v1.3.0 Token 双池精力引擎：加权计费(KV缓存折扣)、小时/日双池四级降级、管理员保底、15m防刷屏刹车与滑窗恢复。"""
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
         cfg.session.max_messages_sent = 2
         cfg.session.max_steps = 8
         cfg.rhythm.sleep_start_hour = 0
         cfg.rhythm.sleep_end_hour = 0
+        cfg.energy.hourly_effective_budget = 10_000
+        cfg.energy.daily_effective_budget = 50_000
         llm = MockLLMClient()
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
         try:
             t0 = time.time()
 
-            # 1. 刚上线/久未发言 -> 精力充沛，单次配额略微上浮 (+1 -> 3 条)，步数 +2 -> 10
-            snap_fresh = app.homeostasis.evaluate(t0)
-            self.assertLess(snap_fresh.fatigue, 0.0)
-            self.assertEqual(snap_fresh.effective_max_messages, 3)
-            self.assertEqual(snap_fresh.effective_max_steps, 10)
+            # 1. 刚启动无消耗 -> abundant(100%)，充沛态允许活跃与速览
+            snap_fresh = app.state.psyche.energy_engine.evaluate(t0)
+            self.assertEqual(snap_fresh.tier, "abundant")
+            self.assertAlmostEqual(snap_fresh.energy, 1.0, places=3)
+            self.assertEqual(snap_fresh.fatigue, 0.0)
+            self.assertTrue(snap_fresh.allow_active)
+            self.assertTrue(snap_fresh.allow_skim_llm)
             self.assertEqual(snap_fresh.min_unread_to_wake, 1)
 
-            # 2. 模拟近 10 分钟密集发了 9 条消息且活跃占比高 -> 进入高疲劳负反馈态
-            burst_ts = [t0 - 300 + i * 25 for i in range(9)]
-            app.homeostasis.record_session(
-                started_at=t0 - 400, ended_at=t0 - 10, sent_timestamps=burst_ts
+            # 2. 记录带 KV 缓存命中的调用：prompt=2000, cached=1000(0.2x), completion=500(3.0x)
+            # uncached=1000*1 + cached=1000*0.2 + completion=500*3 = 2700 effective
+            eff = app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=2000,
+                cached_tokens=1000,
+                completion_tokens=500,
+                now=t0 - 120,
             )
-            snap_hot = app.homeostasis.evaluate(t0)
-            self.assertGreaterEqual(snap_hot.fatigue, 0.75)
-            self.assertEqual(snap_hot.min_unread_to_wake, cfg.homeostasis.high_fatigue_min_unread)
-            self.assertGreaterEqual(snap_hot.tick_multiplier, 2.0)
-            self.assertLessEqual(snap_hot.effective_max_messages, 1)
+            self.assertAlmostEqual(eff, 2700.0, places=2)
 
-            # 管理员唤醒即使在高疲劳时仍保底 1 条发言配额
-            snap_admin = app.homeostasis.evaluate(t0, is_admin_wake=True)
-            self.assertGreaterEqual(snap_admin.effective_max_messages, 1)
+            # 3. 继续消耗 5300 -> 本小时共消耗 8000 / 10000 (剩 20%) -> tired 档
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=5300,
+                cached_tokens=0,
+                completion_tokens=0,
+                now=t0 - 60,
+            )
+            snap_tired = app.state.psyche.energy_engine.evaluate(t0)
+            self.assertEqual(snap_tired.tier, "tired")
+            self.assertAlmostEqual(snap_tired.hour_energy, 0.2, places=2)
+            self.assertEqual(snap_tired.consolidation_mode, "deferred")
+            self.assertEqual(snap_tired.min_unread_to_wake, 6)
+            self.assertLess(snap_tired.at_energy_multiplier, 1.0)
 
-            # 3. 高疲劳下群里只来了 2 条普通未读（< 6 条硬门槛）-> 心跳 0 Token 直接跳过！
+            # tired 档下群里只有 2 条普通未读（< 6 条门槛）-> 心跳 0 Token 直接跳过
             for i in range(2):
                 await transport.inject_message(
                     chat_id="group:9100",
-                    chat_name="稳态测试群",
+                    chat_name="精力测试群",
                     sender_id="u1",
                     sender_name="路人",
                     content=f"普通闲聊 {i}",
@@ -989,11 +1006,40 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(tick_outcome)
             self.assertEqual(len(llm.call_history), 0)
 
-            # 4. 经过 50 分钟静默后（旧消息滑出 15m/30m 窗口）-> 自动恢复正常并重新进入充沛状态
-            snap_recovered = app.homeostasis.evaluate(t0 + 50 * 60)
-            self.assertLessEqual(snap_recovered.fatigue, 0.0)
-            self.assertEqual(snap_recovered.min_unread_to_wake, 1)
-            self.assertEqual(snap_recovered.effective_max_messages, 3)
+            # 4. 再消耗 1500 -> 本小时消耗 9500 / 10000 (剩 5%) -> critical 档
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=1500,
+                cached_tokens=0,
+                completion_tokens=0,
+                now=t0 - 10,
+            )
+            snap_crit = app.state.psyche.energy_engine.evaluate(t0)
+            self.assertEqual(snap_crit.tier, "critical")
+            self.assertFalse(snap_crit.allow_active)
+            self.assertFalse(snap_crit.allow_skim_llm)
+            self.assertEqual(snap_crit.at_energy_multiplier, 0.0)
+            self.assertEqual(snap_crit.consolidation_mode, "paused")
+            # 管理员唤醒在 critical 档依然保有应急底线
+            snap_admin = app.state.psyche.energy_engine.evaluate(t0, is_admin_wake=True)
+            self.assertGreaterEqual(snap_admin.effective_max_messages, 1)
+            self.assertGreaterEqual(snap_admin.effective_max_steps, 5)
+
+            # 5. 65 分钟后旧消耗滑出小时窗 -> 本小时满血，当日剩 (50000-9500)/50000 = 81% -> 恢复 abundant
+            snap_recovered = app.state.psyche.energy_engine.evaluate(t0 + 65 * 60)
+            self.assertEqual(snap_recovered.tier, "abundant")
+            self.assertGreaterEqual(snap_recovered.energy, 0.70)
+
+            # 6. 验证 15 分钟极简防刷屏刹车（与 Token 精力正交）
+            t_brake = t0 + 70 * 60
+            app.state.psyche.energy_engine.record_sent_messages(
+                [t_brake - 120 + i * 10 for i in range(cfg.energy.chatter_hard_msgs_15m)],
+                now=t_brake,
+            )
+            snap_brake = app.state.psyche.energy_engine.evaluate(t_brake)
+            self.assertTrue(snap_brake.chatter_throttled)
+            self.assertLessEqual(snap_brake.effective_max_messages, 1)
         finally:
             await app.stop()
 
@@ -1436,7 +1482,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(snap.last_wake)
             self.assertEqual(len(snap.pending_plans), 1)
             self.assertGreaterEqual(len(snap.serendipity_sparks), 1)
-            self.assertIn("社交电量", snap.rhythm_line)
+            self.assertIn("精力：", snap.rhythm_line)
+            self.assertIn("心情：", snap.rhythm_line)
             self.assertIn("上次唤醒行为", snap.handoff_section)
             self.assertIn("发了 1 句", snap.handoff_section)
             self.assertIn("状态测试群", snap.handoff_section)
@@ -1808,6 +1855,263 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 traces = (await client.get("/api/traces")).json()["traces"]
                 self.assertTrue(any(t["kind"] == "session_start" for t in traces))
                 self.assertTrue(any("open_chat" in t["text"] for t in traces))
+        finally:
+            await app.stop()
+
+    async def test_mood_bar_and_roi_expected_value_closed_loops(self) -> None:
+        """验证 v1.3.0 心情条与预期性价比 ROI 闭环：session_vibe 驱动心情、@概率分化、红点栏按 ROI 排序、低精力跳过低 ROI 水群。"""
+        llm = MockLLMClient(
+            scripted_responses=[
+                # Session 1: 被有趣群友 @ 醒 -> 进高 ROI 群 -> 开心收尾 (session_vibe='great')
+                LLMResponse(tool_calls=[ToolCall("r1", "open_chat", {"chat_id": "group:9801"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "r2",
+                            "close_session",
+                            {
+                                "short_term_memo": "聊得很开心",
+                                "session_vibe": "great",
+                                "next_mode": "rest",
+                            },
+                        )
+                    ]
+                ),
+                # Session 2: 被无聊群友 @ 醒 -> 进水群 -> 烦躁收尾 (session_vibe='annoying')
+                LLMResponse(tool_calls=[ToolCall("r3", "open_chat", {"chat_id": "group:9802"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "r4",
+                            "close_session",
+                            {
+                                "short_term_memo": "纯水群有点烦",
+                                "session_vibe": "annoying",
+                                "next_mode": "rest",
+                            },
+                        )
+                    ]
+                ),
+            ]
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        cfg.energy.hourly_effective_budget = 10_000
+        cfg.energy.daily_effective_budget = 60_000
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            # 1. 注入两个群的消息并跑两轮 Session 建立初步心情与 ROI 样本
+            await transport.inject_message(
+                chat_id="group:9801",
+                chat_name="好玩技术群",
+                sender_id="51001",
+                sender_name="好玩群友",
+                content="分享一个超好玩的开源小玩具",
+            )
+            await app.trigger_manual_wake(
+                reason=WakeReason.AT_BOT,
+                summary="被好玩群友@",
+                chat_id="group:9801",
+                meta={"sender_id": "51001"},
+            )
+            mood_after_great = app.state.psyche.mood.evaluate()
+            self.assertGreater(mood_after_great.score, 60.0)
+            self.assertEqual(mood_after_great.last_vibe, "great")
+
+            await transport.inject_message(
+                chat_id="group:9802",
+                chat_name="纯水摸鱼群",
+                sender_id="51002",
+                sender_name="复读水友",
+                content="1111111",
+            )
+            await app.trigger_manual_wake(
+                reason=WakeReason.AT_BOT,
+                summary="被复读水友@",
+                chat_id="group:9802",
+                meta={"sender_id": "51002"},
+            )
+            mood_after_annoy = app.state.psyche.mood.evaluate()
+            self.assertLess(mood_after_annoy.score, mood_after_great.score)
+
+            # 继续累积几笔强对比样本，拉大两个群/人的 ROI 差异
+            now = time.time()
+            for _ in range(4):
+                app.state.roi.record_outcome(
+                    "user:51001", mood_delta=12.0, effective_tokens=2000.0, now=now
+                )
+                app.state.roi.record_outcome(
+                    "group:9801", mood_delta=12.0, effective_tokens=2000.0, now=now
+                )
+                app.state.roi.record_outcome(
+                    "user:51002", mood_delta=-10.0, effective_tokens=12000.0, now=now
+                )
+                app.state.roi.record_outcome(
+                    "group:9802", mood_delta=-10.0, effective_tokens=12000.0, now=now
+                )
+
+            # 2. 验证个体 @ 门控已接入 ROI：好玩群友的 F_roi 与最终 accept_prob 显著高于复读水友
+            gate_fun = app.state.evaluate_at_gate("51001", now=now)
+            gate_bore = app.state.evaluate_at_gate("51002", now=now)
+            self.assertGreater(gate_fun.roi_factor, 1.0)
+            self.assertLess(gate_bore.roi_factor, 1.0)
+            self.assertGreater(gate_fun.accept_prob, gate_bore.accept_prob)
+
+            # 3. 两个群同时出现未读（水群甚至未读更多）-> 红点栏按 ROI 排序应把高 ROI 好玩群排在前面
+            for i in range(4):
+                await transport.inject_message(
+                    chat_id="group:9802",
+                    chat_name="纯水摸鱼群",
+                    sender_id="51002",
+                    sender_name="复读水友",
+                    content=f"刷屏 {i}",
+                )
+            await transport.inject_message(
+                chat_id="group:9801",
+                chat_name="好玩技术群",
+                sender_id="51001",
+                sender_name="好玩群友",
+                content="又有新点子",
+            )
+            ranked = app.state.rank_unreads_for_wake(app.db.get_unread_summaries(), now=now)
+            self.assertEqual(ranked[0][0].chat_id, "group:9801")
+            self.assertIn("有意思", ranked[0][1].vibe_tag)
+            self.assertEqual(ranked[1][0].chat_id, "group:9802")
+
+            # 4. 消耗到 tired 档（剩 25%）：同样 4 条未读，低 ROI 水群被跳过，但高 ROI 好玩群放宽门槛可唤醒
+            app.db.advance_read_cursor("group:9801", app.db.get_latest_seq("group:9801"))
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=7500,
+                cached_tokens=0,
+                completion_tokens=0,
+                now=now,
+            )
+            should_wake_low, reason_low, _ = app.state.should_wake_for_heartbeat(
+                app.db.get_unread_summaries(), now=now
+            )
+            self.assertFalse(should_wake_low)
+            self.assertIn("energy_tired_unread", reason_low)
+
+            for i in range(3):
+                await transport.inject_message(
+                    chat_id="group:9801",
+                    chat_name="好玩技术群",
+                    sender_id="51001",
+                    sender_name="好玩群友",
+                    content=f"有趣讨论 {i}",
+                )
+            should_wake_high, reason_high, top_chat = app.state.should_wake_for_heartbeat(
+                app.db.get_unread_summaries(), now=now
+            )
+            self.assertTrue(should_wake_high)
+            self.assertIn("roi_pass", reason_high)
+            self.assertIsNotNone(top_chat)
+            self.assertEqual(top_chat.chat_id, "group:9801")
+
+            # 5. 验证心情随时间向 50 自然回归
+            app.state.psyche.mood.apply_delta(30.0, vibe="great", now=now)
+            score_peak = app.state.psyche.mood.evaluate(now).score
+            score_later = app.state.psyche.mood.evaluate(now + 4 * 3600).score
+            self.assertLess(abs(score_later - 50.0), abs(score_peak - 50.0))
+        finally:
+            await app.stop()
+
+    async def test_developer_token_feeding_cli_webui_and_wake_notice(self) -> None:
+        """验证开发者「投喂 Token」全链路：CLI 与 WebUI POST /api/feed 提高本日精力上限与心情、下次唤醒收到特殊提示且消费后不重复。"""
+        import httpx
+
+        from katbot.state.cli import feed_tokens_cli
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "f1",
+                            "close_session",
+                            {"short_term_memo": "收到投喂很开心", "session_vibe": "good"},
+                        )
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "f2",
+                            "close_session",
+                            {"short_term_memo": "第二次醒来不再重复投喂提示"},
+                        )
+                    ]
+                ),
+            ]
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.energy.hourly_effective_budget = 200_000
+        cfg.energy.daily_effective_budget = 100_000
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        await app.start()
+        try:
+            assert app.webui is not None
+            base_url = app.webui.url
+
+            # 先消耗掉 80_000 当日额度，使当日精力降到 20%
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=80_000,
+                cached_tokens=0,
+                completion_tokens=0,
+            )
+            before_energy = app.state.psyche.energy_engine.evaluate()
+            before_mood = app.state.psyche.mood.evaluate()
+            self.assertAlmostEqual(before_energy.day_energy, 0.20, places=2)
+
+            # 1. 通过 WebUI POST /api/feed 投喂 60_000 Token
+            async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+                r_feed = await client.post(
+                    "/api/feed",
+                    json={"amount": 60_000, "note": "晚上加个鸡腿"},
+                )
+                self.assertEqual(r_feed.status_code, 200)
+                body = r_feed.json()
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["feed"]["amount"], 60_000)
+                self.assertGreater(body["mood"]["score"], before_mood.score)
+
+                ov = (await client.get("/api/overview")).json()
+                self.assertEqual(ov["psyche"]["energy"]["fed_today"], 60_000)
+                self.assertEqual(ov["psyche"]["energy"]["daily_effective_budget"], 160_000)
+                self.assertEqual(len(ov["feeds"]["pending"]), 1)
+
+            # 2. 通过 CLI 工具函数再投喂 40_000 Token（验证 SQLite WAL 跨路径热生效）
+            cli_res = feed_tokens_cli(cfg, 40_000, note="再补一杯冰美式")
+            self.assertEqual(cli_res["feed"]["amount"], 40_000)
+
+            after_energy = app.state.psyche.energy_engine.evaluate()
+            # 当日总额度 100k + 60k + 40k = 200k，已用 80k -> 剩余 60%
+            self.assertEqual(after_energy.daily_effective_budget, 200_000)
+            self.assertGreater(after_energy.day_energy, 0.55)
+
+            # 3. 唤醒 Session 1 -> 应当看到特殊投喂提示，包含两条投喂与附言
+            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="巡检")
+            s1_wake = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"][1]["content"]
+            self.assertIn("收到开发者的特殊投喂", s1_wake)
+            self.assertIn("晚上加个鸡腿", s1_wake)
+            self.assertIn("再补一杯冰美式", s1_wake)
+
+            # 4. 再次唤醒 Session 2 -> 已消费的投喂提示不再重复出现
+            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="二次巡检")
+            s2_wake = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"][1]["content"]
+            self.assertNotIn("收到开发者的特殊投喂", s2_wake)
         finally:
             await app.stop()
 

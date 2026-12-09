@@ -11,7 +11,7 @@ import sys
 from .app import KatBotApp
 from .cli_sim import run_cli_simulator
 from .config import load_config
-from .state.cli import run_memory_cli
+from .state.cli import feed_tokens_cli, run_memory_cli
 
 
 def _setup_logging(level: str) -> None:
@@ -127,6 +127,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_clear.add_argument("--yes", action="store_true", help="确认执行清空（不加仅预览统计）")
 
+    # feed 子命令：开发者向 Bot 投喂等效 Token（提高本日剩余限额 + 提升心情 + 下次醒来可见）
+    feed_parser = subparsers.add_parser(
+        "feed",
+        parents=[cfg_parent],
+        help="开发者投喂等效 Token（热生效无需重启，提高今日额度并通知 Bot 下次醒来感知）",
+    )
+    feed_parser.add_argument("amount", type=int, help="要投喂的等效 Token 数量（例如 50000）")
+    feed_parser.add_argument("-m", "--note", default="", help="可选附言（如“今天表现不错，加个鸡腿”）")
+
     return parser
 
 
@@ -134,6 +143,24 @@ def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
     config_path = getattr(args, "sub_config", None) or args.config
+
+    if args.command == "feed":
+        cfg = load_config(config_path)
+        try:
+            res = feed_tokens_cli(cfg, args.amount, note=args.note, source="cli")
+        except ValueError as exc:
+            print(f"投喂失败: {exc}")
+            sys.exit(1)
+        f = res["feed"]
+        e = res["energy"]
+        m = res["mood"]
+        print(
+            f"投喂成功！+{f['amount']:,} 等效 Token (附言: {f['note'] or '无'})\n"
+            f"- 今日总限额: {e['daily_effective_budget']:,}（今日已投喂 {e['fed_today']:,}，当前剩余 {e['remaining_today']:,.0f}）\n"
+            f"- 当前综合精力: {e['energy_pct']}% | 当前心情: {m['score']}/100 ({m['label']}, +{f['mood_bonus']})\n"
+            f"- 已写入数据库，Bot 下次醒来时会看到本次投喂通知（无需重启服务）。"
+        )
+        return
 
     if args.command == "memory":
         cfg = load_config(config_path)

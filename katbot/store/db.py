@@ -172,6 +172,47 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     at_success_ts_json TEXT NOT NULL DEFAULT '[]',
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS token_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    day_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    effective_tokens REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_usage_ts ON token_usage(ts);
+CREATE INDEX IF NOT EXISTS idx_token_usage_day ON token_usage(day_key);
+
+CREATE TABLE IF NOT EXISTS token_feeds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day_key TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    mood_bonus REAL NOT NULL DEFAULT 0.0,
+    note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'cli',
+    consumed_at REAL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_feeds_day ON token_feeds(day_key);
+CREATE INDEX IF NOT EXISTS idx_token_feeds_unconsumed ON token_feeds(consumed_at);
+
+CREATE TABLE IF NOT EXISTS roi_stats (
+    entity_key TEXT PRIMARY KEY,
+    eff_n REAL NOT NULL DEFAULT 0.0,
+    pos_weight REAL NOT NULL DEFAULT 0.0,
+    neg_weight REAL NOT NULL DEFAULT 0.0,
+    ema_mood_delta REAL NOT NULL DEFAULT 0.0,
+    ema_cost REAL NOT NULL DEFAULT 0.0,
+    last_seen_at REAL NOT NULL DEFAULT 0.0,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -1384,3 +1425,297 @@ class KatBotDB:
             (str(user_id), since_ts),
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    # ------------------------------------------------------------------
+    # Token 消耗账本、开发者投喂与预期性价比 ROI 统计
+    # ------------------------------------------------------------------
+
+    def record_token_usage(
+        self,
+        *,
+        ts: float,
+        day_key: str,
+        role: str,
+        model: str,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        reasoning_tokens: int,
+        effective_tokens: float,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO token_usage(
+                ts, day_key, role, model, prompt_tokens, cached_tokens,
+                completion_tokens, reasoning_tokens, effective_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                day_key,
+                role,
+                model,
+                int(prompt_tokens),
+                int(cached_tokens),
+                int(completion_tokens),
+                int(reasoning_tokens),
+                float(effective_tokens),
+            ),
+        )
+        self._conn.commit()
+
+    def sum_effective_tokens_since(self, since_ts: float) -> float:
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(effective_tokens), 0.0) AS total FROM token_usage WHERE ts >= ?",
+            (since_ts,),
+        ).fetchone()
+        return float(row["total"]) if row else 0.0
+
+    def get_day_token_summary(self, day_key: str) -> dict[str, Any]:
+        """汇总指定自然日的 Token 消耗总量、KV Cache 命中率与按角色拆分。"""
+        row = self._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                COALESCE(SUM(effective_tokens), 0.0) AS effective_tokens
+            FROM token_usage
+            WHERE day_key = ?
+            """,
+            (day_key,),
+        ).fetchone()
+        by_role_rows = self._conn.execute(
+            """
+            SELECT
+                role,
+                COUNT(*) AS calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(effective_tokens), 0.0) AS effective_tokens
+            FROM token_usage
+            WHERE day_key = ?
+            GROUP BY role
+            """,
+            (day_key,),
+        ).fetchall()
+        prompt_t = int(row["prompt_tokens"]) if row else 0
+        cached_t = int(row["cached_tokens"]) if row else 0
+        cache_rate = (cached_t / prompt_t) if prompt_t > 0 else 0.0
+        return {
+            "day_key": day_key,
+            "calls": int(row["calls"]) if row else 0,
+            "prompt_tokens": prompt_t,
+            "cached_tokens": cached_t,
+            "completion_tokens": int(row["completion_tokens"]) if row else 0,
+            "reasoning_tokens": int(row["reasoning_tokens"]) if row else 0,
+            "effective_tokens": round(float(row["effective_tokens"]), 1) if row else 0.0,
+            "cache_hit_rate": round(cache_rate, 4),
+            "by_role": {
+                str(r["role"]): {
+                    "calls": int(r["calls"]),
+                    "prompt_tokens": int(r["prompt_tokens"]),
+                    "cached_tokens": int(r["cached_tokens"]),
+                    "completion_tokens": int(r["completion_tokens"]),
+                    "effective_tokens": round(float(r["effective_tokens"]), 1),
+                }
+                for r in by_role_rows
+            },
+        }
+
+    def list_hourly_token_buckets(self, *, hours: int = 24, now: float | None = None) -> list[dict[str, Any]]:
+        """返回最近 N 小时按小时聚合的等效 Token 消耗（供 WebUI 柱状图展示）。"""
+        ts = now if now is not None else time.time()
+        cur_hour_start = int(ts // 3600) * 3600
+        start_ts = cur_hour_start - (hours - 1) * 3600
+        rows = self._conn.execute(
+            """
+            SELECT
+                CAST(ts / 3600 AS INTEGER) * 3600 AS bucket_ts,
+                COALESCE(SUM(effective_tokens), 0.0) AS eff,
+                COUNT(*) AS calls
+            FROM token_usage
+            WHERE ts >= ?
+            GROUP BY bucket_ts
+            ORDER BY bucket_ts ASC
+            """,
+            (float(start_ts),),
+        ).fetchall()
+        by_bucket = {int(r["bucket_ts"]): (float(r["eff"]), int(r["calls"])) for r in rows}
+        out: list[dict[str, Any]] = []
+        for i in range(hours):
+            b = start_ts + i * 3600
+            eff, calls = by_bucket.get(b, (0.0, 0))
+            out.append({"bucket_ts": float(b), "effective_tokens": round(eff, 1), "calls": calls})
+        return out
+
+    def prune_old_token_usage(self, older_than_ts: float) -> int:
+        cur = self._conn.execute("DELETE FROM token_usage WHERE ts < ?", (older_than_ts,))
+        self._conn.commit()
+        return cur.rowcount or 0
+
+    def add_token_feed(
+        self,
+        *,
+        day_key: str,
+        amount: int,
+        mood_bonus: float,
+        note: str = "",
+        source: str = "cli",
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        ts = created_at if created_at is not None else time.time()
+        cur = self._conn.execute(
+            """
+            INSERT INTO token_feeds(day_key, amount, mood_bonus, note, source, consumed_at, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (day_key, int(amount), float(mood_bonus), note.strip(), source, ts),
+        )
+        self._conn.commit()
+        return {
+            "id": int(cur.lastrowid),
+            "day_key": day_key,
+            "amount": int(amount),
+            "mood_bonus": float(mood_bonus),
+            "note": note.strip(),
+            "source": source,
+            "consumed_at": None,
+            "created_at": ts,
+        }
+
+    def sum_day_token_feeds(self, day_key: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE day_key = ?",
+            (day_key,),
+        ).fetchone()
+        return int(row["total"]) if row else 0
+
+    def list_unconsumed_feeds(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM token_feeds
+            WHERE consumed_at IS NULL
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "day_key": str(r["day_key"]),
+                "amount": int(r["amount"]),
+                "mood_bonus": float(r["mood_bonus"]),
+                "note": str(r["note"]),
+                "source": str(r["source"]),
+                "consumed_at": None,
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def mark_feeds_consumed(self, feed_ids: list[int], now: float | None = None) -> None:
+        if not feed_ids:
+            return
+        ts = now if now is not None else time.time()
+        placeholders = ",".join("?" for _ in feed_ids)
+        self._conn.execute(
+            f"UPDATE token_feeds SET consumed_at = ? WHERE id IN ({placeholders})",
+            [ts, *feed_ids],
+        )
+        self._conn.commit()
+
+    def list_recent_feeds(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM token_feeds ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "day_key": str(r["day_key"]),
+                "amount": int(r["amount"]),
+                "mood_bonus": float(r["mood_bonus"]),
+                "note": str(r["note"]),
+                "source": str(r["source"]),
+                "consumed_at": float(r["consumed_at"]) if r["consumed_at"] is not None else None,
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def get_roi_stat(self, entity_key: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM roi_stats WHERE entity_key = ?",
+            (entity_key,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "entity_key": str(row["entity_key"]),
+            "eff_n": float(row["eff_n"]),
+            "pos_weight": float(row["pos_weight"]),
+            "neg_weight": float(row["neg_weight"]),
+            "ema_mood_delta": float(row["ema_mood_delta"]),
+            "ema_cost": float(row["ema_cost"]),
+            "last_seen_at": float(row["last_seen_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def upsert_roi_stat(self, stat: dict[str, Any]) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO roi_stats(
+                entity_key, eff_n, pos_weight, neg_weight, ema_mood_delta,
+                ema_cost, last_seen_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(entity_key) DO UPDATE SET
+                eff_n = excluded.eff_n,
+                pos_weight = excluded.pos_weight,
+                neg_weight = excluded.neg_weight,
+                ema_mood_delta = excluded.ema_mood_delta,
+                ema_cost = excluded.ema_cost,
+                last_seen_at = excluded.last_seen_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(stat["entity_key"]),
+                float(stat["eff_n"]),
+                float(stat["pos_weight"]),
+                float(stat["neg_weight"]),
+                float(stat["ema_mood_delta"]),
+                float(stat["ema_cost"]),
+                float(stat["last_seen_at"]),
+                float(stat["updated_at"]),
+            ),
+        )
+        self._conn.commit()
+
+    def list_roi_stats(self, prefix: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        if prefix:
+            rows = self._conn.execute(
+                "SELECT * FROM roi_stats WHERE entity_key LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                (f"{prefix}%", limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM roi_stats ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "entity_key": str(r["entity_key"]),
+                "eff_n": float(r["eff_n"]),
+                "pos_weight": float(r["pos_weight"]),
+                "neg_weight": float(r["neg_weight"]),
+                "ema_mood_delta": float(r["ema_mood_delta"]),
+                "ema_cost": float(r["ema_cost"]),
+                "last_seen_at": float(r["last_seen_at"]),
+                "updated_at": float(r["updated_at"]),
+            }
+            for r in rows
+        ]

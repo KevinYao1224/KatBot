@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import __version__
+from ..state.psyche import local_day_key
 from ..store.models import MemoryItem, UserProfile
 
 if TYPE_CHECKING:
@@ -96,6 +97,11 @@ def _serialize_at_gate(ev: Any) -> dict[str, Any]:
         "rate_factor": ev.rate_factor,
         "spam_factor": ev.spam_factor,
         "affinity_mult": ev.affinity_mult,
+        "energy_factor": ev.energy_factor,
+        "roi_factor": ev.roi_factor,
+        "p_joy": ev.p_joy,
+        "expected_cost_tokens": ev.expected_cost_tokens,
+        "roi": ev.roi,
         "success_60m": ev.success_60m,
         "attempts_15m": ev.attempts_15m,
         "normal_msgs_60m": ev.normal_msgs_60m,
@@ -193,21 +199,39 @@ class WebUIServer:
                 return
             method, target = parts[0].upper(), parts[1]
 
-            # 消费请求头（限制最大行数防异常连接）
+            # 解析请求头并记录 Content-Length（供 POST /api/feed 使用）
+            content_length = 0
             for _ in range(64):
                 hdr = await asyncio.wait_for(reader.readline(), timeout=5.0)
                 if not hdr or hdr in (b"\r\n", b"\n"):
                     break
+                hdr_str = hdr.decode("latin-1", errors="replace").strip()
+                if ":" in hdr_str:
+                    k, v = hdr_str.split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        try:
+                            content_length = max(0, int(v.strip()))
+                        except ValueError:
+                            content_length = 0
 
-            if method not in ("GET", "HEAD"):
-                await self._write_json(writer, 405, {"error": "Read-only WebUI: only GET is allowed"})
+            body_bytes = b""
+            if method == "POST":
+                if content_length > 4096:
+                    await self._write_json(writer, 400, {"error": "Request body too large"})
+                    return
+                if content_length > 0:
+                    body_bytes = await asyncio.wait_for(
+                        reader.readexactly(content_length), timeout=5.0
+                    )
+            elif method not in ("GET", "HEAD"):
+                await self._write_json(writer, 405, {"error": "Only GET and POST /api/feed are allowed"})
                 return
 
             parsed = urlsplit(target)
             path = parsed.path or "/"
             query = parse_qs(parsed.query, keep_blank_values=True)
 
-            await self._dispatch(writer, method, path, query)
+            await self._dispatch(writer, method, path, query, body_bytes)
         except asyncio.TimeoutError:
             pass
         except Exception as exc:
@@ -269,8 +293,33 @@ class WebUIServer:
         method: str,
         path: str,
         query: dict[str, list[str]],
+        body_bytes: bytes = b"",
     ) -> None:
         head_only = method == "HEAD"
+
+        if method == "POST":
+            if path == "/api/feed":
+                try:
+                    payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    await self._write_json(writer, 400, {"error": "Invalid JSON body"})
+                    return
+                try:
+                    amount = int(payload.get("amount") or 0)
+                except (TypeError, ValueError):
+                    await self._write_json(writer, 400, {"error": "amount must be an integer"})
+                    return
+                if amount <= 0 or amount > 10_000_000:
+                    await self._write_json(
+                        writer, 400, {"error": "amount must be between 1 and 10,000,000"}
+                    )
+                    return
+                note = str(payload.get("note") or "").strip()[:120]
+                res = self._app.state.feed_tokens(amount, note=note, source="webui")
+                await self._write_json(writer, 200, {"ok": True, **res})
+                return
+            await self._write_json(writer, 405, {"error": f"POST not allowed on {path}"})
+            return
 
         if path in ("/", "/index.html"):
             html_bytes = _DASHBOARD_PATH.read_bytes()
@@ -369,13 +418,17 @@ class WebUIServer:
         rhythm = state.psyche.rhythm
         rhythm.maybe_decay(now)
 
-        # 同时计算非活跃态与活跃态两套稳态配额，方便开发者一眼对比
-        h_rest = state.psyche.homeostasis.evaluate(now, is_active=False)
-        h_active = state.psyche.homeostasis.evaluate(now, is_active=True)
-        h_cur = h_active if rhythm.state.value == "active" else h_rest
+        # 同时计算非活跃态与活跃态两套 Token 双池精力配额
+        e_rest = state.psyche.energy_engine.evaluate(now, is_active=False)
+        e_active = state.psyche.energy_engine.evaluate(now, is_active=True)
+        e_cur = e_active if rhythm.state.value == "active" else e_rest
+        mood_snap = state.psyche.mood.evaluate(now)
 
-        # 将 fatigue ∈ [-0.4, 1.0] 映射为直观的精力值 0~100%（fatigue=-0.4 -> 100%, 0 -> 75%, 1.0 -> 0%）
-        energy_pct = round(max(0.0, min(100.0, (1.0 - h_cur.fatigue) / 1.4 * 100.0)), 1)
+        day_key = local_day_key(now)
+        day_usage = app.db.get_day_token_summary(day_key)
+        hourly_buckets = app.db.list_hourly_token_buckets(hours=24, now=now)
+        pending_feeds = state.psyche.list_pending_feeds()
+        recent_feeds = app.db.list_recent_feeds(limit=15)
 
         handoff = state.short_term.load_handoff()
         last_wake = state.short_term.load_last_wake()
@@ -391,9 +444,6 @@ class WebUIServer:
             "memory": app.cfg.llm.route("memory").model,
             "embedding": emb_cfg.model if emb_cfg else "(未启用 / 纯 FTS5)",
         }
-
-        recent_sessions = state.psyche.homeostasis.get_recent_sessions(now)
-        recent_sessions.sort(key=lambda s: s["end"], reverse=True)
 
         return {
             "now": now,
@@ -443,6 +493,15 @@ class WebUIServer:
                     "dynamic_near_age_max_mult": app.cfg.horizon.dynamic_near_age_max_mult,
                     "dynamic_mid_max_mult": app.cfg.horizon.dynamic_mid_max_mult,
                 },
+                "energy_cfg": {
+                    "hourly_effective_budget": app.cfg.energy.hourly_effective_budget,
+                    "daily_effective_budget": app.cfg.energy.daily_effective_budget,
+                    "prompt_weight": app.cfg.energy.prompt_weight,
+                    "cached_weight": app.cfg.energy.cached_weight,
+                    "completion_weight": app.cfg.energy.completion_weight,
+                    "chatter_soft_msgs_15m": app.cfg.energy.chatter_soft_msgs_15m,
+                    "chatter_hard_msgs_15m": app.cfg.energy.chatter_hard_msgs_15m,
+                },
             },
             "counts": app.db.get_table_counts(),
             "runtime": {
@@ -470,25 +529,58 @@ class WebUIServer:
                     ),
                     "has_brief_rest_override": rhythm.has_one_shot_override,
                 },
-                "homeostasis": {
-                    "enabled": app.cfg.homeostasis.enabled,
-                    "energy_pct": energy_pct,
-                    "fatigue": h_cur.fatigue,
-                    "state_label": h_cur.state_label,
-                    "msgs_15m": h_cur.msgs_15m,
-                    "msgs_60m": h_cur.msgs_60m,
-                    "active_ratio_30m": round(h_cur.active_ratio_30m, 4),
-                    "quiet_minutes": round(h_cur.quiet_minutes, 1),
-                    "min_unread_to_wake_rest": h_rest.min_unread_to_wake,
-                    "min_unread_to_wake_active": h_active.min_unread_to_wake,
-                    "tick_multiplier": h_cur.tick_multiplier,
-                    "at_cooldown_multiplier": h_cur.at_cooldown_multiplier,
-                    "effective_max_messages_rest": h_rest.effective_max_messages,
-                    "effective_max_messages_active": h_active.effective_max_messages,
-                    "effective_max_steps_rest": h_rest.effective_max_steps,
-                    "effective_max_steps_active": h_active.effective_max_steps,
-                    "recent_sessions": recent_sessions[:25],
+                "mood": {
+                    "score": mood_snap.score,
+                    "label": mood_snap.label,
+                    "last_vibe": mood_snap.last_vibe,
+                    "updated_at": mood_snap.updated_at,
                 },
+                "energy": {
+                    "enabled": app.cfg.energy.enabled,
+                    "tier": e_cur.tier,
+                    "energy_pct": e_cur.energy_pct,
+                    "hour_energy_pct": e_cur.hour_energy_pct,
+                    "day_energy_pct": e_cur.day_energy_pct,
+                    "fatigue": e_cur.fatigue,
+                    "used_60m": e_cur.used_60m,
+                    "hourly_budget": e_cur.hourly_budget,
+                    "used_today": e_cur.used_today,
+                    "daily_base_budget": e_cur.daily_base_budget,
+                    "fed_today": e_cur.fed_today,
+                    "daily_effective_budget": e_cur.daily_effective_budget,
+                    "remaining_today": e_cur.remaining_today,
+                    "msgs_15m": e_cur.msgs_15m,
+                    "chatter_throttled": e_cur.chatter_throttled,
+                    "state_label": e_cur.state_label,
+                    "min_unread_to_wake_rest": e_rest.min_unread_to_wake,
+                    "min_unread_to_wake_active": e_active.min_unread_to_wake,
+                    "tick_multiplier": e_cur.tick_multiplier,
+                    "at_cooldown_multiplier": e_cur.at_cooldown_multiplier,
+                    "at_energy_multiplier": e_cur.at_energy_multiplier,
+                    "allow_active": e_cur.allow_active,
+                    "allow_skim_llm": e_cur.allow_skim_llm,
+                    "consolidation_mode": e_cur.consolidation_mode,
+                    "effective_max_messages_rest": e_rest.effective_max_messages,
+                    "effective_max_messages_active": e_active.effective_max_messages,
+                    "effective_max_steps_rest": e_rest.effective_max_steps,
+                    "effective_max_steps_active": e_active.effective_max_steps,
+                },
+                # 兼容字段别名，指向同源 energy 数据
+                "homeostasis": {
+                    "enabled": app.cfg.energy.enabled,
+                    "energy_pct": e_cur.energy_pct,
+                    "fatigue": e_cur.fatigue,
+                    "state_label": e_cur.state_label,
+                    "msgs_15m": e_cur.msgs_15m,
+                },
+            },
+            "token_usage": {
+                "today": day_usage,
+                "hourly_24h": hourly_buckets,
+            },
+            "feeds": {
+                "pending": pending_feeds,
+                "recent": recent_feeds,
             },
             "short_term": {
                 "handoff": {
@@ -545,9 +637,24 @@ class WebUIServer:
         }
 
     def _build_chats(self) -> dict[str, Any]:
+        now = time.time()
+        chats = self._app.db.list_chat_cursor_stats(limit=100)
+        for ch in chats:
+            roi_ev = self._app.state.evaluate_group_roi(ch["chat_id"], now)
+            ch["roi"] = {
+                "samples": roi_ev.samples,
+                "p_joy": roi_ev.p_joy,
+                "expected_cost_tokens": roi_ev.expected_cost_tokens,
+                "relative_cost": roi_ev.relative_cost,
+                "roi": roi_ev.roi,
+                "exploration_bonus": roi_ev.exploration_bonus,
+                "priority_score": roi_ev.priority_score,
+                "ema_mood_delta": roi_ev.ema_mood_delta,
+                "vibe_tag": roi_ev.vibe_tag,
+            }
         return {
-            "now": time.time(),
-            "chats": self._app.db.list_chat_cursor_stats(limit=100),
+            "now": now,
+            "chats": chats,
         }
 
     def _build_chat_messages(self, chat_id: str, *, limit: int = 40) -> dict[str, Any] | None:
@@ -653,7 +760,7 @@ class WebUIServer:
         profs = self._app.state.people.list_all(limit=300)
         users = []
         for pr in profs:
-            ev = self._app.state.people.evaluate_at_gate(pr.user_id, now)
+            ev = self._app.state.evaluate_at_gate(pr.user_id, now)
             users.append(
                 _serialize_user_summary(
                     pr,
@@ -682,7 +789,7 @@ class WebUIServer:
         prof = self._app.state.people.get(user_id) or self._app.state.people.find(user_id)
         if prof is None:
             return None
-        ev = self._app.state.people.evaluate_at_gate(prof.user_id, now)
+        ev = self._app.state.evaluate_at_gate(prof.user_id, now)
 
         # 该用户专属作用域记忆
         scoped_rows = self._app.db.list_memories_by_scope("user", prof.user_id, limit=50)

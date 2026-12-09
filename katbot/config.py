@@ -246,21 +246,56 @@ class SessionConfig:
 
 
 @dataclass(slots=True)
-class HomeostasisConfig:
-    """自我统计与社交电量负反馈稳态参数配置。"""
+class EnergyConfig:
+    """Token 双池精力引擎、心情条、预期消耗 ROI 与投喂参数配置。"""
 
     enabled: bool = True
-    soft_msgs_15m: int = 4  # 近 15 分钟发满 4 句起触发温和负反馈
-    hard_msgs_15m: int = 8  # 近 15 分钟发满 8 句起进入高疲劳冷却态
-    soft_msgs_60m: int = 14  # 近 60 分钟发超 14 句叠加疲劳
-    target_active_ratio_30m: float = 0.12  # 近 30 分钟活跃时间占比基线（12%）
-    max_active_ratio_30m: float = 0.35  # 活跃占比达到 35% 视为满负荷疲劳
-    mid_fatigue_min_unread: int = 3  # 轻中度疲劳时普通心跳至少需 3 条未读才唤醒
-    high_fatigue_min_unread: int = 6  # 高疲劳冷却时普通心跳至少需 6 条未读才唤醒
-    max_tick_multiplier: float = 2.5  # 高疲劳时心跳间隔与 @ 冷却最高拉长倍率
-    quiet_boost_minutes: float = 45.0  # 连续安静超过 45 分钟给予正补偿
-    quiet_quota_bonus: int = 1  # 久未发言时单次发言配额增量
-    quiet_steps_bonus: int = 2  # 久未发言时单次最大步数增量
+    # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
+    prompt_weight: float = 1.0
+    cached_weight: float = 0.2
+    completion_weight: float = 3.0
+    # 双池等效 Token 预算（默认适配 Flash 模型日常群聊）
+    hourly_effective_budget: int = 80_000
+    daily_effective_budget: int = 600_000
+    # 四级精力分段阈值
+    abundant_threshold: float = 0.70
+    normal_threshold: float = 0.35
+    tired_threshold: float = 0.15
+    # 极简 15 分钟防刷屏刹车（与 Token 精力正交）
+    chatter_soft_msgs_15m: int = 6
+    chatter_hard_msgs_15m: int = 10
+    # 心情条参数
+    mood_baseline: float = 50.0
+    mood_half_life_hours: float = 4.0
+    # 预期消耗 ROI 与探索加成参数
+    roi_base_cost_tokens: float = 8_000.0
+    roi_prior_alpha: float = 1.5
+    roi_prior_beta: float = 1.5
+    roi_decay: float = 0.85
+    roi_exploration_weight: float = 0.12
+    # 开发者投喂 Token 的心情加成参数
+    feed_mood_per_10k: float = 1.5
+    feed_mood_max_bonus: float = 12.0
+    # 精力处于 normal(35%-70%) 时后台记忆巩固蓄水门槛
+    consolidation_batch_min_msgs: int = 10
+
+
+@dataclass(slots=True)
+class HomeostasisConfig:
+    """旧版自我统计稳态配置（保留以向后兼容旧 config.toml，核心控制已升级由 [energy] 接管）。"""
+
+    enabled: bool = True
+    soft_msgs_15m: int = 4
+    hard_msgs_15m: int = 8
+    soft_msgs_60m: int = 14
+    target_active_ratio_30m: float = 0.12
+    max_active_ratio_30m: float = 0.35
+    mid_fatigue_min_unread: int = 3
+    high_fatigue_min_unread: int = 6
+    max_tick_multiplier: float = 2.5
+    quiet_boost_minutes: float = 45.0
+    quiet_quota_bonus: int = 1
+    quiet_steps_bonus: int = 2
 
 
 @dataclass(slots=True)
@@ -330,6 +365,7 @@ class KatBotConfig:
     transport: TransportConfig = field(default_factory=TransportConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     rhythm: RhythmConfig = field(default_factory=RhythmConfig)
+    energy: EnergyConfig = field(default_factory=EnergyConfig)
     homeostasis: HomeostasisConfig = field(default_factory=HomeostasisConfig)
     profiles: ProfilesConfig = field(default_factory=ProfilesConfig)
     horizon: HorizonConfig = field(default_factory=HorizonConfig)
@@ -400,6 +436,7 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     _merge_dataclass(cfg.prompts, prompts_raw)
     _merge_dataclass(cfg.transport, raw.get("transport"))
     _merge_dataclass(cfg.rhythm, raw.get("rhythm"))
+    _merge_dataclass(cfg.energy, raw.get("energy"))
     _merge_dataclass(cfg.homeostasis, raw.get("homeostasis"))
     _merge_dataclass(cfg.profiles, raw.get("profiles"))
     _merge_dataclass(cfg.horizon, raw.get("horizon"))

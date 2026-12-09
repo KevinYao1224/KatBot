@@ -74,7 +74,17 @@ class MockLLMClient(BaseLLMClient):
             )
 
         if self._script:
-            return self._script.popleft()
+            resp = self._script.popleft()
+            if resp.usage:
+                self._emit_usage(
+                    role=role,
+                    model="mock-llm",
+                    prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
+                    cached_tokens=int(resp.usage.get("cached_tokens") or 0),
+                    completion_tokens=int(resp.usage.get("completion_tokens") or 0),
+                    reasoning_tokens=int(resp.usage.get("reasoning_tokens") or 0),
+                )
+            return resp
 
         # 启发式演示模式：根据当前 Session 已经调用过的工具决定下一步
         return self._heuristic_step(messages)

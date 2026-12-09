@@ -111,7 +111,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         )
         if updated is None:
             return f"没找到名为 '{ref}' 的群友档案。"
-        ev = state.people.evaluate_at_gate(updated.user_id)
+        ev = state.evaluate_at_gate(updated.user_id)
         display_name = updated.canonical_name or updated.last_nickname or updated.user_id
         if updated.last_nickname and updated.last_nickname.casefold() != display_name.casefold():
             display_name = f"{display_name}（现名：{updated.last_nickname}）"
