@@ -27,9 +27,11 @@ class MockLLMClient(BaseLLMClient):
         scripted_responses: list[LLMResponse] | None = None,
         *,
         embed_fn: Callable[[list[str]], list[list[float]] | None] | None = None,
+        memory_response: str | None = None,
     ) -> None:
         self._script: deque[LLMResponse] = deque(scripted_responses or [])
         self._embed_fn = embed_fn
+        self._memory_response = memory_response
         self.call_history: list[dict[str, Any]] = []
         self.embed_calls: list[list[str]] = []
 
@@ -66,8 +68,10 @@ class MockLLMClient(BaseLLMClient):
             )
 
         if role == "memory":
-            # 模拟后台记忆巩固：返回合法空或轻量提取 JSON
-            return LLMResponse(content='{"operations": []}')
+            # 模拟后台记忆巩固：支持测试自定义返回 JSON，默认返回合法空结构
+            return LLMResponse(
+                content=self._memory_response or '{"operations": [], "profile_updates": []}'
+            )
 
         if self._script:
             return self._script.popleft()

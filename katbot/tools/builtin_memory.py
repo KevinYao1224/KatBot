@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..memory.manager import MemoryManager
 from ..skills.manager import SkillManager
 from ..store.db import KatBotDB
 from ..utils import format_relative_time
 from .registry import ToolBroker, ToolExecutionContext, ToolSpec
+
+if TYPE_CHECKING:
+    from ..memory.profiles import UserProfileManager
 
 
 def register_memory_and_skill_tools(
@@ -18,6 +21,7 @@ def register_memory_and_skill_tools(
     db: KatBotDB,
     memory: MemoryManager,
     skills: SkillManager,
+    profiles: UserProfileManager | None = None,
 ) -> None:
     """注册长期记忆查询/记录、计划管理以及 Skill 动态加载工具。"""
 
@@ -107,6 +111,45 @@ def register_memory_and_skill_tools(
         extra = f"\n\n[本轮已为你解锁专属工具：{', '.join(activated)}]" if activated else ""
         return f"=== 技能【{skill.name}】说明 ===\n{skill.instructions}{extra}"
 
+    async def handle_check_person(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
+        if profiles is None:
+            return "当前未启用人物印象档案。"
+        ref = str(args.get("name_or_id") or "").strip()
+        if not ref:
+            return "请提供要查看的人名、外号或 QQ 号。"
+        prof = db.find_user_profile(ref)
+        if prof is None:
+            return f"暂时没有关于 '{ref}' 的人物档案，可能还不熟。"
+        card = profiles.format_person_card(prof)
+        rel_mems = await memory.recall(f"{prof.last_nickname} {prof.user_id}", top_k=3)
+        if rel_mems:
+            card += "\n相关记忆：\n" + memory.format_memories_as_impressions(rel_mems)
+        return card
+
+    async def handle_update_person_impression(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
+        if profiles is None:
+            return "当前未启用人物印象档案。"
+        ref = str(args.get("name_or_id") or "").strip()
+        if not ref:
+            return "请指明要更新印象的群友昵称或 QQ 号。"
+        impression = args.get("impression")
+        familiarity = args.get("familiarity")
+        affinity_delta = args.get("affinity_delta")
+        updated = profiles.update_impression(
+            ref,
+            impression=str(impression) if impression is not None else None,
+            familiarity=str(familiarity) if familiarity is not None else None,
+            affinity_delta=float(affinity_delta) if affinity_delta is not None else None,
+        )
+        if updated is None:
+            return f"没找到名为 '{ref}' 的群友档案。"
+        ev = profiles.evaluate_at_gate(updated.user_id)
+        return (
+            f"已更新对 {updated.last_nickname} 的印象（熟络度={updated.familiarity}，"
+            f"好感={updated.affinity:+.2f}，当前@响应概率约 {ev.accept_prob:.0%}）。"
+            "请自然继续，不要向对方播报你修改了他的好感度。"
+        )
+
     broker.register_many(
         [
             ToolSpec(
@@ -162,6 +205,42 @@ def register_memory_and_skill_tools(
                     "required": ["action"],
                 },
                 handler=handle_manage_plan,
+                core=True,
+            ),
+            ToolSpec(
+                name="check_person",
+                description="查看某位群友的个人印象档案（历史外号、熟络度、好感值、近期@频率与相关记忆）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name_or_id": {"type": "string", "description": "群友昵称、外号或 QQ 号"}
+                    },
+                    "required": ["name_or_id"],
+                },
+                handler=handle_check_person,
+                core=True,
+            ),
+            ToolSpec(
+                name="update_person_impression",
+                description=(
+                    "更新对某位群友的1-2句个人印象或微调好感修正值（affinity_delta ∈ [-0.35, +0.25]）。"
+                    "如果觉得某人老爱无聊刷@没啥意思，可以顺手调低 affinity_delta（如 -0.2），以后程序会更高概率自动无视他的@；"
+                    "觉得聊得有趣也可小幅调高。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name_or_id": {"type": "string", "description": "群友昵称或 QQ 号"},
+                        "impression": {"type": "string", "description": "简短口语化的1-2句人物印象"},
+                        "familiarity": {"type": "string", "enum": ["陌生", "眼熟", "熟络"]},
+                        "affinity_delta": {
+                            "type": "number",
+                            "description": "好感变化量（负数为降好感/更易忽略其@，正数为升好感，范围 -0.35~+0.25）",
+                        },
+                    },
+                    "required": ["name_or_id"],
+                },
+                handler=handle_update_person_impression,
                 core=True,
             ),
             ToolSpec(

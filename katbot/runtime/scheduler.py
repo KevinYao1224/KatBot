@@ -83,12 +83,12 @@ class CognitiveScheduler:
                 pass
             self._main_task = None
 
-    def submit_signal(self, signal: WakeSignal) -> None:
-        """向调度器提交唤醒信号（可在任意异步回调中非阻塞调用）。
+    def submit_signal(self, signal: WakeSignal) -> bool:
+        """向调度器提交唤醒信号（可在任意异步回调中非阻塞调用），返回 True 表示被接受处理。
 
         防刷屏保护（仅针对普通群友 AT_BOT，管理员与特殊私聊始终豁免）：
         - 深夜 SLEEPING 且 ignore_at_during_sleep=True 时，忽略普通 @ 强唤醒（消息仍在蓄水池，天亮可见）；
-        - 距上次 @ 唤醒未满 at_wake_cooldown_sec 时，降级进普通蓄水池，不再反复秒拉新 Session。
+        - 距上次 @ 唤醒未满动态冷却时间时，降级进普通蓄水池，不再反复秒拉新 Session。
         """
         if signal.reason == WakeReason.AT_BOT:
             now = time.time()
@@ -98,7 +98,7 @@ class CognitiveScheduler:
                 and self._rhythm.state == RhythmState.SLEEPING
             ):
                 logger.info("深夜休眠期，忽略普通群友 @ 强唤醒（已留存未读池）")
-                return
+                return False
             at_cooldown = self._cfg.rhythm.at_wake_cooldown_sec
             if self._homeostasis is not None:
                 at_cooldown *= self._homeostasis.evaluate(now).at_cooldown_multiplier
@@ -107,14 +107,15 @@ class CognitiveScheduler:
                     "@ 强唤醒处于冷却期（动态 %.0fs），已降级留存未读池",
                     at_cooldown,
                 )
-                return
+                return False
             self._last_at_wake_at = now
 
         if self._session_active:
             notice = signal.summary or f"收到来自 {signal.chat_id or '外部'} 的新动态 ({signal.reason.value})"
             self._bus.push_notice(notice, interrupt_listen=signal.interrupt_active)
-            return
+            return True
         self._bus.emit_wake(signal)
+        return True
 
     async def _loop(self) -> None:
         while self._running:

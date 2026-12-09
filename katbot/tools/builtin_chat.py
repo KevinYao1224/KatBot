@@ -25,6 +25,7 @@ from ..utils import format_clock_time, format_relative_time, parse_relative_time
 from .registry import ChatViewport, ToolBroker, ToolExecutionContext, ToolSpec
 
 if TYPE_CHECKING:
+    from ..memory.profiles import UserProfileManager
     from ..prompts.manager import PromptManager
 
 _SKIM_SUBAGENT_PROMPT = """你是一个刚快速划过一段 QQ 聊天记录的普通群友。
@@ -73,6 +74,7 @@ def register_chat_tools(
     llm: BaseLLMClient,
     bus: AsyncEventBus,
     prompts: PromptManager | None = None,
+    profiles: UserProfileManager | None = None,
 ) -> None:
     """向中间层注册全部聊天、视野、连聊与会话退场核心工具。"""
 
@@ -175,7 +177,13 @@ def register_chat_tools(
                 "若好奇前情，可用 scroll_up 往上翻一屏，或用 skim_chat 扫一眼大概印象)"
             )
         body = _format_messages_verbatim(latest_msgs, bot_cfg=cfg.bot)
-        return f"{header}\n最新 {len(latest_msgs)} 条消息：\n{body}"
+        briefs = ""
+        if profiles is not None:
+            speaker_ids = [m.sender_id for m in reversed(latest_msgs) if not m.is_self]
+            brief_txt = profiles.format_briefs_for_speakers(speaker_ids)
+            if brief_txt:
+                briefs = f"\n\n{brief_txt}"
+        return f"{header}\n最新 {len(latest_msgs)} 条消息：\n{body}{briefs}"
 
     # ------------------------------------------------------------------
     # Tool 2: scroll_up —— 相对当前视口向上翻屏（近景原文 / 中景提示速览 / 远景翻不到）

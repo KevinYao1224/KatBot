@@ -857,6 +857,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         )
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
+        cfg.profiles.enabled = False  # 本测试专注验证全局冷却与睡眠防线，关闭个体随机丢弃门控以保确定性
         cfg.rhythm.at_wake_cooldown_sec = 60.0
         cfg.rhythm.ignore_at_during_sleep = True
         # 设为无睡眠时段以测白天逻辑
@@ -993,6 +994,170 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap_recovered.effective_max_messages, 3)
         finally:
             await app.stop()
+
+    async def test_user_profiles_at_prob_negative_feedback_affinity_and_tools(self) -> None:
+        """验证群成员个人档案、个体 @ 概率忽略门控（管理员豁免/普通50%/负反馈/好感修正）、工具与导入导出。"""
+        from katbot.memory.cli import clear_memory_data, export_memory_data, import_memory_data
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                # 1. 打开群聊看到眼熟发言人提示 -> 主动调低无聊刷@群友的好感 -> 查档案 -> 结束
+                LLMResponse(tool_calls=[ToolCall("p1", "open_chat", {"chat_id": "group:9200"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "p2",
+                            "update_person_impression",
+                            {
+                                "name_or_id": "刷屏哥",
+                                "impression": "老爱无聊刷@没啥干货",
+                                "familiarity": "眼熟",
+                                "affinity_delta": -0.30,
+                            },
+                        )
+                    ]
+                ),
+                LLMResponse(tool_calls=[ToolCall("p3", "check_person", {"name_or_id": "刷屏哥"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("p4", "close_session", {"short_term_memo": "记下了刷屏哥并调低了好感"})
+                    ]
+                ),
+            ],
+            memory_response=(
+                '{"operations": [], "profile_updates": ['
+                '{"user_id": "20002", "nickname": "段子手", '
+                '"impression": "很会接梗的群友", "familiarity": "熟络", "affinity_delta": 0.15}'
+                "]}"
+            ),
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.bot.admin_ids = ["10000"]
+        cfg.bot.special_private_ids = ["88888"]
+        cfg.memory.enable_background_consolidation = True
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            t0 = time.time()
+
+            # 1. 管理员与特殊私聊用户：100% 豁免（忽略概率 = 0.0）
+            ev_admin = app.profiles.evaluate_at_gate("10000", t0)
+            self.assertTrue(ev_admin.exempt)
+            self.assertEqual(ev_admin.accept_prob, 1.0)
+            self.assertEqual(ev_admin.ignore_prob, 0.0)
+
+            ev_special = app.profiles.evaluate_at_gate("88888", t0)
+            self.assertTrue(ev_special.exempt)
+            self.assertEqual(ev_special.accept_prob, 1.0)
+            self.assertEqual(ev_special.ignore_prob, 0.0)
+
+            # 2. 新普通群友：默认 50% 接受、50% 忽略
+            ev_fresh = app.profiles.evaluate_at_gate("20001", t0)
+            self.assertFalse(ev_fresh.exempt)
+            self.assertAlmostEqual(ev_fresh.accept_prob, 0.50, places=3)
+            self.assertAlmostEqual(ev_fresh.ignore_prob, 0.50, places=3)
+
+            # 3. 连续成功 @ 醒 Bot -> 个体负反馈平滑压低响应概率
+            app.profiles.record_at_success("20001", t0 - 120)
+            app.profiles.record_at_success("20001", t0 - 60)
+            app.profiles.record_at_success("20001", t0 - 10)
+            ev_after_at = app.profiles.evaluate_at_gate("20001", t0)
+            self.assertEqual(ev_after_at.success_60m, 3)
+            self.assertLess(ev_after_at.accept_prob, 0.25)
+
+            # 4. 对比高频正常发言群友：正常发言越多，稳态每小时目标 T(u) 略高（对数相关）
+            for i in range(15):
+                await transport.inject_message(
+                    chat_id="group:9200",
+                    chat_name="档案测试群",
+                    sender_id="20002",
+                    sender_name="段子手",
+                    content=f"正常聊天内容 {i}",
+                )
+            ev_talker = app.profiles.evaluate_at_gate("20002", time.time())
+            self.assertGreater(ev_talker.target_per_hour, ev_fresh.target_per_hour)
+
+            # 5. 验证改名追踪（alias）+ 工具 update_person_impression / check_person + open_chat 眼熟提示
+            await transport.inject_message(
+                chat_id="group:9200",
+                chat_name="档案测试群",
+                sender_id="20001",
+                sender_name="原名小张",
+                content="大家好",
+            )
+            await transport.inject_message(
+                chat_id="group:9200",
+                chat_name="档案测试群",
+                sender_id="20001",
+                sender_name="刷屏哥",
+                content="@你 在吗在吗",
+                is_at_bot=True,
+            )
+            # 先给段子手一个初始印象，验证 open_chat 会附带【眼熟的发言人】
+            app.profiles.update_impression("20002", impression="群里活跃气氛担当", familiarity="眼熟")
+            ev_before_low_aff = app.profiles.evaluate_at_gate("20001", t0)
+
+            await app.trigger_manual_wake()
+            # 等待后台巩固完成并写回 profile_updates
+            await app.bus.wait_background_tasks(timeout=3.0)
+
+            final_msgs = llm.call_history[3]["messages"]
+            tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
+            self.assertIn("【眼熟的发言人】", tool_outputs[0])
+            self.assertIn("段子手", tool_outputs[0])
+            self.assertIn("已更新对 刷屏哥 的印象", tool_outputs[1])
+            self.assertIn("原名小张", tool_outputs[2])
+            self.assertIn("老爱无聊刷@没啥干货", tool_outputs[2])
+
+            # 调低好感后，刷屏哥的接受概率比降好感前更低，好感为 -0.30
+            prof_spammer = app.db.get_user_profile("20001")
+            self.assertIsNotNone(prof_spammer)
+            self.assertAlmostEqual(prof_spammer.affinity, -0.30, places=3)
+            ev_low_aff = app.profiles.evaluate_at_gate("20001", t0)
+            self.assertLess(ev_low_aff.accept_prob, ev_before_low_aff.accept_prob)
+
+            # 正好感提升概率（受 max_at_accept_prob = 0.85 上限保护）
+            app.profiles.update_impression("20002", affinity_delta=0.25)
+            app.profiles.update_impression("20002", affinity_delta=0.25)
+            ev_high_aff = app.profiles.evaluate_at_gate("20002", time.time())
+            self.assertGreater(ev_high_aff.accept_prob, 0.50)
+            self.assertLessEqual(ev_high_aff.accept_prob, cfg.profiles.max_at_accept_prob)
+
+            # 后台巩固应已顺带更新 20002 的熟络度为“熟络”
+            prof_talker = app.db.get_user_profile("20002")
+            self.assertEqual(prof_talker.familiarity, "熟络")
+            self.assertIn("接梗", prof_talker.impression)
+
+            # 6. 确定性验证 roll_at_acceptance 掷骰边界
+            ok_low, _ = app.profiles.roll_at_acceptance("20001", now=t0, rng_value=0.01)
+            ok_high, _ = app.profiles.roll_at_acceptance("20001", now=t0, rng_value=0.99)
+            self.assertTrue(ok_low)
+            self.assertFalse(ok_high)
+        finally:
+            await app.stop()
+
+        # 7. 验证 export / clear(scope="profiles") / import 无损保留 user_profiles
+        backup_json = self._tmp_dir / "profiles_backup.json"
+        exp = export_memory_data(cfg, backup_json, fmt="json")
+        self.assertGreaterEqual(exp["profiles"], 2)
+
+        removed = clear_memory_data(cfg, scope="profiles")
+        self.assertGreaterEqual(removed["user_profiles"], 2)
+
+        imp = await import_memory_data(cfg, backup_json, replace=False)
+        self.assertGreaterEqual(imp["profiles"], 2)
+
+        from katbot.store.db import KatBotDB
+
+        db_verify = KatBotDB(cfg.db_path)
+        try:
+            restored = db_verify.get_user_profile("20001")
+            self.assertIsNotNone(restored)
+            self.assertIn("老爱无聊刷@没啥干货", restored.impression)
+            self.assertAlmostEqual(restored.affinity, -0.30, places=3)
+        finally:
+            db_verify.close()
 
 
 if __name__ == "__main__":

@@ -113,13 +113,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--no-plans", action="store_true", help="不导入计划栈")
     p_import.add_argument("--no-handoff", action="store_true", help="不覆盖短期交接状态")
 
+    # memory profiles
+    p_prof = mem_sub.add_parser("profiles", parents=[cfg_parent], help="查看群成员个人印象档案、好感与实时@响应概率")
+    p_prof.add_argument("-n", "--limit", type=int, default=30, help="最多显示人数（默认 30）")
+
     # memory clear
     p_clear = mem_sub.add_parser("clear", parents=[cfg_parent], help="按范围清空记忆数据（建议先停服，需加 --yes）")
     p_clear.add_argument(
         "--scope",
         default="memory_all",
-        choices=["ltm", "handoff", "plans", "memory_all", "all"],
-        help="ltm=仅长期记忆, handoff=仅短期交接, plans=仅计划, memory_all=全部记忆(保留消息流), all=全量重置",
+        choices=["ltm", "profiles", "handoff", "plans", "memory_all", "all"],
+        help="ltm=仅长期记忆, profiles=仅人物档案, handoff=仅短期交接, plans=仅计划, memory_all=全部记忆与档案(保留消息流), all=全量重置",
     )
     p_clear.add_argument("--yes", action="store_true", help="确认执行清空（不加仅预览统计）")
 

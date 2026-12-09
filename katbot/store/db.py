@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .models import ChatInfo, HandoffState, MemoryItem, Message, PlanItem, UnreadSummary
+from .models import ChatInfo, HandoffState, MemoryItem, Message, PlanItem, UnreadSummary, UserProfile
 
 
 def pack_embedding(vector: list[float] | None) -> bytes | None:
@@ -148,6 +148,18 @@ CREATE TABLE IF NOT EXISTS plans (
 CREATE TABLE IF NOT EXISTS runtime_state (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+    user_id TEXT PRIMARY KEY,
+    last_nickname TEXT NOT NULL DEFAULT '',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    impression TEXT NOT NULL DEFAULT '',
+    familiarity TEXT NOT NULL DEFAULT '陌生',
+    affinity REAL NOT NULL DEFAULT 0.0,
+    at_attempt_ts_json TEXT NOT NULL DEFAULT '[]',
+    at_success_ts_json TEXT NOT NULL DEFAULT '[]',
     updated_at REAL NOT NULL
 );
 """
@@ -757,7 +769,7 @@ class KatBotDB:
     def get_table_counts(self) -> dict[str, int]:
         """返回核心数据表的当前记录数，便于清空前预览确认。"""
         counts: dict[str, int] = {}
-        for tbl in ("memories", "plans", "messages", "chats", "skim_cache"):
+        for tbl in ("memories", "user_profiles", "plans", "messages", "chats", "skim_cache"):
             row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
             counts[tbl] = int(row["cnt"]) if row else 0
         row = self._conn.execute(
@@ -972,3 +984,101 @@ class KatBotDB:
                 "updated_at": handoff.updated_at,
             },
         )
+
+    # ------------------------------------------------------------------
+    # 群成员个人印象档案（user_profiles）
+    # ------------------------------------------------------------------
+
+    def _row_to_profile(self, row: sqlite3.Row) -> UserProfile:
+        return UserProfile(
+            user_id=str(row["user_id"]),
+            last_nickname=str(row["last_nickname"] or ""),
+            aliases=list(json.loads(row["aliases_json"] or "[]")),
+            impression=str(row["impression"] or ""),
+            familiarity=str(row["familiarity"] or "陌生"),
+            affinity=float(row["affinity"] or 0.0),
+            at_attempt_ts=[float(x) for x in json.loads(row["at_attempt_ts_json"] or "[]")],
+            at_success_ts=[float(x) for x in json.loads(row["at_success_ts_json"] or "[]")],
+            updated_at=float(row["updated_at"] or 0.0),
+        )
+
+    def get_user_profile(self, user_id: str) -> UserProfile | None:
+        row = self._conn.execute(
+            "SELECT * FROM user_profiles WHERE user_id = ?",
+            (str(user_id),),
+        ).fetchone()
+        return self._row_to_profile(row) if row else None
+
+    def upsert_user_profile(self, profile: UserProfile) -> UserProfile:
+        self._conn.execute(
+            """
+            INSERT INTO user_profiles(
+                user_id, last_nickname, aliases_json, impression, familiarity,
+                affinity, at_attempt_ts_json, at_success_ts_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                last_nickname = excluded.last_nickname,
+                aliases_json = excluded.aliases_json,
+                impression = excluded.impression,
+                familiarity = excluded.familiarity,
+                affinity = excluded.affinity,
+                at_attempt_ts_json = excluded.at_attempt_ts_json,
+                at_success_ts_json = excluded.at_success_ts_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                profile.user_id,
+                profile.last_nickname,
+                json.dumps(profile.aliases[-12:], ensure_ascii=False),
+                profile.impression,
+                profile.familiarity,
+                profile.affinity,
+                json.dumps(profile.at_attempt_ts[-60:]),
+                json.dumps(profile.at_success_ts[-60:]),
+                profile.updated_at,
+            ),
+        )
+        self._conn.commit()
+        return profile
+
+    def find_user_profile(self, name_or_id: str) -> UserProfile | None:
+        """支持通过精确 user_id、当前昵称或历史别名/外号查找人物档案。"""
+        q = name_or_id.strip()
+        if not q:
+            return None
+        direct = self.get_user_profile(q)
+        if direct is not None:
+            return direct
+        row = self._conn.execute(
+            """
+            SELECT * FROM user_profiles
+            WHERE last_nickname = ? OR last_nickname LIKE ? OR aliases_json LIKE ?
+            ORDER BY updated_at DESC LIMIT 1
+            """,
+            (q, f"%{q}%", f"%{q}%"),
+        ).fetchone()
+        return self._row_to_profile(row) if row else None
+
+    def list_user_profiles(self, limit: int = 100) -> list[UserProfile]:
+        rows = self._conn.execute(
+            "SELECT * FROM user_profiles ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [self._row_to_profile(r) for r in rows]
+
+    def clear_user_profiles(self) -> int:
+        cnt = self.get_table_counts()["user_profiles"]
+        self._conn.execute("DELETE FROM user_profiles")
+        self._conn.commit()
+        return cnt
+
+    def count_user_normal_messages_since(self, user_id: str, since_ts: float) -> int:
+        """统计某用户在指定时间之后发出的非 @ 正常聊天条数（供个体 @ 稳态负反馈计算）。"""
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM messages
+            WHERE sender_id = ? AND is_self = 0 AND is_at_bot = 0 AND created_at >= ?
+            """,
+            (str(user_id), since_ts),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0

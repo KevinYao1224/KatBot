@@ -255,6 +255,21 @@ class HomeostasisConfig:
 
 
 @dataclass(slots=True)
+class ProfilesConfig:
+    """群成员个人印象档案与个体 @ 概率忽略/负反馈稳态配置。"""
+
+    enabled: bool = True
+    base_at_accept_prob: float = 0.50  # 普通群友被 @ 的基础响应概率（即默认忽略概率 p = 50%）
+    min_at_accept_prob: float = 0.05  # 响应概率下限（极端刷屏/极低好感时仍留 5% 极低概率）
+    max_at_accept_prob: float = 0.85  # 普通群友响应概率上限（管理员与特殊私聊始终为 100%）
+    target_at_success_per_hour: float = 2.0  # 每个普通群友每小时成功 @ 出 Bot 的基础稳态目标值
+    active_talker_bonus_cap: float = 1.0  # 正常聊天较活跃的群友最多额外获得的每小时目标加成
+    active_talker_log_weight: float = 0.35  # 正常发言频率与目标值的对数关联权重
+    affinity_weight: float = 0.70  # 好感系数 affinity ∈ [-1, 1] 对响应概率的指数修正强度
+    open_chat_brief_max_people: int = 4  # open_chat 末尾最多附带几名眼熟群友的极简提示
+
+
+@dataclass(slots=True)
 class MemoryConfig:
     """记忆系统与随机联想配置。"""
 
@@ -298,6 +313,7 @@ class KatBotConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     rhythm: RhythmConfig = field(default_factory=RhythmConfig)
     homeostasis: HomeostasisConfig = field(default_factory=HomeostasisConfig)
+    profiles: ProfilesConfig = field(default_factory=ProfilesConfig)
     horizon: HorizonConfig = field(default_factory=HorizonConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -366,6 +382,7 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     _merge_dataclass(cfg.transport, raw.get("transport"))
     _merge_dataclass(cfg.rhythm, raw.get("rhythm"))
     _merge_dataclass(cfg.homeostasis, raw.get("homeostasis"))
+    _merge_dataclass(cfg.profiles, raw.get("profiles"))
     _merge_dataclass(cfg.horizon, raw.get("horizon"))
     _merge_dataclass(cfg.session, raw.get("session"))
     _merge_dataclass(cfg.memory, raw.get("memory"))

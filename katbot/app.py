@@ -14,6 +14,7 @@ from .llm.base import BaseLLMClient
 from .llm.mock_llm import MockLLMClient
 from .llm.openai_client import OpenAICompatibleLLMClient
 from .memory.manager import MemoryManager
+from .memory.profiles import UserProfileManager
 from .prompts.manager import PromptManager
 from .runtime.context import WakeContextBuilder
 from .runtime.homeostasis import HomeostasisMonitor
@@ -61,6 +62,7 @@ class KatBotApp:
 
         self.llm: BaseLLMClient = llm or self._build_llm(cfg)
         self.transport: BaseTransport = transport or self._build_transport(cfg)
+        self.profiles = UserProfileManager(self.db, cfg.profiles, cfg.bot)
         self.memory = MemoryManager(
             self.db,
             self.llm,
@@ -68,12 +70,13 @@ class KatBotApp:
             cfg.horizon,
             prompts=self.prompts,
             bot_cfg=self.cfg.bot,
+            profiles=self.profiles,
         )
         self.skills = SkillManager(cfg.skills_dir)
         self.broker = ToolBroker()
         self.capabilities: list[Capability] = []
 
-        # 注册内置核心工具（聊天视野 / 连聊 / 退场 / 记忆 / 计划 / Skill）
+        # 注册内置核心工具（聊天视野 / 连聊 / 退场 / 记忆 / 人物档案 / 计划 / Skill）
         register_chat_tools(
             self.broker,
             cfg=self.cfg,
@@ -82,12 +85,14 @@ class KatBotApp:
             llm=self.llm,
             bus=self.bus,
             prompts=self.prompts,
+            profiles=self.profiles,
         )
         register_memory_and_skill_tools(
             self.broker,
             db=self.db,
             memory=self.memory,
             skills=self.skills,
+            profiles=self.profiles,
         )
 
         # 默认挂载内置源码扩展，也可由外部完全自定义传入
@@ -189,6 +194,8 @@ class KatBotApp:
             saved.chat_type == "private"
             and saved.sender_id in self.cfg.bot.special_private_ids
         )
+        # 0-Token 刷新发言人昵称与历史别名档案
+        self.profiles.observe_sender(saved.sender_id, saved.sender_name, is_admin=is_admin)
 
         if is_admin:
             admin_label = self.cfg.bot.format_sender_label(saved.sender_id, saved.sender_name)
@@ -213,15 +220,37 @@ class KatBotApp:
                 )
             )
         elif saved.is_at_bot:
-            self.scheduler.submit_signal(
+            # 普通群友 @ 走个体硬性概率门控（默认 50% 忽略 + 单人频率负反馈 + 好感修正）
+            accepted, ev = self.profiles.roll_at_acceptance(
+                saved.sender_id, now=saved.created_at
+            )
+            if not accepted:
+                logger.info(
+                    "个体 @ 概率门控忽略普通群友 @: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f)",
+                    saved.sender_name,
+                    saved.sender_id,
+                    ev.accept_prob * 100,
+                    ev.success_60m,
+                    ev.target_per_hour,
+                    ev.attempts_15m,
+                    ev.affinity,
+                )
+                return
+
+            submitted = self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.AT_BOT,
                     priority=50,
                     chat_id=saved.chat_id,
-                    summary=f"{saved.sender_name} 在 {chat_name} @ 了你",
+                    summary=(
+                        f"{saved.sender_name} 在 {chat_name} @ 了你"
+                        f"（此人近1小时已成功@你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
+                    ),
                     interrupt_active=True,
                 )
             )
+            if submitted:
+                self.profiles.record_at_success(saved.sender_id, now=saved.created_at)
         # 其他普通群聊/普通私聊消息仅静默留在蓄水池中，等待节律心跳自然查阅
 
     async def _handle_groups_sync(self, groups: list[tuple[str, str]]) -> None:

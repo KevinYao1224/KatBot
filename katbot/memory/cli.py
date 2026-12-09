@@ -19,9 +19,10 @@ from typing import Any
 from ..config import KatBotConfig
 from ..llm.openai_client import OpenAICompatibleLLMClient
 from ..store.db import KatBotDB, pack_embedding
-from ..store.models import HandoffState, MemoryItem
+from ..store.models import HandoffState, MemoryItem, UserProfile
 from ..utils import format_relative_time
 from .manager import MemoryManager
+from .profiles import UserProfileManager
 
 
 def _serialize_memory(item: MemoryItem, emb_blob: bytes | None) -> dict[str, Any]:
@@ -56,6 +57,7 @@ def export_memory_data(
         status_filter = "all" if include_inactive else "active"
         mem_rows = db.list_memories_with_embeddings(status=status_filter, limit=10000)
         plans = db.list_all_plans(limit=1000) if include_inactive else db.list_pending_plans(limit=1000)
+        profiles = db.list_user_profiles(limit=1000)
         handoff = db.load_handoff()
 
         out = Path(output_path)
@@ -95,6 +97,16 @@ def export_memory_data(
                     )
             else:
                 lines.append("- (无)")
+            lines.append("")
+            lines.append(f"## 四、群成员印象档案（共 {len(profiles)} 人）")
+            if profiles:
+                for pr in profiles:
+                    lines.append(
+                        f"- `{pr.last_nickname}` (QQ:{pr.user_id}) [{pr.familiarity} | 好感 {pr.affinity:+.2f}] "
+                        f"{pr.impression or '(暂无印象)'}"
+                    )
+            else:
+                lines.append("- (无)")
             out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         else:
             payload = {
@@ -119,11 +131,23 @@ def export_memory_data(
                     }
                     for p in plans
                 ],
+                "user_profiles": [
+                    {
+                        "user_id": pr.user_id,
+                        "last_nickname": pr.last_nickname,
+                        "aliases": pr.aliases,
+                        "impression": pr.impression,
+                        "familiarity": pr.familiarity,
+                        "affinity": pr.affinity,
+                        "updated_at": pr.updated_at,
+                    }
+                    for pr in profiles
+                ],
                 "memories": [_serialize_memory(item, emb) for item, emb in mem_rows],
             }
             out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        return {"memories": len(mem_rows), "plans": len(plans)}
+        return {"memories": len(mem_rows), "plans": len(plans), "profiles": len(profiles)}
     finally:
         db.close()
 
@@ -148,6 +172,7 @@ async def import_memory_data(
     try:
         if replace:
             db.clear_memories()
+            db.clear_user_profiles()
             if include_plans:
                 db.clear_plans()
             if include_handoff:
@@ -222,10 +247,29 @@ async def import_memory_data(
                 )
                 imported_handoff = 1
 
+        imported_profiles = 0
+        for pr in data.get("user_profiles") or []:
+            uid = str(pr.get("user_id") or "").strip()
+            if not uid:
+                continue
+            db.upsert_user_profile(
+                UserProfile(
+                    user_id=uid,
+                    last_nickname=str(pr.get("last_nickname") or uid),
+                    aliases=list(pr.get("aliases") or []),
+                    impression=str(pr.get("impression") or ""),
+                    familiarity=str(pr.get("familiarity") or "陌生"),
+                    affinity=float(pr.get("affinity", 0.0)),
+                    updated_at=float(pr.get("updated_at", now)),
+                )
+            )
+            imported_profiles += 1
+
         return {
             "memories": imported_mems,
             "plans": imported_plans,
             "handoff": imported_handoff,
+            "profiles": imported_profiles,
         }
     finally:
         if llm is not None:
@@ -248,6 +292,8 @@ def clear_memory_data(cfg: KatBotConfig, *, scope: str = "memory_all") -> dict[s
         removed: dict[str, int] = {}
         if scope in ("ltm", "memory_all", "all"):
             removed["memories"] = db.clear_memories()
+        if scope in ("profiles", "memory_all", "all"):
+            removed["user_profiles"] = db.clear_user_profiles()
         if scope in ("handoff", "memory_all", "all"):
             removed["handoff"] = db.clear_handoff()
         if scope in ("plans", "memory_all", "all"):
@@ -277,8 +323,8 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
                 rows = db.list_memories_with_embeddings(status=args.status, limit=args.limit)
             counts = db.get_table_counts()
             print(
-                f"数据库: {cfg.db_path} | 记忆={counts['memories']} 条 | 计划={counts['plans']} 条 | "
-                f"消息流={counts['messages']} 条"
+                f"数据库: {cfg.db_path} | 记忆={counts['memories']} 条 | 人物档案={counts['user_profiles']} 人 | "
+                f"计划={counts['plans']} 条 | 消息流={counts['messages']} 条"
             )
             if not rows:
                 print("(暂无匹配的记忆条目)")
@@ -326,6 +372,25 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
             f"交接={'已更新' if res['handoff'] else '跳过'}）"
         )
         return 0
+
+    if action == "profiles":
+        db = KatBotDB(cfg.db_path)
+        try:
+            pm = UserProfileManager(db, cfg.profiles, cfg.bot)
+            profs = db.list_user_profiles(limit=args.limit)
+            if not profs:
+                print("(暂无群成员印象档案)")
+                return 0
+            for pr in profs:
+                ev = pm.evaluate_at_gate(pr.user_id)
+                prob_str = "100%(豁免)" if ev.exempt else f"{ev.accept_prob:.0%}"
+                print(
+                    f"{pr.last_nickname} (QQ:{pr.user_id}) [{pr.familiarity} | 好感={pr.affinity:+.2f} | "
+                    f"@响应率={prob_str} | 1h成功@={ev.success_60m}] {pr.impression or '(暂无印象)'}"
+                )
+            return 0
+        finally:
+            db.close()
 
     if action == "clear":
         db = KatBotDB(cfg.db_path)

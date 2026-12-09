@@ -26,6 +26,7 @@ from ..utils import format_relative_time
 
 if TYPE_CHECKING:
     from ..prompts.manager import PromptManager
+    from .profiles import UserProfileManager
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ class MemoryManager:
         horizon_cfg: HorizonConfig,
         prompts: PromptManager | None = None,
         bot_cfg: BotIdentityConfig | None = None,
+        profiles: UserProfileManager | None = None,
     ) -> None:
         self._db = db
         self._llm = llm
@@ -90,6 +92,7 @@ class MemoryManager:
         self._horizon = horizon_cfg
         self._prompts = prompts
         self._bot_cfg = bot_cfg
+        self._profiles = profiles
 
     # ------------------------------------------------------------------
     # 1. 短期交接（Handoff Memo + 最后 5-10 句直接原文引用）
@@ -507,8 +510,32 @@ class MemoryManager:
                 applied += 1
 
         if applied:
-            logger.info("后台记忆巩固完成，已应用 %d 条更新", applied)
-        return applied
+            logger.info("后台记忆巩固完成，已应用 %d 条记忆更新", applied)
+
+        # 顺手应用本轮可选的群成员人物印象更新（0 额外 LLM 调用）
+        prof_updates = data.get("profile_updates") or []
+        prof_applied = 0
+        if self._profiles is not None and isinstance(prof_updates, list):
+            for pu in prof_updates:
+                if not isinstance(pu, dict):
+                    continue
+                uid = str(pu.get("user_id") or "").strip()
+                if not uid:
+                    continue
+                updated = self._profiles.update_impression(
+                    uid,
+                    impression=str(pu["impression"]).strip() if pu.get("impression") else None,
+                    familiarity=str(pu["familiarity"]).strip() if pu.get("familiarity") else None,
+                    affinity_delta=(
+                        float(pu["affinity_delta"]) if pu.get("affinity_delta") is not None else None
+                    ),
+                    fallback_nickname=str(pu.get("nickname") or uid),
+                )
+                if updated is not None:
+                    prof_applied += 1
+        if prof_applied:
+            logger.info("后台巩固顺带更新了 %d 位群成员印象档案", prof_applied)
+        return applied + prof_applied
 
     def run_decay_maintenance(self) -> int:
         """休息期周期维护：将衰减到阈值以下或已过期的低价值记忆转入软归档。"""

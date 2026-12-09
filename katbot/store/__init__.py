@@ -10,6 +10,7 @@ from .models import (
     PlanItem,
     SessionClosedEvent,
     UnreadSummary,
+    UserProfile,
     WakeReason,
     WakeSignal,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "PlanItem",
     "SessionClosedEvent",
     "UnreadSummary",
+    "UserProfile",
     "WakeReason",
     "WakeSignal",
 ]

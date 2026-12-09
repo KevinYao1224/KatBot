@@ -93,6 +93,21 @@ class PlanItem:
 
 
 @dataclass(slots=True)
+class UserProfile:
+    """群成员/聊天对象的个人印象档案（按 user_id 持久化，跨群/改名片不丢失）。"""
+
+    user_id: str
+    last_nickname: str = ""
+    aliases: list[str] = field(default_factory=list)
+    impression: str = ""  # 1-2 句简短口语人物印象
+    familiarity: str = "陌生"  # "陌生" | "眼熟" | "熟络" | "开发者"
+    affinity: float = 0.0  # [-1.0, +1.0] Bot 对此人的喜欢/好感修正系数
+    at_attempt_ts: list[float] = field(default_factory=list)  # 近期所有 @ 时间戳（含被忽略的）
+    at_success_ts: list[float] = field(default_factory=list)  # 近期成功把 Bot @ 醒的时间戳
+    updated_at: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
 class HandoffState:
     """两次 Agent Session 之间交接的短期意识状态。
 

@@ -101,9 +101,18 @@ DEFAULT_PROMPTS: dict[str, str] = {
         '      "confidence": 0.4到1.0之间的浮点数,\n'
         '      "ttl_days": null 或数字(若是临时事件如生病/出差可填3-7天)\n'
         "    }\n"
+        "  ],\n"
+        '  "profile_updates": [\n'
+        "    {\n"
+        '      "user_id": "对应发言人的数字QQ号(来自片段中的 id=...)",\n'
+        '      "nickname": "对方昵称",\n'
+        '      "impression": "可选：1-2句简短口语化人物画像（仅在有明显新印象时填写）",\n'
+        '      "familiarity": "陌生" | "眼熟" | "熟络",\n'
+        '      "affinity_delta": 0.0 或小幅修正(-0.25到+0.15，若此人反复用无聊内容刷@可给负值，聊得有趣可给小正值)\n'
+        "    }\n"
         "  ]\n"
         "}\n"
-        '如果没有任何值得长期记住的内容，返回 {"operations": []}。'
+        '如果没有任何值得长期记住的内容，返回 {"operations": [], "profile_updates": []}。'
     ),
     "soft_limit_hint": (
         "[内部节律提示] 本次清醒已经持续了一阵子，注意力快耗尽了，"

@@ -127,6 +127,24 @@ quiet_boost_minutes = 45.0
 quiet_quota_bonus = 1
 quiet_steps_bonus = 2
 
+[profiles]
+# 群成员个人印象档案 + 个体 @ 硬性概率忽略与负反馈稳态门控
+enabled = true
+# 普通群友被 @ 的基础响应概率（0.50 即默认 50% 概率直接 0-Token 忽略；管理员与特殊私聊始终 0% 忽略）
+base_at_accept_prob = 0.50
+# 响应概率上下限（极端刷屏/极低好感保留 5% 极低概率，普通群友最高 85%）
+min_at_accept_prob = 0.05
+max_at_accept_prob = 0.85
+# 每个普通群友每小时成功 @ 出 Bot 的基础稳态目标值
+target_at_success_per_hour = 2.0
+# 正常聊天较活跃的群友最多额外获得的每小时目标加成及对数关联权重
+active_talker_bonus_cap = 1.0
+active_talker_log_weight = 0.35
+# Bot 好感系数 affinity ∈ [-1, 1] 对响应概率的指数修正强度
+affinity_weight = 0.70
+# open_chat 末尾最多附带几名眼熟群友的极简印象提示
+open_chat_brief_max_people = 4
+
 [horizon]
 # 两次唤醒交接时自动附带的最后 5-10 句原文直接引用
 handoff_tail_count = 8
