@@ -937,6 +937,63 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_homeostasis_negative_feedback_recovery_and_quiet_boost(self) -> None:
+        """验证自我统计稳态控制器：久静增配额、短时高频负反馈抬门槛压配额、管理员保底及超时自然恢复。"""
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.session.max_messages_sent = 2
+        cfg.session.max_steps = 8
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        llm = MockLLMClient()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            t0 = time.time()
+
+            # 1. 刚上线/久未发言 -> 精力充沛，单次配额略微上浮 (+1 -> 3 条)，步数 +2 -> 10
+            snap_fresh = app.homeostasis.evaluate(t0)
+            self.assertLess(snap_fresh.fatigue, 0.0)
+            self.assertEqual(snap_fresh.effective_max_messages, 3)
+            self.assertEqual(snap_fresh.effective_max_steps, 10)
+            self.assertEqual(snap_fresh.min_unread_to_wake, 1)
+
+            # 2. 模拟近 10 分钟密集发了 9 条消息且活跃占比高 -> 进入高疲劳负反馈态
+            burst_ts = [t0 - 300 + i * 25 for i in range(9)]
+            app.homeostasis.record_session(
+                started_at=t0 - 400, ended_at=t0 - 10, sent_timestamps=burst_ts
+            )
+            snap_hot = app.homeostasis.evaluate(t0)
+            self.assertGreaterEqual(snap_hot.fatigue, 0.75)
+            self.assertEqual(snap_hot.min_unread_to_wake, cfg.homeostasis.high_fatigue_min_unread)
+            self.assertGreaterEqual(snap_hot.tick_multiplier, 2.0)
+            self.assertLessEqual(snap_hot.effective_max_messages, 1)
+
+            # 管理员唤醒即使在高疲劳时仍保底 1 条发言配额
+            snap_admin = app.homeostasis.evaluate(t0, is_admin_wake=True)
+            self.assertGreaterEqual(snap_admin.effective_max_messages, 1)
+
+            # 3. 高疲劳下群里只来了 2 条普通未读（< 6 条硬门槛）-> 心跳 0 Token 直接跳过！
+            for i in range(2):
+                await transport.inject_message(
+                    chat_id="group:9100",
+                    chat_name="稳态测试群",
+                    sender_id="u1",
+                    sender_name="路人",
+                    content=f"普通闲聊 {i}",
+                )
+            tick_outcome = await app.scheduler._handle_heartbeat_tick()
+            self.assertIsNone(tick_outcome)
+            self.assertEqual(len(llm.call_history), 0)
+
+            # 4. 经过 50 分钟静默后（旧消息滑出 15m/30m 窗口）-> 自动恢复正常并重新进入充沛状态
+            snap_recovered = app.homeostasis.evaluate(t0 + 50 * 60)
+            self.assertLessEqual(snap_recovered.fatigue, 0.0)
+            self.assertEqual(snap_recovered.min_unread_to_wake, 1)
+            self.assertEqual(snap_recovered.effective_max_messages, 3)
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

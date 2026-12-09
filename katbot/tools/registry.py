@@ -46,6 +46,7 @@ class ToolExecutionContext:
     observed_spans: list[ObservedSpan] = field(default_factory=list)
     active_dynamic_tools: set[str] = field(default_factory=set)
     messages_sent_count: int = 0
+    max_messages_override: int | None = None  # 由 Homeostasis 稳态控制器动态覆盖的本轮发言配额
     sent_messages: list[Message] = field(default_factory=list)
     last_send_ts: float = 0.0
     should_close: bool = False

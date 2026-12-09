@@ -107,6 +107,26 @@ sleep_start_hour = 1
 sleep_end_hour = 8
 rest_maintenance_interval_sec = 600.0
 
+[homeostasis]
+# 自我统计与社交电量负反馈稳态控制器
+enabled = true
+# 近 15 分钟发满 4 句起触发温和负反馈，发满 8 句进入高疲劳冷却
+soft_msgs_15m = 4
+hard_msgs_15m = 8
+soft_msgs_60m = 14
+# 近 30 分钟活跃时间占比基线 (12%) 与满负荷线 (35%)
+target_active_ratio_30m = 0.12
+max_active_ratio_30m = 0.35
+# 中/高疲劳时普通心跳至少需要多少条未读才唤醒（未达门槛 0 Token 跳过）
+mid_fatigue_min_unread = 3
+high_fatigue_min_unread = 6
+# 高疲劳时心跳间隔与 @ 冷却最高拉长倍率
+max_tick_multiplier = 2.5
+# 连续安静超过 45 分钟后略微上浮单次发言配额 (+1) 与步数 (+2)
+quiet_boost_minutes = 45.0
+quiet_quota_bonus = 1
+quiet_steps_bonus = 2
+
 [horizon]
 # 两次唤醒交接时自动附带的最后 5-10 句原文直接引用
 handoff_tail_count = 8

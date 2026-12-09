@@ -22,9 +22,10 @@ from ..config import KatBotConfig
 from ..llm.base import BaseLLMClient
 from ..memory.manager import MemoryManager
 from ..prompts.manager import PromptManager
-from ..store.models import SessionClosedEvent, WakeSignal
+from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
 from ..tools.registry import ToolBroker, ToolExecutionContext
 from .context import WakeContextBuilder
+from .homeostasis import HomeostasisMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class AgentSessionRunner:
         memory: MemoryManager,
         bus: AsyncEventBus,
         prompts: PromptManager | None = None,
+        homeostasis: HomeostasisMonitor | None = None,
         on_trace: TraceCallback | None = None,
     ) -> None:
         self._cfg = cfg
@@ -65,6 +67,7 @@ class AgentSessionRunner:
         self._memory = memory
         self._bus = bus
         self._prompts = prompts
+        self._homeostasis = homeostasis
         self._on_trace = on_trace
 
     def _trace(self, kind: str, text: str) -> None:
@@ -93,15 +96,32 @@ class AgentSessionRunner:
             {"role": "user", "content": wake_obs},
         ]
 
-        self._trace("session_start", f"=== Session {session_id} 唤醒 ({signal.reason.value}) ===")
+        max_steps = self._cfg.session.max_steps
+        max_dur = self._cfg.session.max_duration_sec
+        soft_ratio = self._cfg.session.soft_limit_ratio
+
+        # 由稳态负反馈控制器动态决定本轮的发言配额与最大步数
+        snap_desc = ""
+        if self._homeostasis is not None:
+            snap = self._homeostasis.evaluate(
+                started_at, is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE)
+            )
+            ctx.max_messages_override = snap.effective_max_messages
+            max_steps = snap.effective_max_steps
+            snap_desc = (
+                f", fatigue={snap.fatigue:+.2f}, quota={snap.effective_max_messages}, "
+                f"m15={snap.msgs_15m}, act30={snap.active_ratio_30m:.0%}"
+            )
+
+        self._trace(
+            "session_start",
+            f"=== Session {session_id} 唤醒 ({signal.reason.value}{snap_desc}) ===",
+        )
 
         steps = 0
         soft_reminded = False
         idle_text_turns = 0
         close_reason = "completed"
-        max_steps = self._cfg.session.max_steps
-        max_dur = self._cfg.session.max_duration_sec
-        soft_ratio = self._cfg.session.soft_limit_ratio
 
         try:
             while steps < max_steps:
@@ -214,6 +234,14 @@ class AgentSessionRunner:
             close_reason = "error"
         finally:
             ended_at = time.time()
+            # 0. 向自我统计稳态控制器登记本轮运行耗时与实际发言时间戳
+            if self._homeostasis is not None:
+                self._homeostasis.record_session(
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    sent_timestamps=[m.created_at for m in ctx.sent_messages],
+                )
+
             # 1. 同步写入交接备忘 + 自动截取最后聚焦会话的最后 5-10 句原文尾巴
             prev_handoff = self._memory.load_handoff()
             focus_chat_id = ctx.focus_chat_id or prev_handoff.last_focus_chat_id

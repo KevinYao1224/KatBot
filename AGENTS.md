@@ -44,7 +44,7 @@
 | **配置与多源模型路由** | `katbot/config.py`, `models.example.toml`, `config.example.toml` | `models.toml` 独立管理 `[sources.<name>]` 密钥；`main` / `skim` / `memory` / `embedding` 按名引用；支持 `admin_labels` 开发者称呼映射 |
 | **底层通讯与群态感知** | `katbot/transport/onebot_ws.py`, `mock.py` | OneBot v11 反向 WS（对接 LuckyLilliaBot）；连接时 `get_group_list` 对齐在群状态；实时感知自身进群/退群；支持发消息、引用、贴表情、戳一戳；多模态暂做文本占位折叠 |
 | **单文件存储** | `katbot/store/db.py`, `models.py` | SQLite WAL + 自动列迁移；Append-Only 消息流与游标；中英文 unigram+bigram FTS5；`float32 BLOB` 向量存储；Skim 区间缓存；计划栈；交接状态；会话 `active/left` 状态 |
-| **双平面异步总线与调度** | `katbot/bus.py`, `katbot/runtime/rhythm.py`, `scheduler.py` | `ACTIVE / RESTING / SLEEPING` 节律状态机（含 `active_max_duration_sec` 冷却上限与 4–10min 休息期）；单意识锁 + 旁路打断；计划到点触发 |
+| **双平面异步总线与调度** | `katbot/bus.py`, `katbot/runtime/rhythm.py`, `homeostasis.py`, `scheduler.py` | `ACTIVE / RESTING / SLEEPING` 节律状态机（含 `active_max_duration_sec`、非管理员 `@` 冷却与深夜静默）；`HomeostasisMonitor` 自我统计与社交电量负反馈（动态调门槛/冷却/配额与久静补偿）；单意识锁 + 旁路打断；计划到点触发 |
 | **Agent Session 与交接** | `katbot/runtime/session.py`, `context.py` | 统一 Think-Act 主循环；`listen_chat` 连续专注对话 + 连发防抖；80% 软提醒 / 100% 硬收尾；双轨交接（宏观备忘 + 自动附带最后 5–10 句原文尾巴）；开发者私聊必回与全链路身份标注 |
 | **三层视野与核心工具** | `katbot/tools/registry.py`, `builtin_chat.py`, `builtin_memory.py` | Core / On-Demand 两级工具可见性；`open_chat` / `scroll_up` / `skim_chat`（独立 Skim Subagent）/ `glance_keyword` / `list_chats` / `send_message`（含过时检测与退群拦截）/ `react_or_poke` / `listen_chat` / `close_session` / `recall_memory` / `note_impression` / `manage_plan` / `load_skill` |
 | **长期记忆与 CLI 管理** | `katbot/memory/manager.py`, `cli.py` | FTS5 + 远程 Embedding 内存余弦 RRF 混合检索（失败静默降级纯 FTS5）；分类艾宾浩斯衰减 + 访问强化；0-Token 随机联想；所见即所记后台巩固；`memory list/export/import/clear` CLI |

@@ -310,8 +310,15 @@ def register_chat_tools(
         if err or not chat_id:
             return err or "未找到该会话。"
 
-        if ctx.messages_sent_count >= cfg.session.max_messages_sent:
-            return "本轮已经发了不少话了，先别刷屏，准备收尾吧。"
+        max_msgs = (
+            ctx.max_messages_override
+            if ctx.max_messages_override is not None
+            else cfg.session.max_messages_sent
+        )
+        if max_msgs <= 0:
+            return "最近说话太密、社交电量已耗尽，本轮进入静默冷却，请直接调用 close_session 潜水。"
+        if ctx.messages_sent_count >= max_msgs:
+            return f"本轮已经发满 {max_msgs} 条消息配额了，先别刷屏，请调用 close_session 收尾吧。"
 
         chat_info_pre = db.get_chat(chat_id)
         if chat_info_pre is not None and chat_info_pre.status == "left":
@@ -380,7 +387,7 @@ def register_chat_tools(
         ctx.record_observed(chat_id, chat_type, out_msg.seq, out_msg.seq, mode="verbatim")
 
         return (
-            f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{cfg.session.max_messages_sent} 条）。"
+            f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{max_msgs} 条）。"
             "发完无需硬聊，见好就收可直接 close_session。"
         )
 

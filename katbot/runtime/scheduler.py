@@ -19,6 +19,7 @@ from ..config import KatBotConfig
 from ..memory.manager import MemoryManager
 from ..store.db import KatBotDB
 from ..store.models import WakeReason, WakeSignal
+from .homeostasis import HomeostasisMonitor
 from .rhythm import RhythmEngine, RhythmState
 from .session import AgentSessionRunner, SessionOutcome
 
@@ -40,6 +41,7 @@ class CognitiveScheduler:
         rhythm: RhythmEngine,
         runner: AgentSessionRunner,
         memory: MemoryManager,
+        homeostasis: HomeostasisMonitor | None = None,
         wake_blocks_provider: WakeBlocksProvider | None = None,
         rest_maintenance_hook: RestMaintenanceHook | None = None,
     ) -> None:
@@ -49,6 +51,7 @@ class CognitiveScheduler:
         self._rhythm = rhythm
         self._runner = runner
         self._memory = memory
+        self._homeostasis = homeostasis
         self._wake_blocks_provider = wake_blocks_provider
         self._rest_maintenance_hook = rest_maintenance_hook
 
@@ -96,10 +99,13 @@ class CognitiveScheduler:
             ):
                 logger.info("深夜休眠期，忽略普通群友 @ 强唤醒（已留存未读池）")
                 return
-            if (now - self._last_at_wake_at) < self._cfg.rhythm.at_wake_cooldown_sec:
+            at_cooldown = self._cfg.rhythm.at_wake_cooldown_sec
+            if self._homeostasis is not None:
+                at_cooldown *= self._homeostasis.evaluate(now).at_cooldown_multiplier
+            if (now - self._last_at_wake_at) < at_cooldown:
                 logger.info(
-                    "@ 强唤醒处于冷却期（%.0fs），已降级留存未读池",
-                    self._cfg.rhythm.at_wake_cooldown_sec,
+                    "@ 强唤醒处于冷却期（动态 %.0fs），已降级留存未读池",
+                    at_cooldown,
                 )
                 return
             self._last_at_wake_at = now
@@ -113,6 +119,8 @@ class CognitiveScheduler:
     async def _loop(self) -> None:
         while self._running:
             delay = self._rhythm.next_tick_delay()
+            if self._homeostasis is not None:
+                delay *= self._homeostasis.evaluate().tick_multiplier
             signal = await self._bus.get_wake(timeout=delay)
             if not self._running:
                 break
@@ -175,6 +183,22 @@ class CognitiveScheduler:
             return None
 
         total_unread = sum(u.unread_count for u in unreads)
+        has_admin_dm = any(
+            u.chat_type == "private" and self._cfg.bot.is_admin(u.chat_id.split(":", 1)[-1])
+            for u in unreads
+        )
+        # 稳态负反馈门槛：近期过热时提高普通心跳所需的未读条数，未达门槛直接 0 Token 跳过
+        if self._homeostasis is not None and not has_at and not has_admin_dm:
+            snap = self._homeostasis.evaluate(now)
+            if total_unread < snap.min_unread_to_wake:
+                logger.debug(
+                    "稳态负反馈跳过心跳：未读 %d < 动态门槛 %d (fatigue=%+.2f)",
+                    total_unread,
+                    snap.min_unread_to_wake,
+                    snap.fatigue,
+                )
+                return None
+
         return await self.run_session_once(
             WakeSignal(
                 reason=WakeReason.HEARTBEAT,

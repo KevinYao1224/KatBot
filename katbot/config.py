@@ -237,6 +237,24 @@ class SessionConfig:
 
 
 @dataclass(slots=True)
+class HomeostasisConfig:
+    """自我统计与社交电量负反馈稳态参数配置。"""
+
+    enabled: bool = True
+    soft_msgs_15m: int = 4  # 近 15 分钟发满 4 句起触发温和负反馈
+    hard_msgs_15m: int = 8  # 近 15 分钟发满 8 句起进入高疲劳冷却态
+    soft_msgs_60m: int = 14  # 近 60 分钟发超 14 句叠加疲劳
+    target_active_ratio_30m: float = 0.12  # 近 30 分钟活跃时间占比基线（12%）
+    max_active_ratio_30m: float = 0.35  # 活跃占比达到 35% 视为满负荷疲劳
+    mid_fatigue_min_unread: int = 3  # 轻中度疲劳时普通心跳至少需 3 条未读才唤醒
+    high_fatigue_min_unread: int = 6  # 高疲劳冷却时普通心跳至少需 6 条未读才唤醒
+    max_tick_multiplier: float = 2.5  # 高疲劳时心跳间隔与 @ 冷却最高拉长倍率
+    quiet_boost_minutes: float = 45.0  # 连续安静超过 45 分钟给予正补偿
+    quiet_quota_bonus: int = 1  # 久未发言时单次发言配额增量
+    quiet_steps_bonus: int = 2  # 久未发言时单次最大步数增量
+
+
+@dataclass(slots=True)
 class MemoryConfig:
     """记忆系统与随机联想配置。"""
 
@@ -279,6 +297,7 @@ class KatBotConfig:
     transport: TransportConfig = field(default_factory=TransportConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     rhythm: RhythmConfig = field(default_factory=RhythmConfig)
+    homeostasis: HomeostasisConfig = field(default_factory=HomeostasisConfig)
     horizon: HorizonConfig = field(default_factory=HorizonConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -346,6 +365,7 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     _merge_dataclass(cfg.prompts, prompts_raw)
     _merge_dataclass(cfg.transport, raw.get("transport"))
     _merge_dataclass(cfg.rhythm, raw.get("rhythm"))
+    _merge_dataclass(cfg.homeostasis, raw.get("homeostasis"))
     _merge_dataclass(cfg.horizon, raw.get("horizon"))
     _merge_dataclass(cfg.session, raw.get("session"))
     _merge_dataclass(cfg.memory, raw.get("memory"))

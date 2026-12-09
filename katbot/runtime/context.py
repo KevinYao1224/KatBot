@@ -21,6 +21,7 @@ from ..skills.manager import SkillManager
 from ..store.db import KatBotDB
 from ..store.models import WakeReason, WakeSignal
 from ..utils import format_clock_time, format_relative_time
+from .homeostasis import HomeostasisMonitor
 from .rhythm import RhythmEngine
 
 _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -37,6 +38,7 @@ class WakeContextBuilder:
         skills: SkillManager,
         rhythm: RhythmEngine,
         prompts: PromptManager,
+        homeostasis: HomeostasisMonitor | None = None,
     ) -> None:
         self._cfg = cfg
         self._db = db
@@ -44,6 +46,7 @@ class WakeContextBuilder:
         self._skills = skills
         self._rhythm = rhythm
         self._prompts = prompts
+        self._homeostasis = homeostasis
 
     def build_system_prompt(self) -> str:
         """从配置的提示词包渲染 System Prompt（支持 {other.md} 递归引用、{{bot_name}} 与 {{admins_section}}）。"""
@@ -168,12 +171,19 @@ class WakeContextBuilder:
             else ""
         )
 
+        rhythm_line = self._rhythm.state_label()
+        if self._homeostasis is not None:
+            snap = self._homeostasis.evaluate(
+                now, is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE)
+            )
+            rhythm_line += f" | 社交电量：{snap.state_label}"
+
         return self._prompts.render(
             "wake_observation",
             {
                 "bot_name": self._cfg.bot.name,
                 "time_str": time_str,
-                "rhythm_state": self._rhythm.state_label(),
+                "rhythm_state": rhythm_line,
                 "wake_reason": reason_desc,
                 "handoff_section": handoff_section,
                 "plans_section": plans_section,

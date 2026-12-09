@@ -16,6 +16,7 @@ from .llm.openai_client import OpenAICompatibleLLMClient
 from .memory.manager import MemoryManager
 from .prompts.manager import PromptManager
 from .runtime.context import WakeContextBuilder
+from .runtime.homeostasis import HomeostasisMonitor
 from .runtime.rhythm import RhythmEngine
 from .runtime.scheduler import CognitiveScheduler
 from .runtime.session import AgentSessionRunner, SessionOutcome, TraceCallback
@@ -96,6 +97,7 @@ class KatBotApp:
 
         # ---------- Plane 2：调度与认知会话层 ----------
         self.rhythm = RhythmEngine(cfg.rhythm)
+        self.homeostasis = HomeostasisMonitor(self.db, cfg.homeostasis, cfg.session)
         self.context_builder = WakeContextBuilder(
             cfg=self.cfg,
             db=self.db,
@@ -103,6 +105,7 @@ class KatBotApp:
             skills=self.skills,
             rhythm=self.rhythm,
             prompts=self.prompts,
+            homeostasis=self.homeostasis,
         )
         self.session_runner = AgentSessionRunner(
             cfg=self.cfg,
@@ -112,6 +115,7 @@ class KatBotApp:
             memory=self.memory,
             bus=self.bus,
             prompts=self.prompts,
+            homeostasis=self.homeostasis,
             on_trace=on_trace,
         )
         self.scheduler = CognitiveScheduler(
@@ -121,6 +125,7 @@ class KatBotApp:
             rhythm=self.rhythm,
             runner=self.session_runner,
             memory=self.memory,
+            homeostasis=self.homeostasis,
             wake_blocks_provider=self._collect_capability_wake_blocks,
             rest_maintenance_hook=self._run_capability_rest_ticks,
         )
