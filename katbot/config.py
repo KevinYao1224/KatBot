@@ -450,9 +450,12 @@ class EnergyConfig:
     prompt_weight: float = 1.0
     cached_weight: float = 0.2
     completion_weight: float = 3.0
-    # 双池等效 Token 预算（默认适配 Flash 模型日常群聊）
-    hourly_effective_budget: int = 80_000
-    daily_effective_budget: int = 600_000
+    # 四池阶梯等效 Token 预算（月为硬性总额度，周/日/小时为预期容量并由连续 ODE 动态向下释放）
+    # 必须满足：hourly * 非睡眠小时数 > daily，daily * 7 > weekly，weekly * (30/7) > monthly
+    hourly_effective_budget: int = 150_000
+    daily_effective_budget: int = 650_000
+    weekly_effective_budget: int = 3_600_000
+    monthly_effective_budget: int = 12_000_000
     # 四级精力分段阈值
     abundant_threshold: float = 0.70
     normal_threshold: float = 0.35

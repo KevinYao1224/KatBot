@@ -191,11 +191,13 @@ class LongTermMemoryState:
         *,
         top_k: int | None = None,
         touch: bool = True,
+        use_embedding: bool = True,
     ) -> RecallResult:
         """混合检索长期记忆（返回完整打分拆解）：FTS5 + 内存余弦向量 RRF 融合 + 艾宾浩斯衰减。
 
         模型的 `recall_memory` 与 WebUI 的手动 RAG 搜索共享此唯一实现，确保排序与召回结果 100% 一致；
-        WebUI 调用时传 `touch=False` 可避免人工查阅干扰艾宾浩斯访问强化计数。
+        WebUI 调用时传 `touch=False` 可避免人工查阅干扰艾宾浩斯访问强化计数；
+        用户详情自动刷新等高频只读视图可传 `use_embedding=False` 避免重复请求远程向量接口。
         """
         cleaned_query = (query or "").strip()
         if not cleaned_query:
@@ -206,7 +208,7 @@ class LongTermMemoryState:
         fts_hits = self._db.search_memories_fts(cleaned_query, limit=pool_k)
 
         vec_hits: list[tuple[MemoryItem, float]] = []
-        q_vec = await self._safe_embed_one(cleaned_query)
+        q_vec = await self._safe_embed_one(cleaned_query) if use_embedding else None
         embedding_used = q_vec is not None
         emb_ids: set[int] = set()
         if q_vec is not None:

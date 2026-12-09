@@ -545,6 +545,9 @@ class WebUIServer:
                 "hourly_budget": llm_cfg.estimate_effective_tokens_cost(
                     e_cur.hourly_budget, energy_cfg, role="main"
                 ),
+                "remaining_hour": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.remaining_hour, energy_cfg, role="main"
+                ),
                 "daily_base_budget": llm_cfg.estimate_effective_tokens_cost(
                     e_cur.daily_base_budget, energy_cfg, role="main"
                 ),
@@ -556,6 +559,21 @@ class WebUIServer:
                 ),
                 "remaining_today": llm_cfg.estimate_effective_tokens_cost(
                     e_cur.remaining_today, energy_cfg, role="main"
+                ),
+                "weekly_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.weekly_budget, energy_cfg, role="main"
+                ),
+                "remaining_week": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.remaining_week, energy_cfg, role="main"
+                ),
+                "monthly_base_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.monthly_base_budget, energy_cfg, role="main"
+                ),
+                "monthly_effective_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.monthly_effective_budget, energy_cfg, role="main"
+                ),
+                "remaining_month": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.remaining_month, energy_cfg, role="main"
                 ),
             }
 
@@ -671,6 +689,8 @@ class WebUIServer:
                 "energy_cfg": {
                     "hourly_effective_budget": app.cfg.energy.hourly_effective_budget,
                     "daily_effective_budget": app.cfg.energy.daily_effective_budget,
+                    "weekly_effective_budget": app.cfg.energy.weekly_effective_budget,
+                    "monthly_effective_budget": app.cfg.energy.monthly_effective_budget,
                     "prompt_weight": app.cfg.energy.prompt_weight,
                     "cached_weight": app.cfg.energy.cached_weight,
                     "completion_weight": app.cfg.energy.completion_weight,
@@ -716,14 +736,30 @@ class WebUIServer:
                     "energy_pct": e_cur.energy_pct,
                     "hour_energy_pct": e_cur.hour_energy_pct,
                     "day_energy_pct": e_cur.day_energy_pct,
+                    "week_energy_pct": e_cur.week_energy_pct,
+                    "month_energy_pct": e_cur.month_energy_pct,
                     "fatigue": e_cur.fatigue,
                     "used_60m": e_cur.used_60m,
                     "hourly_budget": e_cur.hourly_budget,
+                    "remaining_hour": e_cur.remaining_hour,
                     "used_today": e_cur.used_today,
                     "daily_base_budget": e_cur.daily_base_budget,
                     "fed_today": e_cur.fed_today,
                     "daily_effective_budget": e_cur.daily_effective_budget,
                     "remaining_today": e_cur.remaining_today,
+                    "weekly_budget": e_cur.weekly_budget,
+                    "remaining_week": e_cur.remaining_week,
+                    "used_month": e_cur.used_month,
+                    "monthly_base_budget": e_cur.monthly_base_budget,
+                    "fed_month": e_cur.fed_month,
+                    "monthly_effective_budget": e_cur.monthly_effective_budget,
+                    "remaining_month": e_cur.remaining_month,
+                    "rate_m_to_w_per_day": e_cur.rate_m_to_w_per_day,
+                    "rate_w_to_d_per_day": e_cur.rate_w_to_d_per_day,
+                    "rate_d_to_h_per_hour": e_cur.rate_d_to_h_per_hour,
+                    "awake_hours": e_cur.awake_hours,
+                    "month_remaining_days": e_cur.month_remaining_days,
+                    "budget_warnings": e_cur.budget_warnings,
                     "msgs_15m": e_cur.msgs_15m,
                     "chatter_throttled": e_cur.chatter_throttled,
                     "state_label": e_cur.state_label,
@@ -978,14 +1014,14 @@ class WebUIServer:
                 _serialize_memory_item(item, retention=ret, has_embedding=has_emb)
             )
 
-        # 顺带执行一次只读 RAG 关联召回（不与专属记忆重复）
+        # 顺带执行一次纯 FTS5 关联召回（不调用远程 Embedding，避免 5s 自动刷新重复刷向量接口）
         query_terms = " ".join(
             dict.fromkeys(
                 t for t in (prof.canonical_name, prof.last_nickname, prof.user_id) if t
             )
         )
         recall_res = await self._app.state.long_term.recall_detailed(
-            query_terms, top_k=6, touch=False
+            query_terms, top_k=6, touch=False, use_embedding=False
         )
         related_memories = []
         for hit in recall_res.hits:

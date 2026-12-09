@@ -127,9 +127,13 @@ class CognitiveScheduler:
             except Exception:
                 logger.exception("休息期扩展维护钩子执行失败")
 
-        # 2. 检查 BotState 计划栈是否有到点小计划
+        # 2. 检查 BotState 计划栈是否有到点小计划（电量告急时自动延后，避免 0 配额空烧 Token）
         due_plans = self._state.get_due_plans(now)
         if due_plans:
+            e_snap = self._state.psyche.energy_engine.evaluate(now)
+            if e_snap.tier == "critical":
+                logger.debug("电量告急(critical, %.0f%%)，延后 %d 条到点计划", e_snap.energy_pct, len(due_plans))
+                return None
             plan_summary = "、".join(p.content for p in due_plans[:2])
             return await self.run_session_once(
                 WakeSignal(

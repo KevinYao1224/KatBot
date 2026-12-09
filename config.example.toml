@@ -113,15 +113,18 @@ sleep_end_hour = 8
 rest_maintenance_interval_sec = 600.0
 
 [energy]
-# Token 双池精力引擎、心情条、预期消耗 ROI 与开发者投喂配置（v1.3.0）
+# Token 四池连续 ODE 阶梯精力引擎、心情条、预期消耗 ROI 与开发者投喂配置（v1.3.2）
 enabled = true
 # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
 prompt_weight = 1.0
 cached_weight = 0.2
 completion_weight = 3.0
-# 小时滑动预算与当日基础预算（等效 Token；开发者投喂会直接叠加到当日预算上）
-hourly_effective_budget = 80000
-daily_effective_budget = 600000
+# 四级阶梯预算（月度为硬性上限，周/日/小时为预期池容量，由连续微分方程动态平滑向下释放，无跨点突变）
+# 需满足：hourly * 非睡眠小时数 > daily，daily * 7 > weekly，weekly * (30/7) > monthly（不满足时自动告警并上调下级预期容量）
+hourly_effective_budget = 150000
+daily_effective_budget = 650000
+weekly_effective_budget = 3600000
+monthly_effective_budget = 12000000
 # 四级精力阈值：>=0.70 充沛 / 0.35-0.70 平稳 / 0.15-0.35 疲惫 / <0.15 告急休眠
 abundant_threshold = 0.70
 normal_threshold = 0.35

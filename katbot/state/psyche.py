@@ -14,16 +14,19 @@ v1.3.0 升级重构：
 from __future__ import annotations
 
 import datetime
+import logging
 import math
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 from ..config import EnergyConfig, HomeostasisConfig, RhythmConfig, SessionConfig
 from ..store.db import KatBotDB
 from ..utils import format_relative_time
+
+logger = logging.getLogger(__name__)
 
 VIBE_MOOD_DELTAS: dict[str, float] = {
     "great": 14.0,
@@ -38,6 +41,89 @@ def local_day_key(ts: float | None = None) -> str:
     """按本地时区生成自然日键（YYYY-MM-DD），作为当日 Token 额度与投喂统计边界。"""
     t = ts if ts is not None else time.time()
     return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d")
+
+
+def local_month_bounds(ts: float | None = None) -> tuple[str, float, float, int]:
+    """返回本地时区的 (month_key 'YYYY-MM', month_start_ts, next_month_start_ts, days_in_month)。"""
+    t = ts if ts is not None else time.time()
+    dt = datetime.datetime.fromtimestamp(t)
+    start_dt = dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if dt.month == 12:
+        next_dt = start_dt.replace(year=dt.year + 1, month=1)
+    else:
+        next_dt = start_dt.replace(month=dt.month + 1)
+    days = (next_dt.date() - start_dt.date()).days
+    return dt.strftime("%Y-%m"), start_dt.timestamp(), next_dt.timestamp(), days
+
+
+def compute_awake_hours(rhythm_cfg: RhythmConfig | None) -> float:
+    """根据作息时段计算每日非睡眠小时数（如 1:00-8:00 睡眠 -> 17.0 小时）。"""
+    if rhythm_cfg is None:
+        return 17.0
+    start = int(rhythm_cfg.sleep_start_hour) % 24
+    end = int(rhythm_cfg.sleep_end_hour) % 24
+    if start == end:
+        return 24.0
+    sleep_h = (end - start) if start < end else (24 - start + end)
+    return float(max(1, 24 - sleep_h))
+
+
+def resolve_validated_budgets(
+    energy_cfg: EnergyConfig,
+    rhythm_cfg: RhythmConfig | None = None,
+) -> tuple[int, int, int, int, float, list[str]]:
+    """校验并规范化四池预算（硬性月额度 + 预期周/日/小时容量）。
+
+    强校验阶梯不等式：
+    1. weekly * (30 / 7) > monthly（保证周预期容量足够平滑承接硬性月额度）；
+    2. daily * 7 > weekly（保证日预期容量 * 7 天 > 周额度）；
+    3. hourly * 非睡眠小时数 > daily（保证小时预期容量 * 每日清醒小时数 > 日额度）；
+    4. hourly <= daily <= weekly <= monthly。
+
+    若配置不满足上述不等式，保持月度硬性总额度不变，自动上调/钳制下级预期容量并记录告警。
+    """
+    awake_h = compute_awake_hours(rhythm_cfg)
+    warnings: list[str] = []
+
+    b_m = max(10_000, int(energy_cfg.monthly_effective_budget))
+    b_w = max(5_000, int(energy_cfg.weekly_effective_budget))
+    b_d = max(2_000, int(energy_cfg.daily_effective_budget))
+    b_h = max(1_000, int(energy_cfg.hourly_effective_budget))
+
+    # 1. 月硬性约束：下级容量不得超过上级容量
+    if b_w > b_m:
+        warnings.append(f"周预期额度({b_w:,}) > 月硬性额度({b_m:,})，已钳制为 {b_m:,}")
+        b_w = b_m
+    if b_w * 30.0 <= b_m * 7.0:
+        min_w = min(b_m, max(b_w + 1, math.ceil((b_m * 7.0 / 30.0) * 1.15)))
+        warnings.append(
+            f"周额度×(30/7)={int(b_w * 30.0 / 7.0):,} <= 月硬性额度({b_m:,})，已自动上调周预期容量至 {min_w:,}"
+        )
+        b_w = min_w
+
+    # 2. 日额度 * 7 > 周额度
+    if b_d > b_w:
+        warnings.append(f"日预期额度({b_d:,}) > 周预期额度({b_w:,})，已钳制为 {b_w:,}")
+        b_d = b_w
+    if b_d * 7.0 <= b_w:
+        min_d = min(b_w, max(b_d + 1, math.ceil((b_w / 7.0) * 1.15)))
+        warnings.append(
+            f"日额度×7={b_d * 7:,} <= 周额度({b_w:,})，已自动上调日预期容量至 {min_d:,}"
+        )
+        b_d = min_d
+
+    # 3. 小时额度 * 非睡眠小时数 > 日额度
+    if b_h > b_d:
+        warnings.append(f"小时预期额度({b_h:,}) > 日预期额度({b_d:,})，已钳制为 {b_d:,}")
+        b_h = b_d
+    if b_h * awake_h <= b_d:
+        min_h = min(b_d, max(b_h + 1, math.ceil((b_d / awake_h) * 1.15)))
+        warnings.append(
+            f"小时额度×非睡眠{awake_h:.0f}h={int(b_h * awake_h):,} <= 日额度({b_d:,})，已自动上调小时预期容量至 {min_h:,}"
+        )
+        b_h = min_h
+
+    return b_h, b_d, b_w, b_m, awake_h, warnings
 
 
 class RhythmState(str, Enum):
@@ -189,23 +275,43 @@ class RhythmEngine:
 
 @dataclass(slots=True)
 class EnergySnapshot:
-    """Token 双池精力引擎 + 极简防刷屏刹车的实时评估快照。"""
+    """Token 四池连续 ODE 阶梯精力引擎 + 极简防刷屏刹车的实时评估快照。"""
 
     tier: str  # "abundant" | "normal" | "tired" | "critical"
-    energy: float  # [0.0, 1.0] = min(hour_energy, day_energy)
+    energy: float  # [0.0, 1.0] = min(hour, day, week, month)
     energy_pct: float  # [0.0, 100.0]
     hour_energy: float  # [0.0, 1.0]
     hour_energy_pct: float
     day_energy: float  # [0.0, 1.0]
     day_energy_pct: float
+    week_energy: float  # [0.0, 1.0]
+    week_energy_pct: float
+    month_energy: float  # [0.0, 1.0]
+    month_energy_pct: float
 
     used_60m: float
     hourly_budget: int
+    remaining_hour: float
     used_today: float
     daily_base_budget: int
     fed_today: int
     daily_effective_budget: int
     remaining_today: float
+    weekly_budget: int
+    remaining_week: float
+    used_month: float
+    monthly_base_budget: int
+    fed_month: int
+    monthly_effective_budget: int
+    remaining_month: float
+
+    # ODE 连续释放速率（平滑无突变）与参数
+    rate_m_to_w_per_day: float
+    rate_w_to_d_per_day: float
+    rate_d_to_h_per_hour: float
+    awake_hours: float
+    month_remaining_days: float
+    budget_warnings: list[str]
 
     msgs_15m: int  # 极简 15 分钟防刷屏刹车计数
     chatter_throttled: bool
@@ -312,27 +418,44 @@ class MoodTracker:
         )
 
 
+@dataclass(slots=True)
+class _ReservoirState:
+    """持久化在 SQLite runtime_state['energy_reservoirs'] 中的四池连续余额状态。"""
+
+    month_key: str
+    month_rem: float
+    week_rem: float
+    day_rem: float
+    hour_rem: float
+    updated_at: float
+
+
 class TokenEnergyEngine:
-    """Token 双池精力引擎 + 极简 15 分钟防刷屏刹车（取代旧版 HomeostasisMonitor）。"""
+    """Token 四池连续 ODE 阶梯精力引擎 + 极简 15 分钟防刷屏刹车（月硬性 → 周 → 日 → 小时）。"""
 
     _CHATTER_KEY = "chatter_brake"
+    _RESERVOIR_KEY = "energy_reservoirs"
 
     def __init__(
         self,
         db: KatBotDB,
         cfg: EnergyConfig,
         session_cfg: SessionConfig,
+        rhythm_cfg: RhythmConfig | None = None,
     ) -> None:
         self._db = db
         self._cfg = cfg
         self._session_cfg = session_cfg
+        self._rhythm_cfg = rhythm_cfg
         self._sent_ts: list[float] = []
         self._load_chatter()
+        _, _, _, _, _, warnings = resolve_validated_budgets(self._cfg, self._rhythm_cfg)
+        for w in warnings:
+            logger.warning("Token 四池预算校验告警: %s", w)
 
     def _load_chatter(self) -> None:
         raw = self._db.get_state(self._CHATTER_KEY)
         if not raw:
-            # 兼容迁移：若旧库还有 homeostasis 的 sent_ts，顺手读取一次
             legacy = self._db.get_state("homeostasis")
             if legacy and isinstance(legacy.get("sent_ts"), list):
                 self._sent_ts = [float(x) for x in legacy["sent_ts"]]
@@ -341,6 +464,182 @@ class TokenEnergyEngine:
 
     def _save_chatter(self) -> None:
         self._db.set_state(self._CHATTER_KEY, {"sent_ts": self._sent_ts[-120:]})
+
+    def _validated_budgets(self) -> tuple[int, int, int, int, float, list[str]]:
+        return resolve_validated_budgets(self._cfg, self._rhythm_cfg)
+
+    def _hydrate_reservoir(self, ts: float) -> _ReservoirState:
+        """从现有 token_usage / token_feeds 历史平滑冷启动四池初始状态。"""
+        b_h, b_d, b_w, b_m, _, _ = self._validated_budgets()
+        m_key, m_start, _, _ = local_month_bounds(ts)
+        day_key = local_day_key(ts)
+
+        used_month = self._db.sum_effective_tokens_since(m_start)
+        used_7d = self._db.sum_effective_tokens_since(ts - 7.0 * 86400.0)
+        used_today = float(self._db.get_day_token_summary(day_key)["effective_tokens"])
+        used_60m = self._db.sum_effective_tokens_since(ts - 3600.0)
+
+        fed_month = self._db.sum_month_token_feeds(m_key)
+        fed_today = self._db.sum_day_token_feeds(day_key)
+
+        month_rem = max(0.0, float(b_m + fed_month) - used_month)
+        week_rem = min(month_rem, max(0.0, float(b_w + fed_today) - used_7d))
+        day_rem = min(week_rem, max(0.0, float(b_d + fed_today) - used_today))
+        hour_rem = min(day_rem, max(0.0, float(b_h) - used_60m))
+
+        return _ReservoirState(
+            month_key=m_key,
+            month_rem=month_rem,
+            week_rem=week_rem,
+            day_rem=day_rem,
+            hour_rem=hour_rem,
+            updated_at=ts,
+        )
+
+    def _load_reservoir(self, ts: float) -> tuple[_ReservoirState, bool]:
+        """读取持久化四池状态；返回 (状态对象, 是否已有持久化记录)。"""
+        raw = self._db.get_state(self._RESERVOIR_KEY)
+        if not raw or "month_rem" not in raw:
+            return self._hydrate_reservoir(ts), False
+        return (
+            _ReservoirState(
+                month_key=str(raw.get("month_key") or local_month_bounds(ts)[0]),
+                month_rem=max(0.0, float(raw.get("month_rem", 0.0))),
+                week_rem=max(0.0, float(raw.get("week_rem", 0.0))),
+                day_rem=max(0.0, float(raw.get("day_rem", 0.0))),
+                hour_rem=max(0.0, float(raw.get("hour_rem", 0.0))),
+                updated_at=float(raw.get("updated_at", ts)),
+            ),
+            True,
+        )
+
+    def _save_reservoir(self, st: _ReservoirState) -> None:
+        self._db.set_state(
+            self._RESERVOIR_KEY,
+            {
+                "month_key": st.month_key,
+                "month_rem": round(st.month_rem, 2),
+                "week_rem": round(st.week_rem, 2),
+                "day_rem": round(st.day_rem, 2),
+                "hour_rem": round(st.hour_rem, 2),
+                "updated_at": st.updated_at,
+            },
+        )
+
+    def _compute_instant_rates(
+        self,
+        *,
+        ts: float,
+        month_rem: float,
+        week_rem: float,
+        day_rem: float,
+        hour_rem: float,
+        b_h: int,
+        b_d_eff: int,
+        b_w_eff: int,
+        awake_h: float,
+    ) -> tuple[float, float, float, float]:
+        """计算当前瞬时级联释放流速：(月→周/天, 周→日/天, 日→时/时, 本月剩余天数)。"""
+        _, _, m_end, _ = local_month_bounds(ts)
+        rem_days = max(1.0, (m_end - ts) / 86400.0)
+
+        cap_w = min(float(b_w_eff), month_rem)
+        if week_rem < cap_w - 1e-6:
+            gap_w = max(0.0, (b_w_eff - week_rem) / max(1.0, float(b_w_eff)))
+            rate_mw_day = min(float(b_w_eff), (month_rem / rem_days) * (0.5 + 1.5 * gap_w))
+        else:
+            rate_mw_day = 0.0
+
+        cap_d = min(float(b_d_eff), week_rem)
+        if day_rem < cap_d - 1e-6:
+            gap_d = max(0.0, (b_d_eff - day_rem) / max(1.0, float(b_d_eff)))
+            rate_wd_day = min(float(b_d_eff) * 2.0, (week_rem / 7.0) * (0.5 + 1.5 * gap_d))
+        else:
+            rate_wd_day = 0.0
+
+        cap_h = min(float(b_h), day_rem)
+        if hour_rem < cap_h - 1e-6:
+            gap_h = max(0.0, (b_h - hour_rem) / max(1.0, float(b_h)))
+            rate_dh_hour = min(float(b_h) * 2.0, (day_rem / max(1.0, awake_h)) * (0.5 + 1.5 * gap_h))
+        else:
+            rate_dh_hour = 0.0
+
+        return rate_mw_day, rate_wd_day, rate_dh_hour, rem_days
+
+    def _evolve_reservoir(
+        self,
+        st: _ReservoirState,
+        target_ts: float,
+        *,
+        b_h: int,
+        b_d_eff: int,
+        b_w_eff: int,
+        b_m: int,
+        awake_h: float,
+    ) -> tuple[_ReservoirState, float, float, float, float]:
+        """用连续阶梯微分方程将四池状态从 st.updated_at 平滑积分推进到 target_ts（无周期边界突变）。"""
+        cur_t = st.updated_at
+        m_key = st.month_key
+        m_rem = max(0.0, st.month_rem)
+        w_rem = min(m_rem, max(0.0, st.week_rem))
+        d_rem = min(w_rem, max(0.0, st.day_rem))
+        h_rem = min(d_rem, max(0.0, st.hour_rem))
+
+        if target_ts > cur_t:
+            total_dt = target_ts - cur_t
+            step_size = 60.0 if total_dt <= 86400.0 else 300.0
+            while cur_t < target_ts:
+                dt = min(step_size, target_ts - cur_t)
+                next_t = cur_t + dt
+                next_m_key, _, _, _ = local_month_bounds(next_t)
+                if next_m_key != m_key:
+                    # 跨月：仅重置硬性月度总额度，周/日/小时保持完全连续，由 ODE 平滑回充
+                    m_key = next_m_key
+                    fed_new_m = self._db.sum_month_token_feeds(m_key)
+                    m_rem = float(b_m + fed_new_m)
+
+                r_mw, r_wd, r_dh, _ = self._compute_instant_rates(
+                    ts=cur_t,
+                    month_rem=m_rem,
+                    week_rem=w_rem,
+                    day_rem=d_rem,
+                    hour_rem=h_rem,
+                    b_h=b_h,
+                    b_d_eff=b_d_eff,
+                    b_w_eff=b_w_eff,
+                    awake_h=awake_h,
+                )
+                cap_w = min(float(b_w_eff), m_rem)
+                w_rem = min(cap_w, w_rem + (r_mw / 86400.0) * dt)
+
+                cap_d = min(float(b_d_eff), w_rem)
+                d_rem = min(cap_d, d_rem + (r_wd / 86400.0) * dt)
+
+                cap_h = min(float(b_h), d_rem)
+                h_rem = min(cap_h, h_rem + (r_dh / 3600.0) * dt)
+
+                cur_t = next_t
+
+        evolved = _ReservoirState(
+            month_key=m_key,
+            month_rem=m_rem,
+            week_rem=min(float(b_w_eff), min(m_rem, w_rem)),
+            day_rem=min(float(b_d_eff), min(w_rem, d_rem)),
+            hour_rem=min(float(b_h), min(d_rem, h_rem)),
+            updated_at=max(st.updated_at, target_ts),
+        )
+        r_mw, r_wd, r_dh, rem_days = self._compute_instant_rates(
+            ts=evolved.updated_at,
+            month_rem=evolved.month_rem,
+            week_rem=evolved.week_rem,
+            day_rem=evolved.day_rem,
+            hour_rem=evolved.hour_rem,
+            b_h=b_h,
+            b_d_eff=b_d_eff,
+            b_w_eff=b_w_eff,
+            awake_h=awake_h,
+        )
+        return evolved, r_mw, r_wd, r_dh, rem_days
 
     def compute_effective_tokens(
         self,
@@ -369,7 +668,7 @@ class TokenEnergyEngine:
         reasoning_tokens: int = 0,
         now: float | None = None,
     ) -> float:
-        """记录一次 LLM / Embedding 调用的真实 Token 消耗并返回等效消耗值。"""
+        """记录一次 LLM / Embedding 调用的真实 Token 消耗，并同步扣减四池连续余额。"""
         ts = now if now is not None else time.time()
         eff = self.compute_effective_tokens(
             prompt_tokens=prompt_tokens,
@@ -378,6 +677,20 @@ class TokenEnergyEngine:
         )
         if eff <= 0:
             return 0.0
+
+        b_h, b_d, b_w, b_m, awake_h, _ = self._validated_budgets()
+        st, _ = self._load_reservoir(ts)
+        fed_today = self._db.sum_day_token_feeds(local_day_key(ts))
+        evolved, _, _, _, _ = self._evolve_reservoir(
+            st,
+            ts,
+            b_h=b_h,
+            b_d_eff=b_d + fed_today,
+            b_w_eff=b_w + fed_today,
+            b_m=b_m,
+            awake_h=awake_h,
+        )
+
         self._db.record_token_usage(
             ts=ts,
             day_key=local_day_key(ts),
@@ -389,7 +702,41 @@ class TokenEnergyEngine:
             reasoning_tokens=reasoning_tokens,
             effective_tokens=eff,
         )
+
+        evolved.month_rem = max(0.0, evolved.month_rem - eff)
+        evolved.week_rem = min(evolved.month_rem, max(0.0, evolved.week_rem - eff))
+        evolved.day_rem = min(evolved.week_rem, max(0.0, evolved.day_rem - eff))
+        evolved.hour_rem = min(evolved.day_rem, max(0.0, evolved.hour_rem - eff))
+        self._save_reservoir(evolved)
         return eff
+
+    def apply_feed(self, amount: int, now: float | None = None) -> None:
+        """开发者投喂 Token：立即叠加到月硬性总额与各子池当前余额（跨进程 SQLite WAL 热生效）。"""
+        ts = now if now is not None else time.time()
+        amt = float(max(0, int(amount)))
+        if amt <= 0:
+            return
+        b_h, b_d, b_w, b_m, awake_h, _ = self._validated_budgets()
+        st, existed = self._load_reservoir(ts)
+        fed_today = self._db.sum_day_token_feeds(local_day_key(ts))
+        if not existed:
+            # 刚冷启动时 _hydrate_reservoir 已包含刚刚写入的 token_feeds，直接保存即可
+            self._save_reservoir(st)
+            return
+        evolved, _, _, _, _ = self._evolve_reservoir(
+            st,
+            ts,
+            b_h=b_h,
+            b_d_eff=b_d + fed_today,
+            b_w_eff=b_w + fed_today,
+            b_m=b_m,
+            awake_h=awake_h,
+        )
+        evolved.month_rem += amt
+        evolved.week_rem = min(evolved.month_rem, min(float(b_w + fed_today), evolved.week_rem + amt))
+        evolved.day_rem = min(evolved.week_rem, min(float(b_d + fed_today), evolved.day_rem + amt))
+        evolved.hour_rem = min(evolved.day_rem, min(float(b_h), evolved.hour_rem + amt))
+        self._save_reservoir(evolved)
 
     def record_sent_messages(self, sent_timestamps: list[float], now: float | None = None) -> None:
         """仅登记近 15 分钟发言时间戳（极简防刷屏刹车）。"""
@@ -418,19 +765,39 @@ class TokenEnergyEngine:
         is_admin_wake: bool = False,
         is_active: bool = False,
     ) -> EnergySnapshot:
-        """实时计算双池 Token 精力、四级降级策略与极简 15 分钟防刷屏配额。"""
+        """实时计算四池连续 ODE Token 精力、四级降级策略与极简 15 分钟防刷屏配额。"""
         ts = now if now is not None else time.time()
         day = local_day_key(ts)
+        m_key, m_start, _, _ = local_month_bounds(ts)
+
+        b_h, b_d, b_w, b_m, awake_h, warnings = self._validated_budgets()
 
         used_60m = self._db.sum_effective_tokens_since(ts - 3600.0)
         day_sum = self._db.get_day_token_summary(day)
         used_today = float(day_sum["effective_tokens"])
+        used_month = self._db.sum_effective_tokens_since(m_start)
         fed_today = self._db.sum_day_token_feeds(day)
+        fed_month = self._db.sum_month_token_feeds(m_key)
 
-        hourly_budget = max(1000, int(self._cfg.hourly_effective_budget))
-        daily_base = max(5000, int(self._cfg.daily_effective_budget))
-        daily_eff_budget = daily_base + max(0, fed_today)
-        remaining_today = max(0.0, daily_eff_budget - used_today)
+        daily_eff_budget = b_d + max(0, fed_today)
+        weekly_eff_budget = b_w + max(0, fed_today)
+        monthly_eff_budget = b_m + max(0, fed_month)
+
+        st, _ = self._load_reservoir(ts)
+        evolved, r_mw, r_wd, r_dh, rem_days = self._evolve_reservoir(
+            st,
+            ts,
+            b_h=b_h,
+            b_d_eff=daily_eff_budget,
+            b_w_eff=weekly_eff_budget,
+            b_m=b_m,
+            awake_h=awake_h,
+        )
+
+        rem_hour = max(0.0, evolved.hour_rem)
+        rem_day = max(0.0, evolved.day_rem)
+        rem_week = max(0.0, evolved.week_rem)
+        rem_month = max(0.0, evolved.month_rem)
 
         cutoff_15m = ts - 900.0
         self._sent_ts = [t for t in self._sent_ts if t >= cutoff_15m]
@@ -456,13 +823,31 @@ class TokenEnergyEngine:
                 hour_energy_pct=100.0,
                 day_energy=1.0,
                 day_energy_pct=100.0,
+                week_energy=1.0,
+                week_energy_pct=100.0,
+                month_energy=1.0,
+                month_energy_pct=100.0,
                 used_60m=round(used_60m, 1),
-                hourly_budget=hourly_budget,
+                hourly_budget=b_h,
+                remaining_hour=round(float(b_h), 1),
                 used_today=round(used_today, 1),
-                daily_base_budget=daily_base,
+                daily_base_budget=b_d,
                 fed_today=fed_today,
                 daily_effective_budget=daily_eff_budget,
-                remaining_today=round(remaining_today, 1),
+                remaining_today=round(float(daily_eff_budget), 1),
+                weekly_budget=b_w,
+                remaining_week=round(float(b_w), 1),
+                used_month=round(used_month, 1),
+                monthly_base_budget=b_m,
+                fed_month=fed_month,
+                monthly_effective_budget=monthly_eff_budget,
+                remaining_month=round(float(monthly_eff_budget), 1),
+                rate_m_to_w_per_day=0.0,
+                rate_w_to_d_per_day=0.0,
+                rate_d_to_h_per_hour=0.0,
+                awake_hours=awake_h,
+                month_remaining_days=round(rem_days, 2),
+                budget_warnings=list(warnings),
                 msgs_15m=msgs_15m,
                 chatter_throttled=False,
                 state_label="精力充沛 (100%)",
@@ -477,9 +862,11 @@ class TokenEnergyEngine:
                 effective_max_steps=base_max_steps,
             )
 
-        hour_energy = max(0.0, min(1.0, 1.0 - used_60m / hourly_budget))
-        day_energy = max(0.0, min(1.0, 1.0 - used_today / daily_eff_budget))
-        energy = min(hour_energy, day_energy)
+        hour_energy = max(0.0, min(1.0, rem_hour / max(1.0, float(b_h))))
+        day_energy = max(0.0, min(1.0, rem_day / max(1.0, float(daily_eff_budget))))
+        week_energy = max(0.0, min(1.0, rem_week / max(1.0, float(weekly_eff_budget))))
+        month_energy = max(0.0, min(1.0, rem_month / max(1.0, float(monthly_eff_budget))))
+        energy = min(hour_energy, day_energy, week_energy, month_energy)
 
         # 四级精力优雅降级
         if energy >= self._cfg.abundant_threshold:
@@ -520,16 +907,16 @@ class TokenEnergyEngine:
             tier_desc = "有些疲惫，省着点聊"
         else:
             tier = "critical"
-            min_unread = 9999  # 冻结普通心跳（仅开发者/特殊私聊/计划豁免）
+            min_unread = 9999  # 冻结普通心跳（仅开发者私聊应急通道豁免）
             tick_mult = 2.5
             at_cd_mult = 2.5
-            at_e_mult = 0.0  # 冻结普通群友 @
+            at_e_mult = 0.0  # 冻结群聊 @
             allow_active = False
             allow_skim = False  # 仅读 skim_cache 不调子模型
             cons_mode = "paused"
             eff_msgs = 2 if is_admin_wake else 0
             eff_steps = 5 if is_admin_wake else 4
-            tier_desc = "电量告急（进入省电休眠，仅响应开发者/特别对象）"
+            tier_desc = "电量告急（进入省电休眠，仅响应开发者私聊）"
 
         # 极简 15 分钟防刷屏刹车（与 Token 精力正交，只收紧发言数，不干涉心跳与未读门槛）
         chatter_throttled = False
@@ -544,7 +931,8 @@ class TokenEnergyEngine:
         chatter_hint = f"，近15分钟已说{msgs_15m}句请略克制" if chatter_throttled else ""
         label = (
             f"{round(energy * 100):.0f}%（{tier_desc} · "
-            f"本小时剩{round(hour_energy * 100):.0f}% / 今日剩{round(day_energy * 100):.0f}%{chatter_hint}）"
+            f"时{round(hour_energy * 100):.0f}% / 日{round(day_energy * 100):.0f}% / "
+            f"周{round(week_energy * 100):.0f}% / 月{round(month_energy * 100):.0f}%{chatter_hint}）"
         )
 
         return EnergySnapshot(
@@ -555,13 +943,31 @@ class TokenEnergyEngine:
             hour_energy_pct=round(hour_energy * 100.0, 1),
             day_energy=round(day_energy, 4),
             day_energy_pct=round(day_energy * 100.0, 1),
+            week_energy=round(week_energy, 4),
+            week_energy_pct=round(week_energy * 100.0, 1),
+            month_energy=round(month_energy, 4),
+            month_energy_pct=round(month_energy * 100.0, 1),
             used_60m=round(used_60m, 1),
-            hourly_budget=hourly_budget,
+            hourly_budget=b_h,
+            remaining_hour=round(rem_hour, 1),
             used_today=round(used_today, 1),
-            daily_base_budget=daily_base,
+            daily_base_budget=b_d,
             fed_today=fed_today,
             daily_effective_budget=daily_eff_budget,
-            remaining_today=round(remaining_today, 1),
+            remaining_today=round(rem_day, 1),
+            weekly_budget=b_w,
+            remaining_week=round(rem_week, 1),
+            used_month=round(used_month, 1),
+            monthly_base_budget=b_m,
+            fed_month=fed_month,
+            monthly_effective_budget=monthly_eff_budget,
+            remaining_month=round(rem_month, 1),
+            rate_m_to_w_per_day=round(r_mw, 1),
+            rate_w_to_d_per_day=round(r_wd, 1),
+            rate_d_to_h_per_hour=round(r_dh, 1),
+            awake_hours=awake_h,
+            month_remaining_days=round(rem_days, 2),
+            budget_warnings=list(warnings),
             msgs_15m=msgs_15m,
             chatter_throttled=chatter_throttled,
             state_label=label,
@@ -610,7 +1016,7 @@ class PsycheStateManager:
         self._rhythm_cfg = rhythm_cfg
         self._energy_cfg = energy_cfg
         self.rhythm = RhythmEngine(rhythm_cfg)
-        self.energy_engine = TokenEnergyEngine(db, energy_cfg, session_cfg)
+        self.energy_engine = TokenEnergyEngine(db, energy_cfg, session_cfg, rhythm_cfg)
         self.mood = MoodTracker(db, energy_cfg)
 
     @property
@@ -706,6 +1112,7 @@ class PsycheStateManager:
             source=source,
             created_at=ts,
         )
+        self.energy_engine.apply_feed(amt, now=ts)
         mood_snap = self.mood.apply_delta(mood_bonus, vibe="fed", now=ts)
         energy_snap = self.energy_engine.evaluate(ts)
         return {
@@ -716,9 +1123,14 @@ class PsycheStateManager:
             },
             "energy": {
                 "energy_pct": energy_snap.energy_pct,
+                "hour_energy_pct": energy_snap.hour_energy_pct,
                 "day_energy_pct": energy_snap.day_energy_pct,
+                "week_energy_pct": energy_snap.week_energy_pct,
+                "month_energy_pct": energy_snap.month_energy_pct,
                 "daily_effective_budget": energy_snap.daily_effective_budget,
                 "remaining_today": energy_snap.remaining_today,
+                "monthly_effective_budget": energy_snap.monthly_effective_budget,
+                "remaining_month": energy_snap.remaining_month,
                 "fed_today": energy_snap.fed_today,
             },
         }

@@ -1655,6 +1655,14 @@ class KatBotDB:
         ).fetchone()
         return int(row["total"]) if row else 0
 
+    def sum_month_token_feeds(self, month_key: str) -> int:
+        """汇总指定自然月（YYYY-MM）累计投喂的等效 Token 总量。"""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE day_key LIKE ?",
+            (f"{month_key}-%",),
+        ).fetchone()
+        return int(row["total"]) if row else 0
+
     def list_unconsumed_feeds(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             """

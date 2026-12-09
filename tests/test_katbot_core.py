@@ -950,6 +950,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         cfg.rhythm.sleep_end_hour = 0
         cfg.energy.hourly_effective_budget = 10_000
         cfg.energy.daily_effective_budget = 50_000
+        cfg.energy.weekly_effective_budget = 250_000
+        cfg.energy.monthly_effective_budget = 900_000
         llm = MockLLMClient()
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
@@ -988,7 +990,9 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             )
             snap_tired = app.state.psyche.energy_engine.evaluate(t0)
             self.assertEqual(snap_tired.tier, "tired")
-            self.assertAlmostEqual(snap_tired.hour_energy, 0.2, places=2)
+            # 经过 2 分钟 ODE 微量平滑回充，小时精力应略高于 20% 且处于 tired 档 [15%, 35%)
+            self.assertGreaterEqual(snap_tired.hour_energy, 0.20)
+            self.assertLess(snap_tired.hour_energy, 0.25)
             self.assertEqual(snap_tired.consolidation_mode, "deferred")
             self.assertEqual(snap_tired.min_unread_to_wake, 6)
             self.assertLess(snap_tired.at_energy_multiplier, 1.0)
@@ -1026,8 +1030,11 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(snap_admin.effective_max_messages, 1)
             self.assertGreaterEqual(snap_admin.effective_max_steps, 5)
 
-            # 5. 65 分钟后旧消耗滑出小时窗 -> 本小时满血，当日剩 (50000-9500)/50000 = 81% -> 恢复 abundant
-            snap_recovered = app.state.psyche.energy_engine.evaluate(t0 + 65 * 60)
+            # 5. 经过 3 小时静默后，连续 ODE 从日池平滑回充小时池 -> 自动脱离 critical/tired 并恢复充沛态
+            snap_30m = app.state.psyche.energy_engine.evaluate(t0 + 30 * 60)
+            snap_recovered = app.state.psyche.energy_engine.evaluate(t0 + 180 * 60)
+            self.assertGreater(snap_30m.hour_energy, snap_crit.hour_energy)
+            self.assertGreater(snap_recovered.hour_energy, snap_30m.hour_energy)
             self.assertEqual(snap_recovered.tier, "abundant")
             self.assertGreaterEqual(snap_recovered.energy, 0.70)
 
@@ -1900,6 +1907,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         cfg.rhythm.sleep_end_hour = 0
         cfg.energy.hourly_effective_budget = 10_000
         cfg.energy.daily_effective_budget = 60_000
+        cfg.energy.weekly_effective_budget = 300_000
+        cfg.energy.monthly_effective_budget = 1_000_000
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
         try:
@@ -2051,8 +2060,10 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         )
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
-        cfg.energy.hourly_effective_budget = 200_000
+        cfg.energy.hourly_effective_budget = 80_000
         cfg.energy.daily_effective_budget = 100_000
+        cfg.energy.weekly_effective_budget = 500_000
+        cfg.energy.monthly_effective_budget = 1_800_000
         cfg.webui.enabled = True
         cfg.webui.host = "127.0.0.1"
         cfg.webui.port = 0
@@ -2205,6 +2216,167 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(cli_res["cost"])
             self.assertIsNotNone(cli_res["daily_budget_cost"])
             self.assertTrue(cli_res["cost"]["est_formatted"].startswith("$"))
+        finally:
+            await app.stop()
+
+    async def test_four_pool_ode_cascade_smooth_refill_hard_month_and_budget_validation(self) -> None:
+        """验证 v1.3.2 四池连续 ODE 阶梯精力模型：预算不等式强校验、平滑无突变回充、上级枯竭降速与月硬上限守恒。"""
+        from katbot.state.psyche import resolve_validated_budgets
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.rhythm.sleep_start_hour = 1
+        cfg.rhythm.sleep_end_hour = 8  # 非睡眠 17 小时
+
+        # 1. 故意填入违反阶梯不等式的配置（小时*17 <= 日, 日*7 <= 周, 周*30/7 <= 月）
+        cfg.energy.monthly_effective_budget = 10_000_000
+        cfg.energy.weekly_effective_budget = 2_000_000  # 2M * 30/7 = 8.57M <= 10M -> 必须告警并上调
+        cfg.energy.daily_effective_budget = 200_000  # 200k * 7 = 1.4M <= 周 -> 必须告警并上调
+        cfg.energy.hourly_effective_budget = 10_000  # 10k * 17 = 170k <= 日 -> 必须告警并上调
+
+        b_h, b_d, b_w, b_m, awake_h, warnings = resolve_validated_budgets(cfg.energy, cfg.rhythm)
+        self.assertEqual(b_m, 10_000_000)  # 月度硬性额度绝不被篡改
+        self.assertEqual(awake_h, 17.0)
+        self.assertGreaterEqual(len(warnings), 3)
+        self.assertGreater(b_w * 30.0 / 7.0, b_m)
+        self.assertGreater(b_d * 7.0, b_w)
+        self.assertGreater(b_h * awake_h, b_d)
+
+        # 2. 验证连续 ODE 平滑回充与硬月上限（消耗完月池后即使静置数小时，子池也绝不凭空超发）
+        cfg.energy.hourly_effective_budget = 20_000
+        cfg.energy.daily_effective_budget = 80_000
+        cfg.energy.weekly_effective_budget = 400_000
+        cfg.energy.monthly_effective_budget = 1_200_000
+        llm = MockLLMClient()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            t0 = time.time()
+            # 耗尽小时池（20k）
+            app.state.psyche.energy_engine.record_usage(
+                role="main", model="test", prompt_tokens=20_000, now=t0
+            )
+            s0 = app.state.psyche.energy_engine.evaluate(t0)
+            s15 = app.state.psyche.energy_engine.evaluate(t0 + 15 * 60)
+            s60 = app.state.psyche.energy_engine.evaluate(t0 + 60 * 60)
+            # 平滑单调增长且无整点跳变
+            self.assertAlmostEqual(s0.hour_energy, 0.0, places=3)
+            self.assertGreater(s15.remaining_hour, s0.remaining_hour)
+            self.assertGreater(s60.remaining_hour, s15.remaining_hour)
+            self.assertGreater(s0.rate_d_to_h_per_hour, 0.0)
+            self.assertGreater(s0.rate_w_to_d_per_day, 0.0)
+            self.assertGreater(s0.rate_m_to_w_per_day, 0.0)
+
+            # 耗尽整个月度硬性池（再耗 1,180,000）-> 所有池均归 0，静置 6 小时仍受月硬上限约束保持 0
+            app.state.psyche.energy_engine.record_usage(
+                role="main", model="test", prompt_tokens=1_200_000, now=t0 + 60
+            )
+            s_empty = app.state.psyche.energy_engine.evaluate(t0 + 60)
+            s_later = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600)
+            self.assertEqual(s_empty.remaining_month, 0.0)
+            self.assertEqual(s_later.remaining_month, 0.0)
+            self.assertEqual(s_later.remaining_week, 0.0)
+            self.assertEqual(s_later.remaining_today, 0.0)
+            self.assertEqual(s_later.remaining_hour, 0.0)
+            self.assertEqual(s_later.tier, "critical")
+        finally:
+            await app.stop()
+
+    async def test_critical_energy_blocks_admin_group_chat_plans_and_webui_no_embedding_spam(self) -> None:
+        """验证 v1.3.2 线上 Bug 修复：0% 电量时拦截开发者群聊/群@、特别私聊与到点计划（仅留私聊紧急通道），且 WebUI 用户详情零远程 Embedding 调用。"""
+        import httpx
+
+        embed_calls = 0
+
+        class _CountingEmbLLM(MockLLMClient):
+            async def embed(self, texts: list[str]) -> list[list[float]] | None:
+                nonlocal embed_calls
+                embed_calls += 1
+                return [[0.5, 0.5] for _ in texts]
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        cfg.energy.hourly_effective_budget = 10_000
+        cfg.energy.daily_effective_budget = 50_000
+        cfg.energy.weekly_effective_budget = 250_000
+        cfg.energy.monthly_effective_budget = 900_000
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+
+        llm = _CountingEmbLLM()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        await app.start()
+        try:
+            assert app.webui is not None
+            # 打空小时池 -> 0% critical
+            app.state.psyche.energy_engine.record_usage(
+                role="main", model="test", prompt_tokens=10_000
+            )
+            self.assertEqual(app.state.psyche.energy_engine.evaluate().tier, "critical")
+            app.bus.drain_wakes()
+
+            # 1. 开发者在群里发普通消息（未 @）-> 不触发任何强唤醒
+            await transport.inject_message(
+                chat_id="group:9900",
+                chat_name="测试群",
+                sender_id="10000",
+                sender_name="开发者",
+                content="我在群里和别人正常水群",
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+
+            # 2. 开发者在群里 @Bot -> 电量告急时同样拦截，不再反复刷屏说话
+            await transport.inject_message(
+                chat_id="group:9900",
+                chat_name="测试群",
+                sender_id="10000",
+                sender_name="开发者",
+                content="@Kat 出来聊两句",
+                is_at_bot=True,
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+
+            # 3. 特别私聊在 critical 档也被暂缓，避免 0 配额空烧 Token
+            await transport.inject_message(
+                chat_id="private:88888",
+                chat_name="特别好友",
+                sender_id="88888",
+                sender_name="特别好友",
+                content="在吗",
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+
+            # 4. 到点计划在 critical 档自动延后，0 Token 跳过
+            app.state.plans.add("巡检群聊", delay_minutes=0, chat_id="group:9900")
+            tick_out = await app.scheduler._handle_heartbeat_tick()
+            self.assertIsNone(tick_out)
+
+            # 5. 开发者私聊（唯一紧急应急通道）-> 立即唤醒！
+            await transport.inject_message(
+                chat_id="private:10000",
+                chat_name="开发者",
+                sender_id="10000",
+                sender_name="开发者",
+                content="紧急检查状态",
+            )
+            wakes = app.bus.drain_wakes()
+            self.assertEqual(len(wakes), 1)
+            self.assertEqual(wakes[0].reason, WakeReason.ADMIN_MESSAGE)
+
+            # 6. WebUI /api/users/<uid> 自动刷新绝不触发远程 Embedding，仅 /api/memories/search 才调用
+            embed_calls = 0
+            async with httpx.AsyncClient(base_url=app.webui.url, timeout=5.0) as client:
+                r_u = await client.get("/api/users/10000")
+                self.assertEqual(r_u.status_code, 200)
+                self.assertEqual(embed_calls, 0)
+
+                r_rag = await client.get("/api/memories/search", params={"q": "测试"})
+                self.assertEqual(r_rag.status_code, 200)
+                self.assertEqual(embed_calls, 1)
         finally:
             await app.stop()
 

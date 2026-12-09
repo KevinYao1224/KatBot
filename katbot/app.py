@@ -230,19 +230,27 @@ class KatBotApp:
         )
         speaker_label = self.state.format_speaker_label(saved.sender_id, saved.sender_name)
 
-        if is_admin:
-            dm_hint = "（开发者私聊，请必然回应）" if saved.chat_type == "private" else ""
+        if is_admin and saved.chat_type == "private":
             self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.ADMIN_MESSAGE,
                     priority=80,
                     chat_id=saved.chat_id,
-                    summary=f"{speaker_label} 在 {chat_name} 发来消息{dm_hint}",
+                    summary=f"{speaker_label} 发来私聊消息（开发者私聊，请必然回应）",
                     interrupt_active=True,
                     meta={"sender_id": saved.sender_id},
                 )
             )
         elif is_special_private:
+            e_snap = self.state.psyche.energy_engine.evaluate(saved.created_at)
+            if e_snap.tier == "critical":
+                logger.info(
+                    "电量告急(critical, %.0f%%)，暂缓特别私聊强唤醒（已留存未读池）: user=%s(%s)",
+                    e_snap.energy_pct,
+                    speaker_label,
+                    saved.sender_id,
+                )
+                return
             self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.SPECIAL_PRIVATE,
@@ -254,6 +262,30 @@ class KatBotApp:
                 )
             )
         elif saved.is_at_bot:
+            if is_admin:
+                e_snap = self.state.psyche.energy_engine.evaluate(saved.created_at)
+                if e_snap.tier == "critical":
+                    logger.info(
+                        "电量告急(critical, %.0f%%)，暂缓群内开发者 @ 强唤醒（请私聊或投喂 Token）: user=%s(%s)",
+                        e_snap.energy_pct,
+                        speaker_label,
+                        saved.sender_id,
+                    )
+                    return
+                submitted = self.scheduler.submit_signal(
+                    WakeSignal(
+                        reason=WakeReason.AT_BOT,
+                        priority=60,
+                        chat_id=saved.chat_id,
+                        summary=f"{speaker_label} 在 {chat_name} @ 了你",
+                        interrupt_active=True,
+                        meta={"sender_id": saved.sender_id},
+                    )
+                )
+                if submitted:
+                    self.state.record_at_success(saved.sender_id, now=saved.created_at)
+                return
+
             accepted, ev = self.state.roll_at_acceptance(
                 saved.sender_id, now=saved.created_at
             )
