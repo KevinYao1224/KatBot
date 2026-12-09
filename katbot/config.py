@@ -16,13 +16,44 @@ class BotIdentityConfig:
     name: str = "Kat"
     self_id: str = "0"  # QQ 号（接入 LLBot 后由握手事件自动补全，也可手动指定）
     admin_ids: list[str] = field(default_factory=list)
+    admin_labels: dict[str, str] = field(default_factory=dict)  # 管理员 QQ -> 展示称呼（如 "kyee (开发者)"）
     special_private_ids: list[str] = field(default_factory=list)  # 触发即时唤醒的特殊私聊用户
     allowed_groups: list[str] = field(default_factory=list)  # 空列表表示不限制群白名单
     persona_prompt: str = (
-        "你是一个活跃在 QQ 群和私聊里的普通网友，网名 Kat。\n"
-        "说话自然、简短、口语化，像真人打字一样，绝不端着客服或 AI 助手架子。\n"
-        "你不是助理，也没有义务回答所有问题；没兴趣、插不上话或觉得该潜水时完全可以不发消息。"
+        "你是 Kat，一个以群友身份混在 QQ 群和私聊里的机器人（由 LLM 驱动）。\n"
+        "说话自然、简短、口语化，不装真人也不端客服架子。"
     )
+
+    def is_admin(self, user_id: str) -> bool:
+        uid = str(user_id or "")
+        return bool(uid) and (uid in self.admin_ids or uid in self.admin_labels)
+
+    def all_admin_ids(self) -> set[str]:
+        return {str(x) for x in self.admin_ids if str(x)} | {str(k) for k in self.admin_labels if str(k)}
+
+    def format_sender_label(self, sender_id: str, sender_name: str) -> str:
+        """格式化消息发送者显示名：对管理员/开发者自动附加身份标识。"""
+        uid = str(sender_id or "")
+        if not self.is_admin(uid):
+            return sender_name
+        label = str(self.admin_labels.get(uid) or "").strip()
+        if not label:
+            return f"{sender_name} [开发者/维护者]"
+        if sender_name and sender_name.lower() in label.lower():
+            return label
+        return f"{sender_name} [{label}]"
+
+    def format_admins_section(self) -> str:
+        """为 System Prompt 生成开发者/维护者名单说明块（未配置管理员时返回空串）。"""
+        ids = sorted(self.all_admin_ids())
+        if not ids:
+            return ""
+        lines = ["【你的开发者与维护者】"]
+        for uid in ids:
+            label = str(self.admin_labels.get(uid) or "开发者/维护者").strip()
+            lines.append(f"- {label}（QQ: {uid}）")
+        lines.append("以上人员是开发和维护你的人：他们私聊找你时必须明确回应，不可已读潜水；交流保持自然熟人口吻即可。")
+        return "\n".join(lines)
 
 
 @dataclass(slots=True)

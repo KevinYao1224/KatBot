@@ -46,12 +46,13 @@ class WakeContextBuilder:
         self._prompts = prompts
 
     def build_system_prompt(self) -> str:
-        """从配置的顶层档案渲染 System Prompt（支持 {other.md} 递归引用与 {{bot_name}} 变量）。"""
+        """从配置的提示词包渲染 System Prompt（支持 {other.md} 递归引用、{{bot_name}} 与 {{admins_section}}）。"""
         return self._prompts.render(
             "system",
             {
                 "bot_name": self._cfg.bot.name,
                 "persona_prompt": self._cfg.bot.persona_prompt.strip(),
+                "admins_section": self._cfg.bot.format_admins_section(),
             },
         )
 
@@ -137,10 +138,17 @@ class WakeContextBuilder:
         if unreads:
             unread_lines = []
             for u in unreads[:12]:
-                at_mark = " [@了你!]" if u.has_at_bot else ""
+                tags = []
+                if u.has_at_bot:
+                    tags.append("@了你!")
+                if u.chat_type == "private":
+                    uid = u.chat_id.split(":", 1)[-1]
+                    if self._cfg.bot.is_admin(uid):
+                        tags.append("开发者私聊·必回!")
+                tag_str = f" [{' | '.join(tags)}]" if tags else ""
                 rel = format_relative_time(u.latest_at, now)
                 unread_lines.append(
-                    f"- {u.chat_name} ({u.chat_id})：{u.unread_count} 条未读{at_mark} · 最新在 {rel}"
+                    f"- {u.chat_name} ({u.chat_id})：{u.unread_count} 条未读{tag_str} · 最新在 {rel}"
                 )
             unread_section = "【QQ 消息列表红点】\n" + "\n".join(unread_lines)
         else:

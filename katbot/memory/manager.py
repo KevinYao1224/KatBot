@@ -18,7 +18,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
-from ..config import HorizonConfig, MemoryConfig
+from ..config import BotIdentityConfig, HorizonConfig, MemoryConfig
 from ..llm.base import BaseLLMClient
 from ..store.db import KatBotDB, unpack_embedding
 from ..store.models import HandoffState, MemoryItem, ObservedSpan, SessionClosedEvent
@@ -82,12 +82,14 @@ class MemoryManager:
         mem_cfg: MemoryConfig,
         horizon_cfg: HorizonConfig,
         prompts: PromptManager | None = None,
+        bot_cfg: BotIdentityConfig | None = None,
     ) -> None:
         self._db = db
         self._llm = llm
         self._cfg = mem_cfg
         self._horizon = horizon_cfg
         self._prompts = prompts
+        self._bot_cfg = bot_cfg
 
     # ------------------------------------------------------------------
     # 1. 短期交接（Handoff Memo + 最后 5-10 句直接原文引用）
@@ -114,9 +116,15 @@ class MemoryManager:
                 last_focus_chat_id, self._horizon.handoff_tail_count
             )
             for m in latest_msgs:
+                if m.is_self:
+                    sender = "你"
+                elif self._bot_cfg is not None:
+                    sender = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
+                else:
+                    sender = m.sender_name
                 tail_records.append(
                     {
-                        "sender": "你" if m.is_self else m.sender_name,
+                        "sender": sender,
                         "is_self": m.is_self,
                         "content": m.content,
                         "created_at": m.created_at,
@@ -367,7 +375,13 @@ class MemoryManager:
             chat_label = chat_info.name if chat_info else span.chat_id
             lines = [f"=== 会话: {chat_label} ({span.chat_id}, 类型={span.chat_type}) ==="]
             for m in msgs:
-                speaker = "我(Kat)" if m.is_self else f"{m.sender_name}(id={m.sender_id})"
+                if m.is_self:
+                    speaker = f"我({self._bot_cfg.name if self._bot_cfg else 'Kat'})"
+                elif self._bot_cfg is not None:
+                    label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
+                    speaker = f"{label}(id={m.sender_id})"
+                else:
+                    speaker = f"{m.sender_name}(id={m.sender_id})"
                 lines.append(f"[{speaker}]: {m.content}")
                 query_seed_parts.append(m.content[:30])
             transcript_blocks.append("\n".join(lines))

@@ -61,7 +61,12 @@ class KatBotApp:
         self.llm: BaseLLMClient = llm or self._build_llm(cfg)
         self.transport: BaseTransport = transport or self._build_transport(cfg)
         self.memory = MemoryManager(
-            self.db, self.llm, cfg.memory, cfg.horizon, prompts=self.prompts
+            self.db,
+            self.llm,
+            cfg.memory,
+            cfg.horizon,
+            prompts=self.prompts,
+            bot_cfg=self.cfg.bot,
         )
         self.skills = SkillManager(cfg.skills_dir)
         self.broker = ToolBroker()
@@ -172,19 +177,21 @@ class KatBotApp:
             asyncio.create_task(self._safe_cap_on_message(cap, saved))
 
         # 判断是否属于需要立即唤醒 / 旁路打断的特殊消息
-        is_admin = saved.sender_id in self.cfg.bot.admin_ids
+        is_admin = self.cfg.bot.is_admin(saved.sender_id)
         is_special_private = (
             saved.chat_type == "private"
             and saved.sender_id in self.cfg.bot.special_private_ids
         )
 
         if is_admin:
+            admin_label = self.cfg.bot.format_sender_label(saved.sender_id, saved.sender_name)
+            dm_hint = "（开发者私聊，请必然回应）" if saved.chat_type == "private" else ""
             self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.ADMIN_MESSAGE,
                     priority=80,
                     chat_id=saved.chat_id,
-                    summary=f"管理员 {saved.sender_name} 在 {chat_name} 发来消息",
+                    summary=f"{admin_label} 在 {chat_name} 发来消息{dm_hint}",
                     interrupt_active=True,
                 )
             )

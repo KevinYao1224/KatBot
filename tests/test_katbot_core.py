@@ -662,6 +662,57 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_admin_developer_identity_in_prompt_unread_chat_and_handoff(self) -> None:
+        """验证管理员/开发者称呼会同时注入 System Prompt、红点栏、聊天记录行以及交接原文尾巴。"""
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(tool_calls=[ToolCall("a1", "open_chat", {"chat_id": "private:10086"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("a2", "send_message", {"chat_id": "private:10086", "text": "收到，在线呢"})
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[ToolCall("a3", "close_session", {"short_term_memo": "回复了开发者私聊测试"})]
+                ),
+            ]
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.bot.admin_ids = ["10086"]
+        cfg.bot.admin_labels = {"10086": "dev_user (开发者)"}
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            await transport.inject_message(
+                chat_id="private:10086",
+                chat_name="dev_user",
+                sender_id="10086",
+                sender_name="dev_user",
+                content="测试一下连通性",
+            )
+            await app.trigger_manual_wake(
+                reason=WakeReason.ADMIN_MESSAGE,
+                summary="dev_user (开发者) 在 dev_user 发来消息（开发者私聊，请必然回应）",
+                chat_id="private:10086",
+            )
+
+            first_call = llm.call_history[0]["messages"]
+            sys_prompt = first_call[0]["content"]
+            wake_msg = first_call[1]["content"]
+            self.assertIn("dev_user (开发者)", sys_prompt)
+            self.assertIn("10086", sys_prompt)
+            self.assertIn("开发者私聊·必回!", wake_msg)
+
+            final_msgs = llm.call_history[-1]["messages"]
+            open_chat_out = [m["content"] for m in final_msgs if m["role"] == "tool"][0]
+            self.assertIn("dev_user (开发者): 测试一下连通性", open_chat_out)
+
+            handoff = app.memory.load_handoff()
+            self.assertTrue(any("dev_user (开发者)" in item["sender"] for item in handoff.verbatim_tail))
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
