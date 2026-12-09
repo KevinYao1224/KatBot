@@ -1,21 +1,41 @@
-# KatBot 提示词模板目录（分层可组合体系）
+# KatBot 提示词包体系（Prompt Packs）
 
-本目录用于存放 KatBot 的所有提示词与子部件，并在 `config.toml` 的 `[prompts]` 中通过路径指定读取哪一套档案。
+本目录以**“包（Pack）”**的形式组织所有提示词，让不同人格和实验配置可以像主题一样自由扩展，同时防止误删基础模板。
 
-## 目录分类
-- `profiles/`：**完整顶层系统提示词档案**（入口层）。建议保留默认档案，复制新建自己的档案再在 `config.toml` 中切换路径，防止误删。
-- `personas/`：**人设与语气部件**（可被多个档案复用，也可再引用同级小部件如 `tone_examples.md`）。
-- `rules/`：**行为准则与安全隔离部件**（跨人设共享，改一次全档案生效）。
-- `subagents/`：**独立子任务提示词**（如 `skim_chat.md` 速览子代理、`memory_consolidate.md` 后台记忆巩固）。
-- `runtime/`：**运行时动态模板**（`wake_observation.md` 醒来状态包、`soft_limit_hint.md` 倦意提醒、`no_tool_reminder.md` 无工具提醒）。
+## 目录结构
+```text
+prompts/
+├── Basic/                    # 基础包（包含全套默认模块，作为所有扩展包的默认回退与公共零件库）
+│   ├── pack.toml
+│   ├── system.md             # 顶层主 System Prompt（引用 personas/persona.md 与 rules/*）
+│   ├── personas/
+│   │   ├── persona.md        # 基础普通群友人设
+│   │   └── tone_examples.md  # 口语手感示例子部件
+│   ├── rules/
+│   │   ├── behavior_guidelines.md
+│   │   └── security_isolation.md
+│   ├── subagents/
+│   │   ├── skim_chat.md      # 速览子代理提示词
+│   │   └── memory_consolidate.md
+│   └── runtime/
+│       ├── wake_observation.md
+│       ├── soft_limit_hint.md
+│       └── no_tool_reminder.md
+└── SleepyCat/                # 示例人格扩展包：仅覆写 personas/persona.md，其余全部自动回退到 Basic！
+    ├── pack.toml
+    └── personas/
+        └── persona.md
+```
 
-## 两种模板语法
-1. **文件互相引用 `{path.md}`（或 `.txt`）**：
-   - 写法示例：`{personas/kat_casual.md}`、`{../rules/behavior_guidelines.md}`、`{tone_examples.md}`；
-   - 解析顺序：优先相对于**当前文件所在目录**，若不存在再相对于 `prompts/` 根目录；
-   - 支持多层嵌套（例如 `profile -> persona -> tone_examples`），内置循环引用检测；
-   - 仅匹配以 `.md` / `.txt` 结尾的单行花括号，不会误伤 JSON 示例。
-2. **运行时变量 `{{var_name}}`**：
-   - 在全部 `{file.md}` 展开后统一替换（因此子部件内也可以直接用 `{{bot_name}}` 等变量）。
-   - `system` 可用变量：`{{bot_name}}`
-   - `wake_observation` 可用变量：`{{time_str}}`、`{{rhythm_state}}`、`{{wake_reason}}`、`{{handoff_section}}`、`{{plans_section}}`、`{{serendipity_section}}`、`{{extra_blocks_section}}`、`{{unread_section}}`、`{{skills_section}}`
+## 如何使用与新建人格扩展包
+1. **新建扩展包只需写你想改的文件**：
+   - 在 `prompts/` 下新建目录（例如 `prompts/MyPersona/`）；
+   - 如果只想换人设，只需放一个 `personas/persona.md`，甚至不用复制 `system.md`、`rules/`、`subagents/`、`runtime/`——未写的所有文件都会**自动回退到 `Basic` 包**！
+   - 在 `config.toml` 的 `[prompts]` 中改一行 `pack = "MyPersona"` 即可切换（配合 `hot_reload = true` 无需重启）。
+2. **可选 `pack.toml` 支持多级继承**：
+   - 扩展包内可放 `pack.toml` 声明 `extends = "SleepyCat"`（形成 `MyPersona -> SleepyCat -> Basic` 继承链）；不写 `pack.toml` 时默认继承 `Basic`。
+3. **两种引用语法**：
+   - **包内覆盖引用（不带包名前缀）**：如 `{personas/persona.md}`、`{tone_examples.md}` —— 按当前激活包的继承链 `[ActivePack, ..., Basic]` 查找，因此 `Basic/system.md` 会自动拉起扩展包覆写的 `personas/persona.md`；
+   - **显式跨包引用（带包名前缀）**：如 `{Basic/rules/behavior_guidelines.md}` 或 `{@Basic/personas/persona.md}` —— 直接拉取指定包里的文件，支持在扩展包同名文件中**“继承 `Basic` 原文再追加几条新规则”**（`super()` 模式）且不会触发循环引用。
+4. **模板变量 `{{var}}`**：
+   - 在所有 `{...}` 文件引用展开后替换，子部件同样可用（如 `{{bot_name}}`、`{{time_str}}`、`{{handoff_section}}` 等）。

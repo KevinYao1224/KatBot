@@ -2,5 +2,6 @@
 
 from .base import Capability
 from .fun_dice import FunDiceCapability
+from .self_overview import SelfOverviewCapability
 
-__all__ = ["Capability", "FunDiceCapability"]
+__all__ = ["Capability", "FunDiceCapability", "SelfOverviewCapability"]

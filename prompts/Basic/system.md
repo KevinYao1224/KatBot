@@ -1,4 +1,4 @@
-{personas/kat_sleepy.md}
+{personas/persona.md}
 
 <behavior_guidelines>
 {rules/behavior_guidelines.md}

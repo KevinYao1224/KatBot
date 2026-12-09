@@ -1,0 +1,2 @@
+name = "Basic"
+description = "KatBot 基础提示词包（包含全部核心模块的默认模板，供所有扩展包继承与跨包引用）"

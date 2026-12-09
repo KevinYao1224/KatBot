@@ -1,23 +1,28 @@
-"""可组合提示词加载器（PromptManager）。
+"""包式可组合提示词加载器（PromptManager）。
 
 核心特性：
-1. **路径可配置 + 多档案共存**：所有提示词入口均在 config.toml 的 `[prompts]` 中配置路径，
-   用户可保留默认档案并自建多套档案自由切换，避免误删或破坏原模板；
-2. **层级化文件引用（`{other.md}`）**：
-   - 任意 `.md` / `.txt` 模板内可使用 `{相对路径.md}` 或 `{目录/子部件.md}` 拉取其他文件；
-   - 解析顺序：优先相对于当前文件所在目录，找不到再相对于 `prompts.base_dir` 根目录；
-   - 支持多层嵌套引用，并内置循环引用检测与最大深度保护；
-   - 仅匹配以 `.md` / `.txt` 结尾的 `{...}`，与 JSON 示例花括号及 `{{var}}` 模板变量零冲突；
-3. **模板变量替换（`{{var}}`）**：在全部文件引用展开后执行，子部件同样可使用 `{{bot_name}}` 等变量；
-4. **误删兜底 + 热重载**：
-   - 默认开启 `hot_reload`，改完提示词文件下次 Session 醒来即刻生效；
-   - 即使文件被误删或路径写错，也会记录清晰告警并安全回退到内置默认提示词，绝不崩溃。
+1. **包结构与自动回退（Pack Overlay Inheritance）**：
+   - `prompts/Basic/` 为完整基础包，包含 `system.md`、`personas/`、`rules/`、`subagents/`、`runtime/`；
+   - 新人格只需新建一个扩展包目录（如 `prompts/SleepyCat/`），仅编写需要覆写的局部文件
+     （例如只写 `personas/persona.md`），其余所有未写文件自动沿继承链回退到 `Basic`；
+   - 可选在扩展包根目录放置 `pack.toml` 声明 `extends = "Basic"`（支持多层继承如 `PackB -> PackA -> Basic`）。
+2. **层级化文件引用（`{other.md}` 与 `{Basic/...}` 跨包引用）**：
+   - **虚拟覆盖引用（不带包名前缀）**：如 `{personas/persona.md}`、`{tone_examples.md}`，
+     按当前激活包的继承链 `[ActivePack, ..., Basic]` 从高到低查找，因此即使 `system.md` 落在
+     `Basic` 包中，它引用的 `{personas/persona.md}` 也能自动命中扩展包的覆写版本；
+   - **显式跨包引用（带包名前缀）**：如 `{Basic/rules/behavior_guidelines.md}` 或 `{@Basic/personas/persona.md}`，
+     直接定位到指定包，支持在扩展包里“继承并追加”基础包同名文件（`super()` 模式）而不产生循环引用；
+   - 仅匹配以 `.md` / `.txt` 结尾的单行花括号，与 JSON 示例及 `{{var}}` 模板变量零冲突。
+3. **热重载 + 误删兜底**：
+   - 默认 `hot_reload = true`，修改任何提示词文件下次 Session 醒来即刻生效；
+   - 若文件被误删或路径失效，记录清晰告警并自动回退至内置 `DEFAULT_PROMPTS`，绝不崩溃。
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +30,7 @@ from ..config import PromptsConfig
 
 logger = logging.getLogger(__name__)
 
-# 仅匹配以 .md 或 .txt 结尾的单行文件引用，如 {other.md}、{../rules/behavior_guidelines.md}
+# 仅匹配以 .md 或 .txt 结尾的单行文件引用，如 {other.md}、{Basic/rules/behavior_guidelines.md}、{@Basic/...}
 _INCLUDE_RE = re.compile(r"\{([^{}\r\n]+?\.(?:md|txt))\}")
 # 模板运行时变量占位符，如 {{bot_name}}、{{time_str}}
 _VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
@@ -36,16 +41,16 @@ class PromptCycleError(ValueError):
     """检测到提示词文件循环引用时抛出。"""
 
 
-# 兜底内置模板：当磁盘文件被误删或尚未初始化时保障运行时可用
+# 兜底内置模板：当磁盘文件（含 Basic 包）被误删时保障运行时可用
 DEFAULT_PROMPTS: dict[str, str] = {
     "system": (
-        "你是一个活跃在 QQ 群和私聊里的普通网友，网名 {{bot_name}}。\n"
-        "说话自然、简短、口语化，像真人打字一样，绝不端着客服或 AI 助手架子。\n"
-        "你不是助理，也没有义务回答所有问题；没兴趣、插不上话或觉得该潜水时完全可以不发消息。\n\n"
+        "你是 {{bot_name}}，一个以群友身份混在 QQ 群和私聊里的机器人（由 LLM 驱动）。\n"
+        "你坦然知道自己是机器人，不为了装真人而编造虚假人类经历（避免伪人感），也不端着客服或 AI 助手架子。\n"
+        "说话自然、简短、口语化；没兴趣、插不上话或觉得该潜水时完全可以不发消息。\n\n"
         "<behavior_guidelines>\n"
         "1. 你的文字输出只是你自己的内心想法（别人看不见），只有调用 send_message 工具才会真的把话发出去。\n"
-        "2. 像真人刷 QQ 一样行动：一次只发一两句自然短话，允许连发 2-3 条极短碎句，也可以只贴表情/戳一戳，或者看完直接潜水不回。\n"
-        "3. 绝不要扮演客服或 AI 助手：禁止说“根据我的记忆库”“已为您记录”“有什么我可以帮您的”等暴露系统或工具的词。\n"
+        "2. 像松弛的群友一样行动：一次只发一两句自然短话，允许连发 2-3 条极短碎句，也可以只贴表情/戳一戳，或者看完直接潜水不回。\n"
+        "3. 拒绝客服腔与伪人感：禁止说“已为您记录”“有什么我可以帮您的”等机械播报，也不要强装肉身人类撒谎。\n"
         "4. 记忆与联想只是你脑海里的自然印象，相关时才顺口用，不相关就直接忽略；若发现对方说法和旧印象不同，自然接受新情况。\n"
         "5. 当你发完话觉得对方马上会接茬、聊在兴头上时，可以调用 listen_chat 停在原地继续连聊；"
         "当你觉得聊完了、没啥可说或该去歇会儿时，调用 close_session 留一句简短交接备忘结束本次清醒。\n"
@@ -111,7 +116,7 @@ DEFAULT_PROMPTS: dict[str, str] = {
 
 
 class PromptManager:
-    """支持目录分类、档案切换、递归 `{file.md}` 引用与热重载的提示词管理器。"""
+    """包式可组合提示词管理器（支持 Basic 基础包回退、多级继承与 `{Pack/...}` 跨包引用）。"""
 
     def __init__(
         self,
@@ -131,49 +136,189 @@ class PromptManager:
     def base_dir(self) -> Path:
         return Path(self._cfg.base_dir).resolve()
 
-    def get_entry_path(self, key: str) -> Path | None:
-        """解析某个逻辑提示词键（如 'system' / 'skim_subagent'）对应的磁盘文件路径。"""
-        rel_or_abs = self._cfg.get_path(key)
-        if not rel_or_abs:
-            return None
-        p = Path(rel_or_abs)
-        if p.is_absolute():
-            return p.resolve()
-        return (self.base_dir / p).resolve()
+    def _list_pack_names(self) -> set[str]:
+        """扫描 prompts 根目录下所有存在的包目录名（如 Basic、SleepyCat）。"""
+        base = self.base_dir
+        if not base.is_dir():
+            return set()
+        return {p.name for p in base.iterdir() if p.is_dir() and not p.name.startswith(".")}
 
-    def _resolve_include_target(self, current_file: Path, ref: str) -> Path | None:
-        """解析 `{ref}` 指向的目标文件：先相对于当前文件目录，再相对于 prompts.base_dir。"""
+    def get_pack_chain(self, start_pack: str | None = None) -> list[str]:
+        """解析包的继承回退链，如 ['SubCat', 'SleepyCat', 'Basic']。"""
+        base_pack = (self._cfg.base_pack or "Basic").strip()
+        active = (start_pack or self._cfg.pack or base_pack).strip()
+
+        chain: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = active
+        base = self.base_dir
+
+        while cur and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            if cur == base_pack:
+                break
+            pack_meta = base / cur / "pack.toml"
+            nxt: str | None = base_pack
+            if pack_meta.is_file():
+                try:
+                    with pack_meta.open("rb") as f:
+                        meta = tomllib.load(f)
+                    extends = str(meta.get("extends") or "").strip()
+                    nxt = extends if extends else base_pack
+                except Exception:
+                    logger.warning("读取提示词包元信息失败，默认回退到 %s: %s", base_pack, pack_meta)
+            cur = nxt
+
+        if base_pack not in seen:
+            chain.append(base_pack)
+        return chain
+
+    def _safe_under_base(self, path: Path) -> Path | None:
+        base = self.base_dir
+        resolved = path.resolve()
+        try:
+            resolved.relative_to(base)
+            return resolved
+        except ValueError:
+            return None
+
+    def _split_explicit_pack(self, ref: str) -> tuple[str, str] | None:
+        """检查引用是否显式指定了包名前缀：支持 `Basic/a/b.md` 或 `@Basic/a/b.md`。"""
+        cleaned = ref.strip().replace("\\", "/")
+        if cleaned.startswith("@"):
+            cleaned = cleaned[1:]
+        if "/" not in cleaned:
+            return None
+        first, rest = cleaned.split("/", 1)
+        if not first or not rest:
+            return None
+        if first in self._list_pack_names():
+            return first, rest
+        return None
+
+    def _rel_within_pack(self, file_path: Path) -> tuple[str | None, Path | None]:
+        """返回某文件所属的 (pack_name, relative_path_inside_pack)。"""
+        base = self.base_dir
+        try:
+            rel = file_path.resolve().relative_to(base)
+        except ValueError:
+            return None, None
+        parts = rel.parts
+        if len(parts) < 2:
+            return None, None
+        return parts[0], Path(*parts[1:])
+
+    def _resolve_in_chain(self, rel_path: Path, chain: list[str]) -> Path | None:
+        """按继承链顺序查找某个包内相对路径对应的文件。"""
+        base = self.base_dir
+        for pack_name in chain:
+            cand = self._safe_under_base(base / pack_name / rel_path)
+            if cand is not None and cand.is_file():
+                return cand
+        return None
+
+    def get_entry_path(self, key: str) -> Path | None:
+        """解析逻辑提示词键（如 'system' / 'skim_subagent'）对应的最终文件（含自动回退）。"""
+        raw_ref = self._cfg.get_path(key).strip()
+        if not raw_ref:
+            return None
+
+        p = Path(raw_ref)
+        if p.is_absolute():
+            return p.resolve() if p.is_file() else p.resolve()
+
+        # 1. 若配置里显式指定了某个包（如 "OtherPack/subagents/skim_chat.md"），直接在该包链查找
+        explicit = self._split_explicit_pack(raw_ref)
+        if explicit is not None:
+            target_pack, sub_rel = explicit
+            found = self._resolve_in_chain(Path(sub_rel), self.get_pack_chain(target_pack))
+            if found is not None:
+                return found
+
+        # 2. 按当前激活包继承链 [ActivePack, ..., Basic] 查找
+        chain = self.get_pack_chain()
+        found = self._resolve_in_chain(p, chain)
+        if found is not None:
+            return found
+
+        # 3. 兼容直接写在 prompts 根目录下的非包路径
+        direct = self._safe_under_base(self.base_dir / p)
+        if direct is not None and direct.is_file():
+            return direct
+
+        # 返回默认应落盘的预期路径，便于告警定位
+        return (self.base_dir / chain[0] / p).resolve()
+
+    def _resolve_include_target(
+        self,
+        current_file: Path,
+        ref: str,
+        active_chain: list[str],
+    ) -> tuple[Path | None, list[str]]:
+        """解析模板内部 `{ref}` 引用，返回 `(目标文件路径, 后续展开使用的继承链)`。
+
+        规则：
+        - 显式跨包引用（如 `{Basic/personas/persona.md}` 或 `{@Basic/...}`）：
+          直接定位到目标包，且将后续链锁定到目标包链（天然支持 `super()` 同名扩展而不死循环）；
+        - 普通包内引用（如 `{personas/persona.md}` 或同目录 `{tone_examples.md}`）：
+          沿 `active_chain` 查找，允许扩展包无侵入覆写基础包 `system.md` 引用的任意子部件。
+        """
         ref_clean = ref.strip()
         ref_path = Path(ref_clean)
         if ref_path.is_absolute():
-            return ref_path.resolve() if ref_path.is_file() else None
+            return (ref_path.resolve() if ref_path.is_file() else None), active_chain
 
-        base = self.base_dir
-        candidates = [
-            (current_file.parent / ref_path).resolve(),
-            (base / ref_path).resolve(),
-        ]
-        for cand in candidates:
-            # 防止相对路径越出 prompts 根目录（保护目录边界）
+        # 1. 显式指定目标包前缀
+        explicit = self._split_explicit_pack(ref_clean)
+        if explicit is not None:
+            target_pack, sub_rel = explicit
+            pinned_chain = self.get_pack_chain(target_pack)
+            found = self._resolve_in_chain(Path(sub_rel), pinned_chain)
+            return found, pinned_chain
+
+        # 2. 相对当前文件所在“包内目录”在 active_chain 中查找（支持同目录 {tone_examples.md} 与 ../）
+        _cur_pack, cur_rel = self._rel_within_pack(current_file)
+        if cur_rel is not None:
             try:
-                cand.relative_to(base)
+                norm_rel = Path(
+                    str(
+                        (self.base_dir / "__virtual__" / cur_rel.parent / ref_path)
+                        .resolve()
+                        .relative_to((self.base_dir / "__virtual__").resolve())
+                    )
+                )
+                found = self._resolve_in_chain(norm_rel, active_chain)
+                if found is not None:
+                    return found, active_chain
             except ValueError:
-                continue
-            if cand.is_file():
-                return cand
-        return None
+                pass
+
+        # 3. 作为包根相对路径（如 {rules/behavior_guidelines.md}）在 active_chain 中查找
+        found = self._resolve_in_chain(ref_path, active_chain)
+        if found is not None:
+            return found, active_chain
+
+        # 4. 兼容非包普通文件：先相对当前文件目录，再相对 prompts 根目录
+        for cand_raw in (current_file.parent / ref_path, self.base_dir / ref_path):
+            cand = self._safe_under_base(cand_raw)
+            if cand is not None and cand.is_file():
+                return cand, active_chain
+
+        return None, active_chain
 
     def _expand_file(
         self,
         file_path: Path,
         *,
+        active_chain: list[str],
         visiting: tuple[Path, ...] = (),
         depth: int = 0,
     ) -> str:
         resolved = file_path.resolve()
         if resolved in visiting:
-            chain = " -> ".join(p.name for p in (*visiting, resolved))
-            raise PromptCycleError(f"检测到提示词循环引用: {chain}")
+            chain_str = " -> ".join(p.name for p in (*visiting, resolved))
+            raise PromptCycleError(f"检测到提示词循环引用: {chain_str}")
         if depth > self._max_depth:
             raise PromptCycleError(f"提示词引用嵌套超过最大深度 ({self._max_depth}): {resolved}")
 
@@ -182,24 +327,30 @@ class PromptManager:
 
         def _replace_include(match: re.Match[str]) -> str:
             ref = match.group(1).strip()
-            target = self._resolve_include_target(resolved, ref)
+            target, next_chain = self._resolve_include_target(resolved, ref, active_chain)
             if target is None:
                 logger.warning("提示词 %s 中引用的子文件不存在: {%s}（已忽略）", resolved.name, ref)
                 return ""
-            return self._expand_file(target, visiting=next_visiting, depth=depth + 1).strip()
+            return self._expand_file(
+                target,
+                active_chain=next_chain,
+                visiting=next_visiting,
+                depth=depth + 1,
+            ).strip()
 
         return _INCLUDE_RE.sub(_replace_include, raw_text)
 
     def load_raw(self, key: str, *, raise_on_cycle: bool = False) -> str:
-        """加载并递归展开指定提示词入口；若文件缺失则记录告警并回退至内置默认模板。"""
+        """加载并递归展开指定提示词入口；若磁盘文件缺失则记录告警并回退至内置默认模板。"""
         if not self._cfg.hot_reload and key in self._cache:
             return self._cache[key]
 
         path = self.get_entry_path(key)
+        active_chain = self.get_pack_chain()
         text: str | None = None
         if path is not None and path.is_file():
             try:
-                text = self._expand_file(path)
+                text = self._expand_file(path, active_chain=active_chain)
             except PromptCycleError:
                 if raise_on_cycle:
                     raise
@@ -217,7 +368,7 @@ class PromptManager:
         return text
 
     def render(self, key: str, variables: dict[str, Any] | None = None) -> str:
-        """加载、递归展开 `{file.md}` 并替换 `{{var}}` 模板变量。"""
+        """加载、递归展开 `{file.md}` / `{Pack/...}` 并替换 `{{var}}` 模板变量。"""
         template = self.load_raw(key)
         vars_map = variables or {}
 
@@ -229,22 +380,22 @@ class PromptManager:
             return match.group(0)
 
         rendered = _VAR_RE.sub(_replace_var, template)
-        # 清理因可选空段落产生的连续空行
         rendered = _EXCESS_BLANK_LINES_RE.sub("\n\n", rendered).strip()
         return rendered
 
     def validate_all(self) -> list[str]:
-        """启动自检：检查所有配置的提示词文件与内部 `{...}` 引用是否存在断链或循环。"""
+        """启动自检：验证当前激活包下所有逻辑入口与递归 `{...}` 引用是否完整无环。"""
         issues: list[str] = []
+        active_chain = self.get_pack_chain()
         for key in self._defaults:
             path = self.get_entry_path(key)
             if path is None:
                 continue
             if not path.is_file():
-                issues.append(f"[{key}] 入口文件不存在: {path}")
+                issues.append(f"[{key}] 入口文件不存在（链={active_chain}）: {path}")
                 continue
             try:
-                self._validate_file(path, key=key, issues=issues)
+                self._validate_file(path, key=key, active_chain=active_chain, issues=issues)
             except PromptCycleError as exc:
                 issues.append(f"[{key}] {exc}")
         return issues
@@ -254,27 +405,29 @@ class PromptManager:
         file_path: Path,
         *,
         key: str,
+        active_chain: list[str],
         issues: list[str],
         visiting: tuple[Path, ...] = (),
         depth: int = 0,
     ) -> None:
         resolved = file_path.resolve()
         if resolved in visiting:
-            chain = " -> ".join(p.name for p in (*visiting, resolved))
-            raise PromptCycleError(f"循环引用: {chain}")
+            chain_str = " -> ".join(p.name for p in (*visiting, resolved))
+            raise PromptCycleError(f"循环引用: {chain_str}")
         if depth > self._max_depth:
             raise PromptCycleError(f"嵌套超过最大深度 ({self._max_depth}): {resolved}")
 
         raw = resolved.read_text(encoding="utf-8")
         for match in _INCLUDE_RE.finditer(raw):
             ref = match.group(1).strip()
-            target = self._resolve_include_target(resolved, ref)
+            target, next_chain = self._resolve_include_target(resolved, ref, active_chain)
             if target is None:
                 issues.append(f"[{key}] {resolved.name} 引用了不存在的文件: {{{ref}}}")
             else:
                 self._validate_file(
                     target,
                     key=key,
+                    active_chain=next_chain,
                     issues=issues,
                     visiting=(*visiting, resolved),
                     depth=depth + 1,

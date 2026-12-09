@@ -215,11 +215,13 @@ class MemoryConfig:
 
 @dataclass(slots=True)
 class PromptsConfig:
-    """可组合提示词目录与各层级入口路径配置（支持 {other.md} 互相引用与多档案切换）。"""
+    """包式可组合提示词配置（支持 Basic 基础包 + 扩展包自动回退 + {Pack/...} 跨包引用）。"""
 
     base_dir: Path = field(default_factory=lambda: Path("prompts"))
+    base_pack: str = "Basic"  # 兜底基础包目录名
+    pack: str = "Basic"  # 当前启用的人格/提示词扩展包（未覆写的模块自动回退到 base_pack）
     hot_reload: bool = True  # True 表示每次 Session 醒来实时读取磁盘文件，无需重启
-    system: str = "profiles/kat_default.md"
+    system: str = "system.md"
     wake_observation: str = "runtime/wake_observation.md"
     skim_subagent: str = "subagents/skim_chat.md"
     memory_consolidate: str = "subagents/memory_consolidate.md"

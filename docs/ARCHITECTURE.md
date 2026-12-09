@@ -178,12 +178,12 @@ stateDiagram-v2
 - **源码级 Capability 扩展（`capabilities/base.py`）**：
   - 只需继承 `Capability` 并实现任意子集方法（`tools()`、`on_message()`、`build_wake_blocks()`、`on_rest_tick()`），在启动入口列表注册即可生效，无复杂插件打包或发现协议。
 
-### 3.6 可组合提示词体系与多源模型路由（`prompts/` & `config.py`）
+### 3.6 包式可组合提示词体系与多源模型路由（`prompts/` & `config.py`）
 
-- **分层可组合提示词目录（`prompts/`）**：
-  - 分类存放 `profiles/`（完整顶层档案）、`personas/`（人设部件）、`rules/`（共享准则）、`subagents/`（速览/记忆整理）与 `runtime/`（Wake 观测包与节奏提示）；
-  - 在 `config.toml` 的 `[prompts]` 中配置各入口路径，支持多套档案共存切换且防误删；
-  - 任意 `.md` / `.txt` 模板内部支持 `{other.md}` 递归引用其他子部件（自动检测循环引用、与 JSON 花括号及 `{{var}}` 变量零冲突），默认开启热重载且缺文件时安全回退内置默认模板。
+- **Prompt Pack 包式继承体系（`prompts/Basic/` + 扩展包）**：
+  - `prompts/Basic/` 为完整基础包，包含 `system.md`、`personas/`、`rules/`、`subagents/`、`runtime/` 全部模块；
+  - 新人格只需新建扩展包目录（如 `prompts/SleepyCat/`）并仅覆写需要修改的文件（甚至只需 1 个 `personas/persona.md`），未写的所有文件自动沿继承链（支持可选 `pack.toml` 多级 `extends`）回退到 `Basic`；
+  - 包内普通引用（如 `{personas/persona.md}`）按激活包继承链解析；显式跨包引用（如 `{Basic/rules/behavior_guidelines.md}` 或 `{@Basic/...}`）直达目标包，支持同名文件“继承 `Basic` 并追加规则”（`super()` 模式）且零循环冲突。
 - **Provider 源定义 + 独立 `models.toml`（防密钥泄露）**：
   - 将各服务商/中转站的 `api_base`、`api_key` / `api_key_env` 与 `timeout_sec` 独立存放在 `models.toml`（已加入 `.gitignore`，仓库仅保留 `models.example.toml` 模板）；
   - `config.toml` 中通过 `[llm].models_file = "models.toml"` 加载，并让 `[llm.main]`、`[llm.skim]`、`[llm.memory]` 与可选的 `[llm.embedding]` 按 `source = "<name>"` 引用，彻底分离敏感密钥与常规行为配置。
@@ -216,13 +216,10 @@ KatBot/
 ├── README.md                   # 快速上手、CLI 仿真与 LLBot 对接指南
 ├── docs/
 │   └── ARCHITECTURE.md         # 本文档：完整架构设计说明
-├── prompts/                    # 分类清晰的可组合提示词目录（支持 {other.md} 递归引用）
+├── prompts/                    # 包式可组合提示词目录（Basic 基础包 + 扩展包自动回退）
 │   ├── README.md
-│   ├── profiles/               # 顶层完整 System Prompt 档案（kat_default.md / kat_sleepy.md）
-│   ├── personas/               # 人设与语气子部件
-│   ├── rules/                  # 行为准则与安全边界部件
-│   ├── subagents/              # 速览与记忆巩固子任务提示词
-│   └── runtime/                # Wake 观测包与软/无工具提醒模板
+│   ├── Basic/                  # 完整基础包（system.md / personas / rules / subagents / runtime）
+│   └── SleepyCat/              # 示例人格扩展包（仅覆写 personas/persona.md，其余回退 Basic）
 ├── skills/                     # Markdown 声明式 Skill 示例
 │   └── casual_games.md         # 示例 Skill：群里玩轻量抛硬币/抽签互动
 ├── katbot/

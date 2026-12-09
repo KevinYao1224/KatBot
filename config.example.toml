@@ -15,22 +15,21 @@ special_private_ids = []
 allowed_groups = []
 
 [prompts]
-# 分层可组合提示词根目录（下方各路径均相对于 base_dir，也支持绝对路径）
-# 任意 .md / .txt 文件内部均可使用 {other.md} 递归引用其他部件文件，实现多档案自由拼装且防误删
+# 包式可组合提示词根目录（内含 Basic 基础包与各类人格扩展包）
 base_dir = "prompts"
+# 兜底基础包（扩展包中未覆写的任何模块都会自动回退到该包）
+base_pack = "Basic"
+# 当前激活的提示词包：可设为 "Basic"、"SleepyCat" 或任意自建扩展包名
+pack = "Basic"
 # 热重载：true 表示每次 Session 醒来实时读取磁盘，改完提示词无需重启
 hot_reload = true
-# 主 System Prompt 顶层档案（可切换为 "profiles/kat_sleepy.md" 或自建档案）
-system = "profiles/kat_default.md"
-# 每次唤醒时的初始脑内观测包完整模板
+
+# 各模块包内相对路径（也可写 "OtherPack/..." 单独混搭另一个包的某个模块）
+system = "system.md"
 wake_observation = "runtime/wake_observation.md"
-# Skim Subagent 速览口语印象提示词
 skim_subagent = "subagents/skim_chat.md"
-# 后台异步记忆巩固提示词
 memory_consolidate = "subagents/memory_consolidate.md"
-# 达到预算 85% 时的温和收尾提醒
 soft_limit_hint = "runtime/soft_limit_hint.md"
-# 模型仅输出内心想法未调工具时的引导提示
 no_tool_reminder = "runtime/no_tool_reminder.md"
 
 [transport]

@@ -8,6 +8,7 @@ import logging
 from .bus import AsyncEventBus
 from .capabilities.base import Capability
 from .capabilities.fun_dice import FunDiceCapability
+from .capabilities.self_overview import SelfOverviewCapability
 from .config import KatBotConfig
 from .llm.base import BaseLLMClient
 from .llm.mock_llm import MockLLMClient
@@ -83,8 +84,9 @@ class KatBotApp:
             skills=self.skills,
         )
 
-        # 默认挂载内置示例源码扩展，也可由外部完全自定义传入
-        for cap in (capabilities if capabilities is not None else [FunDiceCapability()]):
+        # 默认挂载内置源码扩展，也可由外部完全自定义传入
+        default_caps: list[Capability] = [FunDiceCapability(), SelfOverviewCapability()]
+        for cap in (capabilities if capabilities is not None else default_caps):
             self.register_capability(cap)
 
         # ---------- Plane 2：调度与认知会话层 ----------

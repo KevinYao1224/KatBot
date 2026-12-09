@@ -1,0 +1,3 @@
+name = "SleepyCat"
+description = "示例人格扩展包：佛系潜水猫，仅覆写 personas/persona.md，其余全部自动回退到 Basic"
+extends = "Basic"

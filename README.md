@@ -17,7 +17,7 @@ KatBot 不采用“收到一条消息就回一条”的传统被动客服管线�
 3. **三层视野分辨率（近景原文 → 中景 Skim Subagent 速览 → 远景“翻不到”）**：点进高未读群聊默认只看底部最新 8 条；通过相对视口翻屏（`scroll_up`）和独立轻量模型速览（`skim_chat`）控制注意力负载，远古消息直接硬截断模拟真实遗忘。
 4. **一切皆 Tool + `listen_chat` 连续专注对话**：普通思考文本仅作为内部 CoT 日志，不会直接发到 QQ；发消息（`send_message`）、潜水（不发直接 `close_session`）、以及停在同群连续收发（`listen_chat`）统一在单一 Agent Loop 内完成。
 5. **所见即所记 + 混合召回**：后台异步长期记忆巩固仅处理机器人本轮实际阅读或速览过的消息区间；检索支持 **SQLite FTS5 + 可选远程 Embedding（内存余弦相似度 RRF 融合）**，未配置或接口超时自动静默降级为纯 FTS5。
-6. **分层可组合提示词与多源模型路由**：`prompts/` 目录按 `profiles / personas / rules / subagents / runtime` 分类管理，支持 `{other.md}` 递归引用拼装、多档案切换与热重载；`[llm.sources.<name>]` 统一定义模型源，供 `main / skim / memory / embedding` 各角色按名复用。
+6. **包式提示词扩展体系与多源模型路由**：`prompts/Basic/` 提供全套默认基础包，新人格只需新建扩展包目录（如 `prompts/SleepyCat/`）覆写局部文件，未写部分自动回退 `Basic`，并支持 `{Basic/...}` 跨包继承引用与热重载；`models.toml`（已入 `.gitignore`）独立管理模型供应商密钥。
 7. **源码级轻量扩展**：无需插件打包规范，继承 `Capability`（见 `katbot/capabilities/fun_dice.py`）并在 `KatBotApp` 注册即可独立扩展。
 
 ---
