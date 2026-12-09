@@ -201,6 +201,8 @@ class RhythmConfig:
     sleep_tick_max_sec: float = 3000.0
     active_idle_decay_sec: float = 45.0  # 活跃期无互动超过 45 秒滑回休息期
     active_max_duration_sec: float = 90.0  # 单轮活跃期最长持续 90 秒，防止持续连聊变话痨
+    at_wake_cooldown_sec: float = 45.0  # 非管理员 @Bot 的强唤醒冷却时间（防连环 @ 刷 Token）
+    ignore_at_during_sleep: bool = True  # 深夜睡眠期忽略普通群友 @ 强唤醒（仅管理员可吵醒）
     message_debounce_sec: float = 3.5  # 收到普通消息后的最小静默防抖时间
     sleep_start_hour: int = 1  # 凌晨 1:00 进入睡眠基线时段
     sleep_end_hour: int = 8  # 早 8:00 退出睡眠基线时段

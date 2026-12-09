@@ -838,6 +838,105 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_at_bot_cooldown_sleep_guard_and_no_forced_active(self) -> None:
+        """验证：普通 @ 不提前强制切 ACTIVE、冷却期内防连环 @、深夜休眠忽略普通 @ 且管理员豁免。"""
+        llm = MockLLMClient(
+            scripted_responses=[
+                # 收到 @ 后只看不回，直接潜水关闭
+                LLMResponse(tool_calls=[ToolCall("at1", "open_chat", {"chat_id": "group:9001"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "at2",
+                            "close_session",
+                            {"short_term_memo": "群友无聊 @ 我，看完不理", "next_wake_hint": "normal"},
+                        )
+                    ]
+                ),
+            ]
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.rhythm.at_wake_cooldown_sec = 60.0
+        cfg.rhythm.ignore_at_during_sleep = True
+        # 设为无睡眠时段以测白天逻辑
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            # 1. 第 1 次普通群友 @ -> 正常进入唤醒队列
+            await transport.inject_message(
+                chat_id="group:9001",
+                chat_name="刷屏群",
+                sender_id="u1",
+                sender_name="路人甲",
+                content="@你 出来玩",
+                is_at_bot=True,
+            )
+            wakes_1 = app.bus.drain_wakes()
+            self.assertEqual(len(wakes_1), 1)
+            self.assertEqual(wakes_1[0].reason, WakeReason.AT_BOT)
+
+            # 2. 执行这次 Session（模型选择不发消息）-> 结束后节律仍保持 RESTING，绝不强制切 ACTIVE！
+            outcome = await app.scheduler.run_session_once(wakes_1[0])
+            self.assertEqual(outcome.messages_sent, 0)
+            self.assertEqual(app.rhythm.state, RhythmState.RESTING)
+
+            # 3. 冷却期内第 2 次普通群友 @ -> 被拦截，不产生立即唤醒信号（但消息已安全落库）
+            await transport.inject_message(
+                chat_id="group:9001",
+                chat_name="刷屏群",
+                sender_id="u2",
+                sender_name="路人乙",
+                content="@你 怎么不回",
+                is_at_bot=True,
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+            self.assertEqual(len(app.db.get_unread_summaries()), 1)
+
+            # 4. 管理员消息完全豁免冷却
+            await transport.inject_message(
+                chat_id="private:10000",
+                chat_name="管理员",
+                sender_id="10000",
+                sender_name="管理员",
+                content="检查状态",
+            )
+            admin_wakes = app.bus.drain_wakes()
+            self.assertEqual(len(admin_wakes), 1)
+            self.assertEqual(admin_wakes[0].reason, WakeReason.ADMIN_MESSAGE)
+
+            # 5. 深夜 SLEEPING 时段：重置冷却后，普通群友 @ 依然被忽略，管理员仍可唤醒
+            app.scheduler._last_at_wake_at = 0.0
+            app.rhythm.state = RhythmState.SLEEPING
+            # 让当前小时落入睡眠区间
+            import datetime
+            cur_h = datetime.datetime.now().hour
+            cfg.rhythm.sleep_start_hour = cur_h
+            cfg.rhythm.sleep_end_hour = (cur_h + 2) % 24
+
+            await transport.inject_message(
+                chat_id="group:9001",
+                chat_name="刷屏群",
+                sender_id="u3",
+                sender_name="夜猫子",
+                content="@你 半夜起来嗨",
+                is_at_bot=True,
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+
+            await transport.inject_message(
+                chat_id="private:10000",
+                chat_name="管理员",
+                sender_id="10000",
+                sender_name="管理员",
+                content="半夜紧急排查",
+            )
+            self.assertEqual(len(app.bus.drain_wakes()), 1)
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

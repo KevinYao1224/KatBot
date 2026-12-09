@@ -97,6 +97,10 @@ sleep_tick_max_sec = 3000.0
 active_idle_decay_sec = 45.0
 # 单轮活跃期累计最长 90 秒，到点自动冷却回休息期（防止连环话痨）
 active_max_duration_sec = 90.0
+# 非管理员 @Bot 的强唤醒冷却时间（秒，冷却期内普通 @ 降级进未读池，防恶意连环 @）
+at_wake_cooldown_sec = 45.0
+# 深夜睡眠时段忽略普通群友 @ 强唤醒（仅管理员可半夜叫醒）
+ignore_at_during_sleep = true
 # 普通群消息静默防抖时间（避免群友连打字时半截插嘴）
 message_debounce_sec = 3.5
 sleep_start_hour = 1

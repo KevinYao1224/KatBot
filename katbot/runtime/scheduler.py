@@ -56,6 +56,7 @@ class CognitiveScheduler:
         self._main_task: asyncio.Task[None] | None = None
         self._session_lock = asyncio.Lock()
         self._session_active = False
+        self._last_at_wake_at: float = 0.0
         self._deferred_signals: list[WakeSignal] = []
 
     @property
@@ -82,10 +83,27 @@ class CognitiveScheduler:
     def submit_signal(self, signal: WakeSignal) -> None:
         """向调度器提交唤醒信号（可在任意异步回调中非阻塞调用）。
 
-        若当前已有 Session 正在运行：
-        - 直接转为旁路通知，高优先级事件可打断 listen_chat 等待；
-        - 同时对高优先级未处理信号入延后列表，防止恰好在 Session 退场瞬间丢失。
+        防刷屏保护（仅针对普通群友 AT_BOT，管理员与特殊私聊始终豁免）：
+        - 深夜 SLEEPING 且 ignore_at_during_sleep=True 时，忽略普通 @ 强唤醒（消息仍在蓄水池，天亮可见）；
+        - 距上次 @ 唤醒未满 at_wake_cooldown_sec 时，降级进普通蓄水池，不再反复秒拉新 Session。
         """
+        if signal.reason == WakeReason.AT_BOT:
+            now = time.time()
+            self._rhythm.maybe_decay(now)
+            if (
+                self._cfg.rhythm.ignore_at_during_sleep
+                and self._rhythm.state == RhythmState.SLEEPING
+            ):
+                logger.info("深夜休眠期，忽略普通群友 @ 强唤醒（已留存未读池）")
+                return
+            if (now - self._last_at_wake_at) < self._cfg.rhythm.at_wake_cooldown_sec:
+                logger.info(
+                    "@ 强唤醒处于冷却期（%.0fs），已降级留存未读池",
+                    self._cfg.rhythm.at_wake_cooldown_sec,
+                )
+                return
+            self._last_at_wake_at = now
+
         if self._session_active:
             notice = signal.summary or f"收到来自 {signal.chat_id or '外部'} 的新动态 ({signal.reason.value})"
             self._bus.push_notice(notice, interrupt_listen=signal.interrupt_active)
@@ -103,8 +121,8 @@ class CognitiveScheduler:
                 # 合并同一瞬间涌入的多个唤醒信号，取优先级最高的代表
                 batch = [signal, *self._bus.drain_wakes()]
                 chosen = max(batch, key=lambda s: (s.priority, s.created_at))
+                # 仅管理员与特殊私聊提前强切 ACTIVE；普通群友 @ 只先看一眼，真正回复了才进 ACTIVE
                 if chosen.reason in (
-                    WakeReason.AT_BOT,
                     WakeReason.ADMIN_MESSAGE,
                     WakeReason.SPECIAL_PRIVATE,
                 ):
