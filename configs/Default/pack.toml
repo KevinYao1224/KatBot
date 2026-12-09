@@ -1,0 +1,116 @@
+# KatBot 默认均衡配置包（configs/Default/pack.toml）
+# 本配置包与 prompts/Basic 对称，仅包含可分享的非密钥配置（不含 API Key、Bot Token、管理员 QQ 或群白名单）。
+
+[meta]
+name = "Default"
+description = "KatBot 默认均衡配置包：四池连续 ODE 精力（月硬性 12M）、自主 ACTIVE 连聊与温和防刷屏。"
+author = "KatBot"
+version = "1.4.0"
+tags = ["default", "balanced"]
+
+[llm_preset.main]
+model = "qwen3.8-flash"
+temperature = 0.75
+max_tokens = 1024
+
+[llm_preset.skim]
+model = "qwen3.8-flash"
+temperature = 0.4
+max_tokens = 320
+
+[llm_preset.memory]
+model = "qwen3.8-flash"
+temperature = 0.2
+max_tokens = 800
+
+[prompts]
+pack = "Basic"
+base_pack = "Basic"
+hot_reload = true
+
+[energy]
+enabled = true
+prompt_weight = 1.0
+cached_weight = 0.2
+completion_weight = 3.0
+hourly_effective_budget = 150000
+daily_effective_budget = 650000
+weekly_effective_budget = 3600000
+monthly_effective_budget = 12000000
+abundant_threshold = 0.7
+normal_threshold = 0.35
+tired_threshold = 0.15
+chatter_soft_msgs_15m = 6
+chatter_hard_msgs_15m = 10
+mood_baseline = 50.0
+mood_half_life_hours = 4.0
+roi_base_cost_tokens = 8000.0
+roi_prior_alpha = 1.5
+roi_prior_beta = 1.5
+roi_decay = 0.85
+roi_exploration_weight = 0.12
+feed_mood_per_10k = 1.5
+feed_mood_max_bonus = 12.0
+consolidation_batch_min_msgs = 10
+
+[rhythm]
+active_tick_min_sec = 28.0
+active_tick_max_sec = 32.0
+active_brief_rest_min_sec = 12.0
+active_brief_rest_max_sec = 18.0
+rest_tick_min_sec = 240.0
+rest_tick_max_sec = 600.0
+sleep_tick_min_sec = 1200.0
+sleep_tick_max_sec = 3000.0
+active_idle_decay_sec = 120.0
+active_max_duration_sec = 420.0
+at_wake_cooldown_sec = 45.0
+ignore_at_during_sleep = true
+message_debounce_sec = 3.5
+sleep_start_hour = 1
+sleep_end_hour = 8
+rest_maintenance_interval_sec = 600.0
+
+[session]
+max_duration_sec = 90.0
+max_steps = 8
+soft_limit_ratio = 0.8
+max_messages_sent = 2
+active_max_duration_sec = 180.0
+active_max_steps = 20
+active_max_messages_sent = 8
+default_listen_wait_sec = 18.0
+max_listen_wait_sec = 35.0
+listen_debounce_sec = 2.5
+stale_check_threshold = 12
+
+[horizon]
+handoff_tail_count = 8
+open_chat_latest_count = 8
+scroll_page_size = 12
+near_max_messages = 100
+near_max_age_sec = 14400
+mid_max_messages = 800
+mid_max_age_sec = 432000
+dynamic_unread_near_ratio = 1.0
+dynamic_near_max_mult = 2.5
+dynamic_near_age_max_mult = 3.0
+dynamic_mid_max_mult = 2.0
+
+[profiles]
+enabled = true
+base_at_accept_prob = 0.5
+min_at_accept_prob = 0.05
+max_at_accept_prob = 0.85
+target_at_success_per_hour = 2.0
+active_talker_bonus_cap = 1.0
+active_talker_log_weight = 0.35
+affinity_weight = 0.7
+open_chat_brief_max_people = 4
+
+[memory]
+enable_background_consolidation = true
+serendipity_count = 1
+recall_default_top_k = 6
+default_half_life_days = 14.0
+archive_score_threshold = 0.12

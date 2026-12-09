@@ -414,6 +414,94 @@
     }
     .feed-toast.ok { display: block; background: var(--green-soft); color: var(--green); border: 1px solid rgba(52,211,153,0.3); }
     .feed-toast.err { display: block; background: var(--red-soft); color: var(--red); border: 1px solid rgba(248,113,113,0.3); }
+    .console-switch {
+      display: inline-flex;
+      background: #0d1422;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .console-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 5px 13px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .console-btn:hover { color: var(--text); }
+    .console-btn.active {
+      background: var(--accent);
+      color: #08101d;
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 14px;
+    }
+    .form-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px 14px;
+    }
+    @media (max-width: 900px) {
+      .form-grid, .form-grid-3 { grid-template-columns: 1fr; }
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field label {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .field input[type="text"], .field input[type="number"], .field select {
+      width: 100%;
+    }
+    .field-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      background: rgba(11, 16, 27, 0.55);
+      border: 1px solid rgba(36, 50, 74, 0.7);
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    textarea.code-editor {
+      width: 100%;
+      min-height: 360px;
+      background: #0b111e;
+      color: #dce7f7;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      resize: vertical;
+      outline: none;
+    }
+    textarea.code-editor:focus { border-color: var(--accent); }
+    .sub-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
   </style>
 </head>
 <body>
@@ -421,6 +509,10 @@
     <div class="brand">
       <span>KatBot 状态观测台</span>
       <span id="hdr-version" class="badge b-blue">v-</span>
+      <div class="console-switch" id="console-switch">
+        <button class="console-btn active" data-console="monitor">监控台</button>
+        <button class="console-btn" data-console="config">配置台</button>
+      </div>
       <span id="hdr-rhythm" class="badge b-amber"><span class="dot"></span> 加载中</span>
       <span id="hdr-lock" class="badge b-muted">空闲</span>
     </div>
@@ -434,12 +526,21 @@
     </div>
   </header>
 
-  <nav class="tabs" id="tabs">
+  <nav class="tabs" id="tabs-monitor">
     <button class="tab active" data-tab="overview">总览 · 身心与短期状态</button>
     <button class="tab" data-tab="memories">长期记忆 · RAG 搜索</button>
     <button class="tab" data-tab="users">认识的用户 · @惩罚与好感</button>
     <button class="tab" data-tab="chats">会话与消息游标</button>
     <button class="tab" data-tab="traces">实时思维与工具轨迹</button>
+  </nav>
+
+  <nav class="tabs" id="tabs-config" style="display:none">
+    <button class="tab active" data-tab="cfg-models">模型选择与定价</button>
+    <button class="tab" data-tab="cfg-cost">成本控制 · 四池 ODE</button>
+    <button class="tab" data-tab="cfg-rhythm">活跃与节律指标</button>
+    <button class="tab" data-tab="cfg-prompts">人格与提示词包</button>
+    <button class="tab" data-tab="cfg-packs">配置包管理 · 导出分享</button>
+    <button class="tab" data-tab="cfg-backup">全量记忆与状态备份</button>
   </nav>
 
   <main class="container">
@@ -637,12 +738,271 @@
         <div id="trace-list" class="scroll-box"></div>
       </div>
     </section>
+
+    <!-- ==================== 配置台 (CONFIG CONSOLE) ==================== -->
+
+    <!-- CFG TAB 1: Models & Pricing -->
+    <section class="panel" id="panel-cfg-models">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>已接入模型供应商（文件配置只读 · 绝不暴露 API Key）</span>
+            <span id="cfg-models-file-badge" class="badge b-muted">models.toml</span>
+          </div>
+          <div id="cfg-sources-table"></div>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <span>已知模型定价目录（每百万 1M Tokens）</span>
+            <span class="badge b-green">用于实时成本与投喂折算</span>
+          </div>
+          <div id="cfg-pricing-table"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>各逻辑角色模型选型（保存后立即可热切换，无需重启）</span>
+          <span class="badge b-blue">API 接入与密钥仍保持文件配置</span>
+        </div>
+        <datalist id="known-models-datalist"></datalist>
+        <div class="grid-2" id="cfg-model-roles-grid"></div>
+        <div class="sub-actions">
+          <span class="muted" style="font-size:12px">持久化路径：<span id="cfg-runtime-path-1" class="mono"></span>（仅保存脱敏模型选型，不修改 models.toml）</span>
+          <div class="row">
+            <button class="btn" id="btn-cfg-models-reload">放弃未保存修改</button>
+            <button class="btn btn-primary" id="btn-cfg-models-save">保存模型选型并热生效</button>
+          </div>
+        </div>
+        <div id="toast-cfg-models" class="feed-toast"></div>
+      </div>
+    </section>
+
+    <!-- CFG TAB 2: Cost & 4-Pool ODE Energy -->
+    <section class="panel" id="panel-cfg-cost">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>四池连续 ODE 预算控制（月为硬性总额度，周 / 日 / 小时平滑动态释放）</span>
+          <span id="cfg-cost-check-badge" class="badge b-green">校验通过</span>
+        </div>
+        <div id="cfg-cost-live-preview" class="kv-grid" style="margin-bottom:12px"></div>
+        <div id="cfg-cost-warnings-box" style="margin-bottom:10px"></div>
+        <div class="form-grid" id="cfg-energy-form"></div>
+        <div class="sub-actions">
+          <span class="muted" style="font-size:12px">修改立即生效于 TokenEnergyEngine / MoodTracker / ROIStateManager，并持久化至 runtime_config.toml</span>
+          <div class="row">
+            <button class="btn" id="btn-cfg-cost-reload">重置</button>
+            <button class="btn btn-primary" id="btn-cfg-cost-save">保存成本控制并热生效</button>
+          </div>
+        </div>
+        <div id="toast-cfg-cost" class="feed-toast"></div>
+      </div>
+    </section>
+
+    <!-- CFG TAB 3: Rhythm, Session, Horizon, Profiles & Memory -->
+    <section class="panel" id="panel-cfg-rhythm">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>生物节律（Rhythm）</span><span class="badge b-amber">ACTIVE / REST / SLEEP</span></div>
+          <div class="form-grid" id="cfg-rhythm-form"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>单轮对话预算（Session）</span><span class="badge b-blue">发言数 · 步数 · listen_chat</span></div>
+          <div class="form-grid" id="cfg-session-form"></div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>三层翻阅视野与动态扩界（Horizon）</span><span class="badge b-purple">近景 / 中景 / 动态倍率</span></div>
+          <div class="form-grid" id="cfg-horizon-form"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>@ 概率门控与长期记忆（Profiles & Memory）</span><span class="badge b-green">个体稳态 · 巩固 · 衰减</span></div>
+          <div class="form-grid" id="cfg-profiles-memory-form"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="sub-actions" style="margin-top:0;padding-top:0;border-top:none">
+          <span class="muted" style="font-size:12px">保存后将同步更新所有节律、会话上限、视野与 @ 概率参数并热生效</span>
+          <div class="row">
+            <button class="btn" id="btn-cfg-rhythm-reload">重置</button>
+            <button class="btn btn-primary" id="btn-cfg-rhythm-save">保存活跃与节律配置并热生效</button>
+          </div>
+        </div>
+        <div id="toast-cfg-rhythm" class="feed-toast"></div>
+      </div>
+    </section>
+
+    <!-- CFG TAB 4: Persona & Prompt Packs -->
+    <section class="panel" id="panel-cfg-prompts">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>当前激活人格提示词包与热重载</span>
+          <span id="cfg-prompt-chain-badge" class="badge b-purple">-</span>
+        </div>
+        <div class="search-bar" style="margin-bottom:0">
+          <select id="cfg-active-prompt-pack" style="min-width:180px"></select>
+          <label class="toggle-label"><input type="checkbox" id="cfg-prompt-hot-reload" checked /> hot_reload（改完磁盘即刻生效）</label>
+          <button class="btn btn-primary" id="btn-cfg-prompt-switch">切换激活人格包</button>
+          <button class="btn" id="btn-toggle-new-prompt-pack">+ 新建扩展人格包</button>
+        </div>
+        <div id="new-prompt-pack-box" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
+          <div class="form-grid-3" style="margin-bottom:8px">
+            <div class="field"><label>新人格包名（如 CatGirl）</label><input type="text" id="new-pp-name" placeholder="仅字母数字下划线中文" /></div>
+            <div class="field"><label>继承父包（extends）</label><select id="new-pp-extends"></select></div>
+            <div class="field"><label>简介</label><input type="text" id="new-pp-desc" placeholder="一句话人设简介" /></div>
+          </div>
+          <div class="field" style="margin-bottom:8px">
+            <label>初始 personas/persona.md 内容（可留空生成模板）</label>
+            <textarea id="new-pp-persona" class="code-editor" style="min-height:110px"></textarea>
+          </div>
+          <div class="row">
+            <label class="toggle-label"><input type="checkbox" id="new-pp-activate" checked /> 创建后立即激活该人格包</label>
+            <button class="btn btn-primary" id="btn-create-prompt-pack">创建人格包</button>
+          </div>
+        </div>
+        <div id="toast-cfg-prompts" class="feed-toast"></div>
+      </div>
+
+      <div class="split">
+        <div class="card">
+          <div class="card-title">
+            <span>浏览与选择提示词文件</span>
+            <select id="cfg-browse-prompt-pack" style="padding:4px 8px;font-size:12px"></select>
+          </div>
+          <div id="cfg-prompt-files-list" class="scroll-box" style="max-height:460px"></div>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <span id="cfg-prompt-editor-title">请选择左侧提示词文件</span>
+            <span id="cfg-prompt-file-badge" class="badge b-muted">-</span>
+          </div>
+          <textarea id="cfg-prompt-editor" class="code-editor" placeholder="点击左侧任意 .md 文件加载内容。如果在扩展包中编辑继承自 Basic 的文件，保存时将自动在该扩展包内生成局部覆写，不会破坏 Basic 基础包。"></textarea>
+          <div class="sub-actions">
+            <span id="cfg-prompt-editor-hint" class="muted" style="font-size:12px"></span>
+            <button class="btn btn-primary" id="btn-save-prompt-file">保存到该包并清缓存热生效</button>
+          </div>
+          <div id="toast-prompt-file" class="feed-toast"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CFG TAB 5: Config Packs (Share / Export / Import) -->
+    <section class="panel" id="panel-cfg-packs">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>本地配置包库（configs/&lt;Pack&gt;/pack.toml）</span>
+            <span id="cfg-active-pack-badge" class="badge b-blue">-</span>
+          </div>
+          <div id="cfg-packs-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>将当前配置保存为配置包 / 导出分享（严格零密钥）</span>
+            <span class="badge b-green">与 CLI katbot config 同源</span>
+          </div>
+          <div class="form-grid" style="margin-bottom:10px">
+            <div class="field"><label>配置包名称</label><input type="text" id="save-cpack-name" placeholder="例如：MyNightOwl" /></div>
+            <div class="field"><label>继承父包（可选）</label><input type="text" id="save-cpack-extends" placeholder="留空或填 Default" /></div>
+            <div class="field"><label>描述说明</label><input type="text" id="save-cpack-desc" placeholder="适合什么场景的配置" /></div>
+            <div class="field"><label>作者（可选）</label><input type="text" id="save-cpack-author" placeholder="你的昵称" /></div>
+          </div>
+          <div class="row" style="margin-bottom:12px">
+            <button class="btn btn-primary" id="btn-save-cpack">将当前运行配置另存为配置包</button>
+            <div class="row">
+              <a class="btn" id="btn-export-cfg-toml" href="/api/config/export?fmt=toml" download>导出当前配置 (.toml)</a>
+              <a class="btn" id="btn-export-cfg-json" href="/api/config/export?fmt=json" download>导出当前配置 (.json)</a>
+            </div>
+          </div>
+          <div id="toast-cfg-pack-save" class="feed-toast"></div>
+
+          <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
+            <div class="card-title" style="margin-bottom:8px"><span>导入他人分享的配置包（.toml / .json）</span></div>
+            <div class="search-bar" style="margin-bottom:8px">
+              <input type="file" id="import-cpack-file" accept=".toml,.json,.txt" />
+              <input type="text" id="import-cpack-saveas" placeholder="可选：存入包库名称" style="width:180px" />
+              <label class="toggle-label"><input type="checkbox" id="import-cpack-apply" checked /> 导入后立即热生效</label>
+            </div>
+            <textarea id="import-cpack-text" class="code-editor" style="min-height:130px" placeholder="选择文件自动读取，或直接粘贴 .pack.toml / .config.json 内容..."></textarea>
+            <div class="sub-actions">
+              <span class="muted" style="font-size:12px">导入时自动剥离任何未知字段与敏感键，绝不会覆写 API Key 与 QQ 白名单。</span>
+              <button class="btn btn-primary" id="btn-import-cpack">执行配置包导入</button>
+            </div>
+            <div id="toast-cfg-pack-import" class="feed-toast"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CFG TAB 6: Full State & Memory Bundle Export / Import -->
+    <section class="panel" id="panel-cfg-backup">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>一键打包导出整个机器人的记忆与状态（v2 全量包）</span>
+            <span class="badge b-green">与 CLI katbot state 同源</span>
+          </div>
+          <div class="tail-item" style="margin-bottom:12px;font-size:12.5px">
+            <strong>导出包含的全部内部状态：</strong>
+            <div class="muted" style="margin-top:4px">
+              ① 全部长期记忆（含 float32 语义向量） · ② 全部群成员档案（唯一称呼/好感/互动与@时间戳） · ③ 待办与历史计划栈 · ④ 短期交接备忘与原话尾巴 · ⑤ 上次唤醒记录 · ⑥ 连续心情条、四池 ODE 精力状态与 15m 刹车 · ⑦ 全部群/用户 ROI 性价比统计 · ⑧ 开发者投喂与近 30 天 Token 用量账本 · ⑨ 会话游标与脱敏配置快照。
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:12px">
+            <label class="toggle-label"><input type="checkbox" id="exp-state-inactive" checked /> 包含已归档/失效记忆与历史计划</label>
+            <label class="toggle-label"><input type="checkbox" id="exp-state-usage" checked /> 包含近 30 天 Token 用量账本</label>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" id="btn-export-state-json">打包下载全量无损状态包 (.json)</button>
+            <button class="btn" id="btn-export-state-md">导出可读记忆状态报告 (.md)</button>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:10px">
+            命令行等价指令：<span class="mono">python -m katbot.main state export -o katbot_state.json -c config.toml</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>一键导入整机记忆与状态包（兼容 v1 / v2 格式）</span>
+            <span class="badge b-amber">支持热导入</span>
+          </div>
+          <div class="search-bar" style="margin-bottom:10px">
+            <input type="file" id="import-state-file" accept=".json" />
+            <span id="import-state-preview" class="muted mono" style="font-size:12px">请选择导出的 .json 状态包</span>
+          </div>
+          <div class="form-grid" style="margin-bottom:10px">
+            <label class="field-check"><input type="checkbox" id="imp-state-replace" /> <strong>覆盖还原</strong>（先清空现有状态再导入；不勾选为增量合并）</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-plans" checked /> 导入计划栈（Plans）</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-handoff" checked /> 导入短期交接与上次唤醒</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-psyche" checked /> 导入心情条与四池 ODE 精力状态</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-roi" checked /> 导入群/用户 ROI 统计</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-feeds" checked /> 导入投喂记录</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-usage" /> 同时导入历史 Token 用量账本</label>
+          </div>
+          <div class="sub-actions">
+            <span class="muted" style="font-size:12px">命令行等价：<span class="mono">katbot state import backup.json --replace</span></span>
+            <button class="btn btn-primary" id="btn-import-state">执行状态包导入</button>
+          </div>
+          <div id="toast-state-import" class="feed-toast"></div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
     const state = {
+      activeConsole: 'monitor',
       activeTab: 'overview',
+      lastMonitorTab: 'overview',
+      lastConfigTab: 'cfg-models',
       overview: null,
+      configState: null,
+      promptsState: null,
+      selectedPromptPack: null,
+      selectedPromptPath: null,
+      pendingStateBundle: null,
       memories: [],
       users: [],
       selectedUserId: null,
@@ -1339,15 +1699,409 @@
         : '<div class="empty">当前进程启动后尚未产生 Session 轨迹</div>';
     }
 
-    // ---------- Refresh & Navigation ----------
-    async function refreshActiveTab() {
+    // ---------- CONFIG CONSOLE (配置台) ----------
+    function showToast(id, ok, msg) {
+      const el = $(id);
+      if (!el) return;
+      el.className = `feed-toast ${ok ? 'ok' : 'err'}`;
+      el.textContent = msg;
+    }
+
+    async function postJson(url, bodyObj) {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    async function loadConfigConsole() {
+      const data = await api('/api/config');
+      state.configState = data;
+      renderConfigModels(data);
+      renderConfigCost(data);
+      renderConfigRhythm(data);
+      renderConfigPacks(data);
+    }
+
+    function renderConfigModels(data) {
+      $('cfg-models-file-badge').textContent = data.models_file || 'models.toml';
+      $('cfg-runtime-path-1').textContent = data.runtime_override_path || '';
+
+      const srcs = data.sources || [];
+      $('cfg-sources-table').innerHTML = srcs.length
+        ? `<table><thead><tr><th>源名称</th><th>API Base</th><th>超时</th><th>密钥状态</th></tr></thead><tbody>${
+            srcs.map((s) => `<tr><td class="mono"><strong>${esc(s.name)}</strong></td><td class="mono" style="font-size:12px">${esc(s.api_base)}</td><td class="mono">${s.timeout_sec}s</td><td><span class="badge ${s.has_key ? 'b-green' : 'b-amber'}">${s.has_key ? '已配置' : '未填/读环境变量'}</span></td></tr>`).join('')
+          }</tbody></table>`
+        : '<div class="empty">当前未在 models.toml 配置外部源（或处于 mock 模式）</div>';
+
+      const cat = data.pricing_catalog || [];
+      $('cfg-pricing-table').innerHTML = cat.length
+        ? `<table><thead><tr><th>模型</th><th>输入/1M</th><th>缓存/1M</th><th>输出/1M</th></tr></thead><tbody>${
+            cat.map((m) => m.has_pricing
+              ? `<tr><td class="mono"><strong>${esc(m.model)}</strong></td><td class="mono">${esc(m.symbol)}${Number(m.input_per_1m).toFixed(3)}</td><td class="mono" style="color:var(--green)">${esc(m.symbol)}${Number(m.cached_input_per_1m).toFixed(3)}</td><td class="mono">${esc(m.symbol)}${Number(m.output_per_1m).toFixed(3)}</td></tr>`
+              : `<tr><td class="mono">${esc(m.model)}</td><td colspan="3" class="muted">未配置定价</td></tr>`
+            ).join('')
+          }</tbody></table>`
+        : '<div class="empty">暂无定价条目</div>';
+
+      $('known-models-datalist').innerHTML = cat.map((m) => `<option value="${esc(m.model)}"></option>`).join('');
+
+      const llm = (data.config && data.config.llm_preset) || {};
+      const srcOptions = (cur) => {
+        const names = srcs.map((s) => s.name);
+        if (cur && !names.includes(cur)) names.unshift(cur);
+        return `<option value="">(沿用默认)</option>` + names.map((n) => `<option value="${esc(n)}" ${n === cur ? 'selected' : ''}>${esc(n)}</option>`).join('');
+      };
+      const roleCard = (key, title, r) => `
+        <div class="kv" style="padding:12px">
+          <div class="row" style="margin-bottom:8px"><strong>${title}</strong><span class="badge b-blue mono">${key}</span></div>
+          <div class="form-grid">
+            <div class="field"><label>供应商源 (source)</label><select id="cfg-llm-${key}-source">${srcOptions(r.source || '')}</select></div>
+            <div class="field"><label>模型名 (model)</label><input type="text" list="known-models-datalist" id="cfg-llm-${key}-model" value="${esc(r.model || '')}" /></div>
+            <div class="field"><label>温度 (temperature)</label><input type="number" step="0.05" min="0" max="2" id="cfg-llm-${key}-temp" value="${r.temperature ?? 0.7}" /></div>
+            <div class="field"><label>最大输出 (max_tokens)</label><input type="number" step="64" min="64" max="32768" id="cfg-llm-${key}-maxtok" value="${r.max_tokens ?? 1024}" /></div>
+          </div>
+        </div>
+      `;
+      const emb = llm.embedding || {};
+      $('cfg-model-roles-grid').innerHTML = `
+        ${roleCard('main', '主思考与对话模型', llm.main || {})}
+        ${roleCard('skim', '历史速览子模型 (Skim)', llm.skim || {})}
+        ${roleCard('memory', '后台记忆巩固模型 (Memory)', llm.memory || {})}
+        <div class="kv" style="padding:12px">
+          <div class="row" style="margin-bottom:8px"><strong>远程向量模型 (Embedding)</strong><span class="badge b-purple mono">embedding</span></div>
+          <div class="form-grid">
+            <div class="field"><label>供应商源 (source)</label><select id="cfg-llm-emb-source">${srcOptions(emb.source || '')}</select></div>
+            <div class="field"><label>向量模型名 (model)</label><input type="text" list="known-models-datalist" id="cfg-llm-emb-model" value="${esc(emb.model || '')}" /></div>
+            <div class="field"><label>维度裁剪 (可选留空)</label><input type="number" id="cfg-llm-emb-dim" value="${emb.dimensions ?? ''}" placeholder="默认全维" /></div>
+            <label class="field-check" style="margin-top:16px"><input type="checkbox" id="cfg-llm-emb-enabled" ${emb.enabled ? 'checked' : ''} /> 启用混合向量 RAG</label>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderFormFields(containerId, prefix, fields, obj) {
+      $(containerId).innerHTML = fields.map((f) => {
+        const val = obj[f.k];
+        if (f.type === 'bool') {
+          return `<label class="field-check"><input type="checkbox" id="${prefix}-${f.k}" ${val ? 'checked' : ''} /> ${esc(f.label)}</label>`;
+        }
+        return `
+          <div class="field">
+            <label><span>${esc(f.label)}</span><span class="mono muted">${esc(f.k)}</span></label>
+            <input type="number" step="${f.step || 'any'}" id="${prefix}-${f.k}" value="${val ?? ''}" />
+          </div>
+        `;
+      }).join('');
+    }
+
+    function collectFormFields(prefix, fields) {
+      const out = {};
+      for (const f of fields) {
+        const el = $(`${prefix}-${f.k}`);
+        if (!el) continue;
+        if (f.type === 'bool') out[f.k] = Boolean(el.checked);
+        else if (f.type === 'int') out[f.k] = parseInt(el.value || '0', 10);
+        else out[f.k] = parseFloat(el.value || '0');
+      }
+      return out;
+    }
+
+    const ENERGY_FIELDS = [
+      { k: 'enabled', label: '启用 Token 四池精力引擎', type: 'bool' },
+      { k: 'hourly_effective_budget', label: '小时预期额度 (eff Token)', type: 'int', step: 10000 },
+      { k: 'daily_effective_budget', label: '日预期额度 (eff Token)', type: 'int', step: 50000 },
+      { k: 'weekly_effective_budget', label: '周预期额度 (eff Token)', type: 'int', step: 100000 },
+      { k: 'monthly_effective_budget', label: '月硬性总额度 (HARD eff Token)', type: 'int', step: 500000 },
+      { k: 'prompt_weight', label: '未命中输入权重', type: 'float', step: 0.1 },
+      { k: 'cached_weight', label: 'KV 缓存命中权重', type: 'float', step: 0.05 },
+      { k: 'completion_weight', label: '输出(含CoT)权重', type: 'float', step: 0.5 },
+      { k: 'abundant_threshold', label: '充沛档阈值 (0-1)', type: 'float', step: 0.05 },
+      { k: 'normal_threshold', label: '平稳档阈值 (0-1)', type: 'float', step: 0.05 },
+      { k: 'tired_threshold', label: '疲惫/告急分界阈值 (0-1)', type: 'float', step: 0.05 },
+      { k: 'chatter_soft_msgs_15m', label: '15m 防刷屏软阈值(句)', type: 'int', step: 1 },
+      { k: 'chatter_hard_msgs_15m', label: '15m 防刷屏硬阈值(句)', type: 'int', step: 1 },
+      { k: 'mood_baseline', label: '心情回归基线 (0-100)', type: 'float', step: 5 },
+      { k: 'mood_half_life_hours', label: '心情回归半衰期 (小时)', type: 'float', step: 0.5 },
+      { k: 'roi_base_cost_tokens', label: 'ROI 基准单轮能耗', type: 'float', step: 1000 },
+      { k: 'roi_decay', label: 'ROI 遗忘衰减因子', type: 'float', step: 0.05 },
+      { k: 'consolidation_batch_min_msgs', label: '平稳态记忆蓄水巩固条数', type: 'int', step: 2 },
+    ];
+
+    const RHYTHM_FIELDS = [
+      { k: 'active_tick_min_sec', label: 'ACTIVE 心跳最小间隔(s)', type: 'float', step: 1 },
+      { k: 'active_tick_max_sec', label: 'ACTIVE 心跳最大间隔(s)', type: 'float', step: 1 },
+      { k: 'active_brief_rest_min_sec', label: 'active_soon 短歇最小(s)', type: 'float', step: 1 },
+      { k: 'active_brief_rest_max_sec', label: 'active_soon 短歇最大(s)', type: 'float', step: 1 },
+      { k: 'rest_tick_min_sec', label: 'REST 休息巡检最小(s)', type: 'float', step: 30 },
+      { k: 'rest_tick_max_sec', label: 'REST 休息巡检最大(s)', type: 'float', step: 30 },
+      { k: 'sleep_tick_min_sec', label: 'SLEEP 深夜巡检最小(s)', type: 'float', step: 60 },
+      { k: 'sleep_tick_max_sec', label: 'SLEEP 深夜巡检最大(s)', type: 'float', step: 60 },
+      { k: 'active_idle_decay_sec', label: 'ACTIVE 无互动冷却退回(s)', type: 'float', step: 10 },
+      { k: 'active_max_duration_sec', label: '单轮 ACTIVE 最长持续(s)', type: 'float', step: 30 },
+      { k: 'at_wake_cooldown_sec', label: '普通 @ 冷却基线(s)', type: 'float', step: 5 },
+      { k: 'message_debounce_sec', label: '普通群消息静默防抖(s)', type: 'float', step: 0.5 },
+      { k: 'sleep_start_hour', label: '睡眠开始小时 (0-23)', type: 'int', step: 1 },
+      { k: 'sleep_end_hour', label: '睡眠结束小时 (0-23)', type: 'int', step: 1 },
+      { k: 'ignore_at_during_sleep', label: '深夜睡眠忽略普通群友 @', type: 'bool' },
+    ];
+
+    const SESSION_FIELDS = [
+      { k: 'max_messages_sent', label: '非活跃单轮最大发言数', type: 'int', step: 1 },
+      { k: 'max_steps', label: '非活跃单轮最大思考步数', type: 'int', step: 1 },
+      { k: 'max_duration_sec', label: '非活跃单轮最长时长(s)', type: 'float', step: 10 },
+      { k: 'active_max_messages_sent', label: 'ACTIVE 单轮最大发言数', type: 'int', step: 1 },
+      { k: 'active_max_steps', label: 'ACTIVE 单轮最大思考步数', type: 'int', step: 1 },
+      { k: 'active_max_duration_sec', label: 'ACTIVE 单轮最长时长(s)', type: 'float', step: 10 },
+      { k: 'default_listen_wait_sec', label: 'listen_chat 默认等待(s)', type: 'float', step: 1 },
+      { k: 'max_listen_wait_sec', label: 'listen_chat 最大等待(s)', type: 'float', step: 1 },
+      { k: 'soft_limit_ratio', label: '软收尾提醒触发比例', type: 'float', step: 0.05 },
+      { k: 'stale_check_threshold', label: '群消息暴涨过时提醒条数', type: 'int', step: 1 },
+    ];
+
+    const HORIZON_FIELDS = [
+      { k: 'handoff_tail_count', label: '交接原话尾巴条数', type: 'int', step: 1 },
+      { k: 'open_chat_latest_count', label: '进群默认展示最新条数', type: 'int', step: 1 },
+      { k: 'scroll_page_size', label: '每次上翻条数', type: 'int', step: 2 },
+      { k: 'near_max_messages', label: '近景高清回溯基线(条)', type: 'int', step: 10 },
+      { k: 'near_max_age_sec', label: '近景高清回溯基线(秒)', type: 'int', step: 1800 },
+      { k: 'mid_max_messages', label: '中景速览回溯基线(条)', type: 'int', step: 50 },
+      { k: 'mid_max_age_sec', label: '中景速览回溯基线(秒)', type: 'int', step: 86400 },
+      { k: 'dynamic_near_max_mult', label: '近景条数动态扩界上限倍率', type: 'float', step: 0.5 },
+      { k: 'dynamic_near_age_max_mult', label: '近景时间动态扩界上限倍率', type: 'float', step: 0.5 },
+      { k: 'dynamic_mid_max_mult', label: '中景动态扩界上限倍率', type: 'float', step: 0.5 },
+    ];
+
+    const PROFILE_FIELDS = [
+      { k: 'enabled', label: '启用个体 @ 概率门控与画像', type: 'bool' },
+      { k: 'base_at_accept_prob', label: '普通群友 @ 基础响应率', type: 'float', step: 0.05 },
+      { k: 'min_at_accept_prob', label: '@ 响应率下限', type: 'float', step: 0.05 },
+      { k: 'max_at_accept_prob', label: '@ 响应率上限', type: 'float', step: 0.05 },
+      { k: 'target_at_success_per_hour', label: '单人每小时目标 @ 次数', type: 'float', step: 0.5 },
+      { k: 'affinity_weight', label: '好感度修正权重', type: 'float', step: 0.1 },
+    ];
+
+    const MEMORY_FIELDS = [
+      { k: 'enable_background_consolidation', label: '启用后台长期记忆巩固', type: 'bool' },
+      { k: 'serendipity_count', label: '唤醒随机联想条数', type: 'int', step: 1 },
+      { k: 'recall_default_top_k', label: '默认 RAG 召回 Top-K', type: 'int', step: 1 },
+      { k: 'default_half_life_days', label: '艾宾浩斯默认半衰期(天)', type: 'float', step: 1 },
+    ];
+
+    function updateCostLivePreview() {
+      if (!state.configState) return;
+      const bv = state.configState.budget_validation || {};
+      const awakeH = bv.awake_hours || 17;
+      const unitRef = bv.unit_ref;
+      const bh = parseInt($('ce-hourly_effective_budget')?.value || '0', 10) || 0;
+      const bd = parseInt($('ce-daily_effective_budget')?.value || '0', 10) || 0;
+      const bw = parseInt($('ce-weekly_effective_budget')?.value || '0', 10) || 0;
+      const bm = parseInt($('ce-monthly_effective_budget')?.value || '0', 10) || 0;
+
+      const warns = [];
+      if (bw * 30 <= bm * 7) warns.push(`周额度×(30/7)=${Math.round(bw * 30 / 7).toLocaleString()} ≤ 月硬性额度(${bm.toLocaleString()})`);
+      if (bd * 7 <= bw) warns.push(`日额度×7=${(bd * 7).toLocaleString()} ≤ 周额度(${bw.toLocaleString()})`);
+      if (bh * awakeH <= bd) warns.push(`小时额度×非睡眠${awakeH}h=${Math.round(bh * awakeH).toLocaleString()} ≤ 日额度(${bd.toLocaleString()})`);
+      if (bh > bd || bd > bw || bw > bm) warns.push('需满足：小时 ≤ 日 ≤ 周 ≤ 月');
+
+      const badge = $('cfg-cost-check-badge');
+      badge.className = warns.length ? 'badge b-amber' : 'badge b-green';
+      badge.textContent = warns.length ? `${warns.length} 项阶梯不等式需注意` : `阶梯不等式校验通过 (非睡眠 ${awakeH}h)`;
+
+      $('cfg-cost-warnings-box').innerHTML = warns.length
+        ? `<div class="tail-item unread" style="font-size:12px"><strong>实时校验提示（保存后引擎将自动上调不满足项的下级预期容量，月度硬额度保持不变）：</strong><br/>${warns.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
+        : '';
+
+      const fmtCostCell = (toks) => {
+        const base = `${toks.toLocaleString()} eff`;
+        if (!unitRef) return base;
+        const est = (toks / 1e6) * unitRef.est_per_1m_eff;
+        const cap = (toks / 1e6) * unitRef.max_per_1m_eff;
+        return `${base} · 约 ${fmtMoney(est, unitRef.symbol)} (上限 ${fmtMoney(cap, unitRef.symbol)})`;
+      };
+      $('cfg-cost-live-preview').innerHTML = `
+        <div class="kv"><div class="k">小时预期池 (×${awakeH}h = ${Math.round(bh * awakeH).toLocaleString()})</div><div class="v">${esc(fmtCostCell(bh))}</div></div>
+        <div class="kv"><div class="k">日预期池 (×7天 = ${(bd * 7).toLocaleString()})</div><div class="v">${esc(fmtCostCell(bd))}</div></div>
+        <div class="kv"><div class="k">周预期池 (×30/7 = ${Math.round(bw * 30 / 7).toLocaleString()})</div><div class="v">${esc(fmtCostCell(bw))}</div></div>
+        <div class="kv"><div class="k">月硬性总额度（HARD 月度上限）</div><div class="v" style="color:var(--amber)">${esc(fmtCostCell(bm))}</div></div>
+      `;
+    }
+
+    function renderConfigCost(data) {
+      const energyObj = (data.config && data.config.energy) || {};
+      renderFormFields('cfg-energy-form', 'ce', ENERGY_FIELDS, energyObj);
+      ['hourly_effective_budget', 'daily_effective_budget', 'weekly_effective_budget', 'monthly_effective_budget'].forEach((k) => {
+        const el = $(`ce-${k}`);
+        if (el) el.oninput = updateCostLivePreview;
+      });
+      updateCostLivePreview();
+    }
+
+    function renderConfigRhythm(data) {
+      const cfg = data.config || {};
+      renderFormFields('cfg-rhythm-form', 'cr', RHYTHM_FIELDS, cfg.rhythm || {});
+      renderFormFields('cfg-session-form', 'cs', SESSION_FIELDS, cfg.session || {});
+      renderFormFields('cfg-horizon-form', 'ch', HORIZON_FIELDS, cfg.horizon || {});
+      const pmBox = $('cfg-profiles-memory-form');
+      pmBox.innerHTML = '';
+      const combined = [
+        ...PROFILE_FIELDS.map((f) => ({ ...f, _p: 'cp', _obj: cfg.profiles || {} })),
+        ...MEMORY_FIELDS.map((f) => ({ ...f, _p: 'cm', _obj: cfg.memory || {} })),
+      ];
+      pmBox.innerHTML = combined.map((f) => {
+        const val = f._obj[f.k];
+        if (f.type === 'bool') {
+          return `<label class="field-check"><input type="checkbox" id="${f._p}-${f.k}" ${val ? 'checked' : ''} /> ${esc(f.label)}</label>`;
+        }
+        return `<div class="field"><label><span>${esc(f.label)}</span><span class="mono muted">${esc(f.k)}</span></label><input type="number" step="${f.step || 'any'}" id="${f._p}-${f.k}" value="${val ?? ''}" /></div>`;
+      }).join('');
+    }
+
+    function renderConfigPacks(data) {
+      const packs = data.packs || [];
+      $('cfg-active-pack-badge').textContent = data.active_pack ? `当前激活：${data.active_pack}` : '当前：自定义/未绑定包';
+      $('cfg-packs-list').innerHTML = packs.length
+        ? packs.map((p) => `
+            <div class="mem-card">
+              <div class="row">
+                <div>
+                  <strong>${esc(p.name)}</strong>
+                  ${p.is_active ? '<span class="badge b-green" style="margin-left:6px">当前激活</span>' : ''}
+                  <span class="badge b-muted mono" style="margin-left:4px">${esc(p.chain.join(' → '))}</span>
+                </div>
+                <div class="row" style="gap:6px">
+                  <a class="btn" style="padding:4px 9px;font-size:12px" href="/api/config/export?fmt=toml&pack=${encodeURIComponent(p.name)}" download>.toml</a>
+                  <a class="btn" style="padding:4px 9px;font-size:12px" href="/api/config/export?fmt=json&pack=${encodeURIComponent(p.name)}" download>.json</a>
+                  <button class="btn btn-primary" style="padding:4px 10px;font-size:12px" data-apply-cpack="${esc(p.name)}">激活此包</button>
+                </div>
+              </div>
+              <div class="muted" style="font-size:12px;margin-top:6px">${esc(p.description || '(无描述)')}</div>
+              <div class="muted mono" style="font-size:11.5px;margin-top:4px">包含模块：${esc((p.sections || []).join(', '))}</div>
+            </div>
+          `).join('')
+        : '<div class="empty">configs/ 目录下暂无配置包，可在右侧将当前配置另存为第一个配置包。</div>';
+
+      $('cfg-packs-list').querySelectorAll('[data-apply-cpack]').forEach((btn) => {
+        btn.onclick = async () => {
+          const pname = btn.dataset.applyCpack;
+          try {
+            const res = await postJson('/api/config/packs/apply', { pack: pname });
+            state.configState = res.state;
+            renderConfigModels(res.state);
+            renderConfigCost(res.state);
+            renderConfigRhythm(res.state);
+            renderConfigPacks(res.state);
+            const warnTxt = (res.budget_warnings && res.budget_warnings.length) ? `（告警：${res.budget_warnings.join('；')}）` : '';
+            showToast('toast-cfg-pack-save', true, `已热激活配置包【${pname}】并持久化至 runtime_config.toml ${warnTxt}`);
+          } catch (e) {
+            showToast('toast-cfg-pack-save', false, `激活失败：${e.message}`);
+          }
+        };
+      });
+    }
+
+    async function loadPromptsConsole() {
+      const data = await api('/api/prompts');
+      state.promptsState = data;
+      $('cfg-prompt-chain-badge').textContent = `生效继承链：${(data.active_chain || []).join(' → ')}`;
+      $('cfg-prompt-hot-reload').checked = Boolean(data.hot_reload);
+
+      const packNames = (data.packs || []).map((p) => p.name);
+      const opts = (sel) => packNames.map((n) => `<option value="${esc(n)}" ${n === sel ? 'selected' : ''}>${esc(n)}</option>`).join('');
+      $('cfg-active-prompt-pack').innerHTML = opts(data.active_pack);
+      $('new-pp-extends').innerHTML = opts(data.base_pack || 'Basic');
+
+      if (!state.selectedPromptPack || !packNames.includes(state.selectedPromptPack)) {
+        state.selectedPromptPack = data.active_pack || packNames[0] || 'Basic';
+      }
+      $('cfg-browse-prompt-pack').innerHTML = opts(state.selectedPromptPack);
+      renderPromptFilesList();
+    }
+
+    function renderPromptFilesList() {
+      const data = state.promptsState;
+      if (!data) return;
+      const pack = (data.packs || []).find((p) => p.name === state.selectedPromptPack);
+      if (!pack) {
+        $('cfg-prompt-files-list').innerHTML = '<div class="empty">无可用提示词包</div>';
+        return;
+      }
+      const files = pack.effective_files || [];
+      $('cfg-prompt-files-list').innerHTML = files.map((f) => `
+        <div class="list-item ${f.path === state.selectedPromptPath ? 'selected' : ''}" data-pfile="${esc(f.path)}">
+          <div class="row">
+            <span class="mono" style="font-size:12.5px"><strong>${esc(f.path)}</strong></span>
+            <span class="badge ${f.is_override ? 'b-green' : 'b-muted'}">${f.is_override ? '本包文件' : `继承自 ${esc(f.source_pack)}`}</span>
+          </div>
+        </div>
+      `).join('');
+      $('cfg-prompt-files-list').querySelectorAll('[data-pfile]').forEach((el) => {
+        el.onclick = () => openPromptFile(state.selectedPromptPack, el.dataset.pfile);
+      });
+    }
+
+    async function openPromptFile(packName, relPath) {
+      state.selectedPromptPack = packName;
+      state.selectedPromptPath = relPath;
+      renderPromptFilesList();
+      try {
+        const res = await api(`/api/prompts/file?pack=${encodeURIComponent(packName)}&path=${encodeURIComponent(relPath)}`);
+        $('cfg-prompt-editor-title').textContent = `${res.pack} / ${res.path}`;
+        $('cfg-prompt-file-badge').className = res.is_override ? 'badge b-green' : 'badge b-amber';
+        $('cfg-prompt-file-badge').textContent = res.is_override ? '本包覆写' : `当前继承自 ${res.resolved_pack}`;
+        $('cfg-prompt-editor').value = res.content || '';
+        $('cfg-prompt-editor-hint').textContent = res.is_override
+          ? `直接写入 prompts/${res.pack}/${res.path} 并清除缓存热生效`
+          : `保存后将写入 prompts/${res.pack}/${res.path}（覆写 ${res.resolved_pack} 版本，不破坏父包）`;
+      } catch (e) {
+        showToast('toast-prompt-file', false, `读取失败：${e.message}`);
+      }
+    }
+
+    // ---------- Refresh & Dual-Console Navigation ----------
+    function switchConsole(mode) {
+      state.activeConsole = mode;
+      $('console-switch').querySelectorAll('.console-btn').forEach((b) => b.classList.toggle('active', b.dataset.console === mode));
+      $('tabs-monitor').style.display = mode === 'monitor' ? 'flex' : 'none';
+      $('tabs-config').style.display = mode === 'config' ? 'flex' : 'none';
+      const targetTab = mode === 'monitor' ? state.lastMonitorTab : state.lastConfigTab;
+      switchTab(targetTab);
+    }
+
+    function switchTab(tabName) {
+      state.activeTab = tabName;
+      if (state.activeConsole === 'monitor') state.lastMonitorTab = tabName;
+      else state.lastConfigTab = tabName;
+
+      document.querySelectorAll('.tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
+
+      if (state.activeConsole === 'config') {
+        if (tabName === 'cfg-prompts') loadPromptsConsole();
+        else if (tabName !== 'cfg-backup') loadConfigConsole();
+      } else {
+        refreshActiveTab();
+      }
+    }
+
+    async function refreshActiveTab(isManual = false) {
       try {
         const ov = await api('/api/overview');
         renderOverview(ov);
-        if (state.activeTab === 'memories') await loadMemories();
-        else if (state.activeTab === 'users') await loadUsers();
-        else if (state.activeTab === 'chats') await loadChats();
-        else if (state.activeTab === 'traces') await loadTraces();
+        if (state.activeConsole === 'monitor') {
+          if (state.activeTab === 'memories') await loadMemories();
+          else if (state.activeTab === 'users') await loadUsers();
+          else if (state.activeTab === 'chats') await loadChats();
+          else if (state.activeTab === 'traces') await loadTraces();
+        } else if (isManual) {
+          // 配置台仅手动点击刷新时重载表单，避免 5s 自动刷新覆盖正在编辑的输入
+          if (state.activeTab === 'cfg-prompts') await loadPromptsConsole();
+          else if (state.activeTab !== 'cfg-backup') await loadConfigConsole();
+        }
       } catch (e) {
         $('hdr-meta').textContent = `刷新失败: ${e.message}`;
       }
@@ -1356,20 +2110,18 @@
     function setupTimer() {
       if (state.timer) clearInterval(state.timer);
       if ($('auto-refresh').checked) {
-        state.timer = setInterval(refreshActiveTab, 5000);
+        state.timer = setInterval(() => refreshActiveTab(false), 5000);
       }
     }
 
-    $('tabs').querySelectorAll('.tab').forEach((btn) => {
-      btn.onclick = () => {
-        state.activeTab = btn.dataset.tab;
-        $('tabs').querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${state.activeTab}`));
-        refreshActiveTab();
-      };
+    $('console-switch').querySelectorAll('.console-btn').forEach((btn) => {
+      btn.onclick = () => switchConsole(btn.dataset.console);
+    });
+    document.querySelectorAll('.tabs .tab').forEach((btn) => {
+      btn.onclick = () => switchTab(btn.dataset.tab);
     });
 
-    $('btn-refresh').onclick = refreshActiveTab;
+    $('btn-refresh').onclick = () => refreshActiveTab(true);
     $('auto-refresh').onchange = setupTimer;
     $('btn-rag-search').onclick = runRagSearch;
     $('rag-query').onkeydown = (e) => { if (e.key === 'Enter') runRagSearch(); };
@@ -1387,6 +2139,237 @@
     $('user-filter').oninput = renderUsersList;
     $('trace-filter').onchange = renderTraces;
     $('btn-trace-reload').onclick = loadTraces;
+
+    // 配置台保存事件绑定
+    $('btn-cfg-models-reload').onclick = loadConfigConsole;
+    $('btn-cfg-models-save').onclick = async () => {
+      try {
+        const readRole = (k) => ({
+          source: $(`cfg-llm-${k}-source`).value,
+          model: $(`cfg-llm-${k}-model`).value.trim(),
+          temperature: parseFloat($(`cfg-llm-${k}-temp`).value || '0.7'),
+          max_tokens: parseInt($(`cfg-llm-${k}-maxtok`).value || '1024', 10),
+        });
+        const dimRaw = ($('cfg-llm-emb-dim').value || '').trim();
+        const payload = {
+          llm_preset: {
+            main: readRole('main'),
+            skim: readRole('skim'),
+            memory: readRole('memory'),
+            embedding: {
+              enabled: $('cfg-llm-emb-enabled').checked,
+              source: $('cfg-llm-emb-source').value,
+              model: $('cfg-llm-emb-model').value.trim(),
+              dimensions: dimRaw ? parseInt(dimRaw, 10) : null,
+            },
+          },
+        };
+        const res = await postJson('/api/config', payload);
+        state.configState = res.state;
+        renderConfigModels(res.state);
+        renderConfigCost(res.state);
+        const noteTxt = (res.notices && res.notices.length) ? `（注意：${res.notices.join('；')}）` : '';
+        showToast('toast-cfg-models', true, `模型选型已热生效并持久化！${noteTxt}`);
+      } catch (e) {
+        showToast('toast-cfg-models', false, `保存失败：${e.message}`);
+      }
+    };
+
+    $('btn-cfg-cost-reload').onclick = loadConfigConsole;
+    $('btn-cfg-cost-save').onclick = async () => {
+      try {
+        const res = await postJson('/api/config', { energy: collectFormFields('ce', ENERGY_FIELDS) });
+        state.configState = res.state;
+        renderConfigCost(res.state);
+        const warnTxt = (res.budget_warnings && res.budget_warnings.length) ? `（自动校验提示：${res.budget_warnings.join('；')}）` : '';
+        showToast('toast-cfg-cost', true, `成本与四池 ODE 参数已热生效并持久化！${warnTxt}`);
+      } catch (e) {
+        showToast('toast-cfg-cost', false, `保存失败：${e.message}`);
+      }
+    };
+
+    $('btn-cfg-rhythm-reload').onclick = loadConfigConsole;
+    $('btn-cfg-rhythm-save').onclick = async () => {
+      try {
+        const res = await postJson('/api/config', {
+          rhythm: collectFormFields('cr', RHYTHM_FIELDS),
+          session: collectFormFields('cs', SESSION_FIELDS),
+          horizon: collectFormFields('ch', HORIZON_FIELDS),
+          profiles: collectFormFields('cp', PROFILE_FIELDS),
+          memory: collectFormFields('cm', MEMORY_FIELDS),
+        });
+        state.configState = res.state;
+        renderConfigRhythm(res.state);
+        renderConfigCost(res.state);
+        showToast('toast-cfg-rhythm', true, '活跃节律、单轮预算、视野与 @ 门控配置已热生效并持久化！');
+      } catch (e) {
+        showToast('toast-cfg-rhythm', false, `保存失败：${e.message}`);
+      }
+    };
+
+    // 人格与提示词包事件绑定
+    $('cfg-browse-prompt-pack').onchange = () => {
+      state.selectedPromptPack = $('cfg-browse-prompt-pack').value;
+      state.selectedPromptPath = null;
+      renderPromptFilesList();
+    };
+    $('btn-cfg-prompt-switch').onclick = async () => {
+      try {
+        const pack = $('cfg-active-prompt-pack').value;
+        const hot = $('cfg-prompt-hot-reload').checked;
+        await postJson('/api/config', { prompts: { pack, hot_reload: hot } });
+        await loadPromptsConsole();
+        showToast('toast-cfg-prompts', true, `已热切换人格提示词包至【${pack}】并持久化！`);
+      } catch (e) {
+        showToast('toast-cfg-prompts', false, `切换失败：${e.message}`);
+      }
+    };
+    $('btn-toggle-new-prompt-pack').onclick = () => {
+      const box = $('new-prompt-pack-box');
+      box.style.display = box.style.display === 'none' ? 'block' : 'none';
+    };
+    $('btn-create-prompt-pack').onclick = async () => {
+      try {
+        const res = await postJson('/api/prompts/pack', {
+          name: $('new-pp-name').value.trim(),
+          extends: $('new-pp-extends').value,
+          description: $('new-pp-desc').value.trim(),
+          persona_content: $('new-pp-persona').value,
+          activate: $('new-pp-activate').checked,
+        });
+        $('new-pp-name').value = '';
+        $('new-pp-desc').value = '';
+        $('new-pp-persona').value = '';
+        $('new-prompt-pack-box').style.display = 'none';
+        state.selectedPromptPack = res.name;
+        await loadPromptsConsole();
+        showToast('toast-cfg-prompts', true, `已创建人格包【${res.name}】（继承自 ${res.extends}）${res.activated ? '并立即激活' : ''}！`);
+      } catch (e) {
+        showToast('toast-cfg-prompts', false, `创建失败：${e.message}`);
+      }
+    };
+    $('btn-save-prompt-file').onclick = async () => {
+      if (!state.selectedPromptPack || !state.selectedPromptPath) {
+        showToast('toast-prompt-file', false, '请先点击左侧选择一个提示词文件。');
+        return;
+      }
+      try {
+        const res = await postJson('/api/prompts/file', {
+          pack: state.selectedPromptPack,
+          path: state.selectedPromptPath,
+          content: $('cfg-prompt-editor').value,
+        });
+        await loadPromptsConsole();
+        await openPromptFile(res.pack, res.path);
+        showToast('toast-prompt-file', true, `已保存 prompts/${res.pack}/${res.path}（${res.bytes} bytes）并立即清缓存热生效！`);
+      } catch (e) {
+        showToast('toast-prompt-file', false, `保存失败：${e.message}`);
+      }
+    };
+
+    // 配置包保存与导入
+    $('btn-save-cpack').onclick = async () => {
+      const name = $('save-cpack-name').value.trim();
+      if (!name) {
+        showToast('toast-cfg-pack-save', false, '请填写配置包名称（例如 MyBalanced）。');
+        return;
+      }
+      try {
+        const res = await postJson('/api/config/packs/save', {
+          name,
+          extends: $('save-cpack-extends').value.trim(),
+          description: $('save-cpack-desc').value.trim(),
+          author: $('save-cpack-author').value.trim(),
+          set_active: true,
+        });
+        state.configState = res.state;
+        renderConfigPacks(res.state);
+        showToast('toast-cfg-pack-save', true, `已保存配置包【${res.pack}】至 ${res.path} 并设为当前激活包！`);
+      } catch (e) {
+        showToast('toast-cfg-pack-save', false, `保存失败：${e.message}`);
+      }
+    };
+    $('import-cpack-file').onchange = async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      $('import-cpack-text').value = await file.text();
+    };
+    $('btn-import-cpack').onclick = async () => {
+      const content = $('import-cpack-text').value.trim();
+      if (!content) {
+        showToast('toast-cfg-pack-import', false, '请先选择文件或粘贴配置包内容。');
+        return;
+      }
+      try {
+        const res = await postJson('/api/config/import', {
+          content,
+          save_as: $('import-cpack-saveas').value.trim(),
+          apply_now: $('import-cpack-apply').checked,
+        });
+        state.configState = res.state;
+        renderConfigModels(res.state);
+        renderConfigCost(res.state);
+        renderConfigRhythm(res.state);
+        renderConfigPacks(res.state);
+        showToast('toast-cfg-pack-import', true, `配置包导入成功（${res.format}，模块：${res.sections.join(', ')}）${res.saved_pack ? `，已存入包【${res.saved_pack}】` : ''}${res.applied ? '，已热生效！' : ''}`);
+      } catch (e) {
+        showToast('toast-cfg-pack-import', false, e.message);
+      }
+    };
+
+    // 全量记忆与状态包导出与导入
+    $('btn-export-state-json').onclick = () => {
+      const incInact = $('exp-state-inactive').checked ? '1' : '0';
+      const incUsage = $('exp-state-usage').checked ? '1' : '0';
+      window.location.href = `/api/state/export?fmt=json&include_inactive=${incInact}&include_usage=${incUsage}`;
+    };
+    $('btn-export-state-md').onclick = () => {
+      const incInact = $('exp-state-inactive').checked ? '1' : '0';
+      window.location.href = `/api/state/export?fmt=md&include_inactive=${incInact}`;
+    };
+    $('import-state-file').onchange = async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        state.pendingStateBundle = parsed;
+        const mCnt = (parsed.memories || []).length;
+        const pCnt = (parsed.user_profiles || []).length;
+        const plCnt = (parsed.plans || []).length;
+        const rCnt = (parsed.roi_stats || []).length;
+        $('import-state-preview').textContent = `已加载 v${parsed.format_version || 1} 包：记忆 ${mCnt} · 档案 ${pCnt} · 计划 ${plCnt} · ROI ${rCnt}`;
+      } catch (e) {
+        state.pendingStateBundle = null;
+        $('import-state-preview').textContent = `JSON 解析失败：${e.message}`;
+      }
+    };
+    $('btn-import-state').onclick = async () => {
+      if (!state.pendingStateBundle) {
+        showToast('toast-state-import', false, '请先选择一个有效的 .json 状态备份文件。');
+        return;
+      }
+      const replace = $('imp-state-replace').checked;
+      if (replace && !confirm('确定要【覆盖还原】吗？这将清空现有长期记忆、档案与对应状态后导入！')) {
+        return;
+      }
+      try {
+        const res = await postJson('/api/state/import', {
+          bundle: state.pendingStateBundle,
+          replace,
+          include_plans: $('imp-state-plans').checked,
+          include_handoff: $('imp-state-handoff').checked,
+          include_psyche: $('imp-state-psyche').checked,
+          include_roi: $('imp-state-roi').checked,
+          include_feeds: $('imp-state-feeds').checked,
+          include_usage: $('imp-state-usage').checked,
+        });
+        const c = res.imported || {};
+        showToast('toast-state-import', true, `导入成功！记忆 ${c.memories} · 档案 ${c.profiles} · 计划 ${c.plans} · 身心 ${c.psyche} · ROI ${c.roi_stats} · 投喂 ${c.feeds} · 用量 ${c.usage}（已热生效）`);
+        await refreshActiveTab(false);
+      } catch (e) {
+        showToast('toast-state-import', false, e.message);
+      }
+    };
 
     document.querySelectorAll('[data-feed-preset]').forEach((btn) => {
       btn.onclick = () => {
@@ -1416,14 +2399,14 @@
         toast.className = 'feed-toast ok';
         toast.textContent = `投喂成功！+${amount.toLocaleString()} 等效 Token${costTxt}，心情 +${data.feed.mood_bonus}（当前 ${data.mood.score}/100），Bot 下次醒来会看到。`;
         $('feed-note').value = '';
-        await refreshActiveTab();
+        await refreshActiveTab(false);
       } catch (e) {
         toast.className = 'feed-toast err';
         toast.textContent = `投喂失败：${e.message}`;
       }
     };
 
-    refreshActiveTab();
+    refreshActiveTab(false);
     setupTimer();
   </script>
 </body>

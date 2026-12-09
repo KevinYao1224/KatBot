@@ -558,6 +558,8 @@ class KatBotConfig:
 
     data_dir: Path = field(default_factory=lambda: Path("data"))
     skills_dir: Path = field(default_factory=lambda: Path("skills"))
+    configs_dir: Path = field(default_factory=lambda: Path("configs"))
+    config_pack: str = ""  # 可选激活配置包名（如 "Default" / "EcoSaver"）
     log_level: str = "INFO"
     bot: BotIdentityConfig = field(default_factory=BotIdentityConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
@@ -575,6 +577,10 @@ class KatBotConfig:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "katbot.db"
+
+    @property
+    def runtime_config_path(self) -> Path:
+        return self.data_dir / "runtime_config.toml"
 
 
 def _merge_dataclass(instance: Any, data: dict[str, Any] | None) -> Any:
@@ -647,6 +653,10 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
         cfg.data_dir = Path(raw["data_dir"])
     if "skills_dir" in raw:
         cfg.skills_dir = Path(raw["skills_dir"])
+    if "configs_dir" in raw:
+        cfg.configs_dir = Path(raw["configs_dir"])
+    if "config_pack" in raw and raw["config_pack"] is not None:
+        cfg.config_pack = str(raw["config_pack"]).strip()
     if "log_level" in raw:
         cfg.log_level = str(raw["log_level"])
 
@@ -718,5 +728,29 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     # 允许通过环境变量覆盖敏感 Token
     if not cfg.transport.access_token:
         cfg.transport.access_token = os.environ.get("KATBOT_ONEBOT_TOKEN", "")
+
+    # 3. 若配置了 config_pack，则叠加 configs/<pack>/pack.toml（非密钥可分享层）
+    if cfg.config_pack:
+        try:
+            from .config_packs import ConfigPackManager
+
+            mgr = ConfigPackManager(cfg)
+            if cfg.config_pack in mgr.list_pack_names():
+                mgr.apply_pack(cfg.config_pack, persist=False)
+        except Exception:
+            pass
+
+    # 4. 若存在 WebUI / CLI 保存的运行期覆写文件 <data_dir>/runtime_config.toml，最后叠加（零密钥）
+    rt_path = cfg.runtime_config_path
+    if rt_path.is_file():
+        try:
+            from .config_packs import apply_sanitized_payload_to_config
+
+            with rt_path.open("rb") as rf:
+                rt_raw = tomllib.load(rf)
+            if isinstance(rt_raw, dict):
+                apply_sanitized_payload_to_config(cfg, rt_raw)
+        except Exception:
+            pass
 
     return cfg

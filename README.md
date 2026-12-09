@@ -1,4 +1,4 @@
-# KatBot `v1.3.2`
+# KatBot `v1.4.0`
 
 一个独立、极简、拟人化、非工具向的实验性 QQ 机器人运行时（Python `asyncio` + 单文件 SQLite WAL）。
 
@@ -22,7 +22,9 @@ KatBot 不采用“收到一条消息就回一条”的传统被动客服管线�
 5. **一切皆 Tool + `listen_chat` 连续专注对话**：普通思考文本仅作为内部 CoT 日志，不会直接发到 QQ；发消息（`send_message`）、潜水（不发直接 `close_session`）、以及停在同群连续收发（`listen_chat`）统一在单一 Agent Loop 内完成。
 6. **所见即所记 + 混合召回**：后台异步长期记忆巩固仅处理机器人本轮实际阅读或速览过的消息区间（顺带更新人物印象）；检索支持 **SQLite FTS5 + 可选远程 Embedding（内存余弦相似度 RRF 融合）**，未配置或接口超时自动静默降级为纯 FTS5。
 7. **包式提示词扩展体系与多源模型路由**：`prompts/Basic/` 提供全套默认基础包，新人格只需新建扩展包目录（如 `prompts/SleepyCat/`）覆写局部文件，未写部分自动回退 `Basic`，并支持 `{Basic/...}` 跨包继承引用与热重载；`models.toml`（已入 `.gitignore`）独立管理模型供应商密钥。
-8. **内置轻量状态观测 WebUI（`katbot/webui/`）**：纯 Python 标准库 `asyncio` 实现（零新增依赖），默认监听 `127.0.0.1:3090`（推荐 SSH 端口转发拉回本地：`ssh -L 3090:127.0.0.1:3090 ubuntu@<host>`），可实时查看身心节律、小时/日双池 Token 精力与 24 小时用量柱图、连续心情条、短期交接与上次唤醒、计划栈、会话消息游标分界与群 ROI、全量长期记忆及与模型 100% 同源的手动 RAG 搜索（不污染访问计数）、认识的用户列表与 6 因子 `@` 触发概率拆解、实时思维链/工具调用轨迹，并支持直接点击**「投喂 Token」**。
+8. **内置双台 WebUI（监控台 + 配置台，`katbot/webui/`）与可分享配置包（`configs/`）**：纯 Python 标准库 `asyncio` 实现（零新增依赖），默认监听 `127.0.0.1:3090`（推荐 SSH 端口转发拉回本地：`ssh -L 3090:127.0.0.1:3090 ubuntu@<host>`）：
+   - **监控台**：实时查看身心节律、四池连续 ODE 精力与 24h 用量/成本柱图、今日精确成本拆解、连续心情条、交互式「投喂 Token」、短期交接、计划栈、会话游标与群 ROI、长期记忆浏览与同源 RAG 搜索、用户画像与 6 因子 `@` 门控拆解、实时 CoT/Tool 轨迹；
+   - **配置台**：按模块热编辑并持久化（`<data_dir>/runtime_config.toml`，绝不触碰或泄露 `models.toml` API 密钥）——涵盖**模型选择与定价查看**、**成本控制（四池 ODE 实时金额与不等式校验）**、**活跃与节律指标**、**人格提示词包在线切换/编辑/新建**、**可分享配置包管理（`configs/` 继承与 `.toml`/`.json` 导入导出）**以及**整机全量记忆与状态包（v2 无损）一键导入导出**。
 9. **源码级轻量扩展**：无需插件打包规范，继承 `Capability`（见 `katbot/capabilities/fun_dice.py`）并在 `KatBotApp` 注册即可独立扩展。
 
 ---
@@ -65,6 +67,16 @@ python -m katbot.main --sim --config config.toml --real-llm
 ```bash
 # 给 Bot 热投喂 Token（提高本日限额、小幅增加心情，下次唤醒时 Bot 会收到特殊通知；无需停服）
 python -m katbot.main feed 50000 -m "晚上加个鸡腿" -c config.toml
+
+# 一键打包导出/导入整个机器人的全部记忆与状态（v2 全量包：含向量、档案、计划、交接、心情、四池、ROI、投喂与用量）
+python -m katbot.main state export -o katbot_state.json -c config.toml
+python -m katbot.main state import katbot_state.json --replace -c config.toml
+
+# 脱敏配置包管理（list / apply / export / import，与 WebUI 配置台完全同源，零密钥）
+python -m katbot.main config list -c config.toml
+python -m katbot.main config apply EcoSaver -c config.toml
+python -m katbot.main config export -o my_pack.toml -c config.toml
+python -m katbot.main config import my_pack.toml --save-pack MyPack --apply -c config.toml
 
 # 查看当前长期记忆与衰减留存分值
 python -m katbot.main memory list -c config.toml

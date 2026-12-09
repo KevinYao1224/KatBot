@@ -146,6 +146,10 @@ class PromptManager:
     def base_dir(self) -> Path:
         return Path(self._cfg.base_dir).resolve()
 
+    def clear_cache(self) -> None:
+        """清空已缓存的提示词渲染结果（WebUI 切换人格包或保存提示词文件后立即热生效）。"""
+        self._cache.clear()
+
     def _list_pack_names(self) -> set[str]:
         """扫描 prompts 根目录下所有存在的包目录名（如 Basic、SleepyCat）。"""
         base = self.base_dir

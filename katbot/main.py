@@ -11,7 +11,7 @@ import sys
 from .app import KatBotApp
 from .cli_sim import run_cli_simulator
 from .config import load_config
-from .state.cli import feed_tokens_cli, run_memory_cli
+from .state.cli import feed_tokens_cli, run_config_cli, run_memory_cli
 
 
 def _setup_logging(level: str) -> None:
@@ -90,7 +90,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("-n", "--limit", type=int, default=30, help="最多显示条数（默认 30）")
 
     # memory export
-    p_export = mem_sub.add_parser("export", parents=[cfg_parent], help="导出记忆与交接状态（支持热导出，无需停服）")
+    p_export = mem_sub.add_parser("export", parents=[cfg_parent], help="导出全量记忆与状态（v2 无损包，支持热导出）")
     p_export.add_argument("-o", "--output", required=True, help="导出文件路径（如 backup.json 或 backup.md）")
     p_export.add_argument(
         "-f",
@@ -104,14 +104,23 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="是否包含已归档/已失效记忆与历史计划",
     )
+    p_export.add_argument(
+        "--no-usage",
+        action="store_true",
+        help="导出时不包含近 30 天 Token 用量明细账本",
+    )
 
     # memory import
-    p_import = mem_sub.add_parser("import", parents=[cfg_parent], help="从 JSON 备份导入记忆（支持保留或重算向量）")
+    p_import = mem_sub.add_parser("import", parents=[cfg_parent], help="从 JSON 备份导入全量记忆与状态（兼容 v1/v2）")
     p_import.add_argument("input", help="JSON 备份文件路径")
-    p_import.add_argument("--replace", action="store_true", help="先清空现有记忆再导入（建议先停服）")
+    p_import.add_argument("--replace", action="store_true", help="先清空现有状态再覆盖导入")
     p_import.add_argument("--reembed", action="store_true", help="导入时调用当前配置的 Embedding API 重新计算向量")
     p_import.add_argument("--no-plans", action="store_true", help="不导入计划栈")
-    p_import.add_argument("--no-handoff", action="store_true", help="不覆盖短期交接状态")
+    p_import.add_argument("--no-handoff", action="store_true", help="不覆盖短期交接与上次唤醒")
+    p_import.add_argument("--no-psyche", action="store_true", help="不导入心情与四池 ODE 精力状态")
+    p_import.add_argument("--no-roi", action="store_true", help="不导入 ROI 统计")
+    p_import.add_argument("--no-feeds", action="store_true", help="不导入投喂记录")
+    p_import.add_argument("--include-usage", action="store_true", help="同时导入历史 Token 用量账本")
 
     # memory profiles
     p_prof = mem_sub.add_parser("profiles", parents=[cfg_parent], help="查看群成员个人印象档案、好感与实时@响应概率")
@@ -126,6 +135,55 @@ def _build_parser() -> argparse.ArgumentParser:
         help="ltm=仅长期记忆, profiles=仅人物档案, handoff=仅短期交接, plans=仅计划, memory_all=全部记忆与档案(保留消息流), all=全量重置",
     )
     p_clear.add_argument("--yes", action="store_true", help="确认执行清空（不加仅预览统计）")
+
+    # state 子命令：与 memory 共享全量状态打包导入导出入口（语义更直观）
+    state_parser = subparsers.add_parser(
+        "state",
+        parents=[cfg_parent],
+        help="整机记忆与状态打包导出 / 导入（与 WebUI 完全同源，支持 v2 全量无损备份）",
+    )
+    state_sub = state_parser.add_subparsers(dest="mem_action")
+    s_export = state_sub.add_parser("export", parents=[cfg_parent], help="一键打包导出全部记忆、档案、心情、四池、ROI 与计划")
+    s_export.add_argument("-o", "--output", required=True, help="导出文件路径（如 katbot_state.json 或 report.md）")
+    s_export.add_argument("-f", "--format", default="", choices=["", "json", "md"], help="导出格式（默认按后缀）")
+    s_export.add_argument("--include-inactive", action="store_true", help="包含归档/失效记忆与历史计划")
+    s_export.add_argument("--no-usage", action="store_true", help="不包含近 30 天 Token 用量账本")
+
+    s_import = state_sub.add_parser("import", parents=[cfg_parent], help="一键导入全量记忆与状态包（支持增量合并或覆盖还原）")
+    s_import.add_argument("input", help="JSON 状态备份文件路径")
+    s_import.add_argument("--replace", action="store_true", help="先清空现有状态再覆盖导入")
+    s_import.add_argument("--reembed", action="store_true", help="导入时重算向量")
+    s_import.add_argument("--no-plans", action="store_true", help="不导入计划栈")
+    s_import.add_argument("--no-handoff", action="store_true", help="不覆盖短期交接")
+    s_import.add_argument("--no-psyche", action="store_true", help="不导入心情与四池 ODE 状态")
+    s_import.add_argument("--no-roi", action="store_true", help="不导入 ROI 统计")
+    s_import.add_argument("--no-feeds", action="store_true", help="不导入投喂记录")
+    s_import.add_argument("--include-usage", action="store_true", help="同时导入 Token 用量账本")
+
+    # config 子命令：配置包管理（list / apply / export / import，与 WebUI 配置台同源，严格零密钥）
+    cfg_cmd = subparsers.add_parser(
+        "config",
+        parents=[cfg_parent],
+        help="脱敏配置包管理（list / apply / export / import，不含密钥，可分享与热切换）",
+    )
+    cfg_sub = cfg_cmd.add_subparsers(dest="cfg_action")
+    cfg_sub.add_parser("list", parents=[cfg_parent], help="列出 configs/ 下的所有配置包与当前激活状态")
+
+    c_apply = cfg_sub.add_parser("apply", parents=[cfg_parent], help="激活指定配置包并持久化至 runtime_config.toml")
+    c_apply.add_argument("pack", help="配置包名称（如 Default / EcoSaver）")
+
+    c_export = cfg_sub.add_parser("export", parents=[cfg_parent], help="导出当前配置或指定配置包（.toml 或 .json，零密钥）")
+    c_export.add_argument("-o", "--output", required=True, help="导出路径（如 my_pack.toml 或 my_pack.json）")
+    c_export.add_argument("-f", "--format", default="", choices=["", "toml", "json"], help="导出格式")
+    c_export.add_argument("--pack", default="", help="可选：导出指定配置包名（留空则导出当前生效配置）")
+    c_export.add_argument("--name", default="", help="可选：写入 meta.name")
+    c_export.add_argument("--desc", default="", help="可选：写入 meta.description")
+
+    c_import = cfg_sub.add_parser("import", parents=[cfg_parent], help="导入 .toml 或 .json 配置包（可存入包库并应用）")
+    c_import.add_argument("input", help="配置包文件路径")
+    c_import.add_argument("-f", "--format", default="", choices=["", "toml", "json"], help="输入格式")
+    c_import.add_argument("--save-pack", default="", help="可选：存入 configs/<名称>/pack.toml")
+    c_import.add_argument("--apply", action="store_true", help="立即写入 runtime_config.toml 生效（未指定 --save-pack 时默认开启）")
 
     # feed 子命令：开发者向 Bot 投喂等效 Token（提高本日剩余限额 + 提升心情 + 下次醒来可见）
     feed_parser = subparsers.add_parser(
@@ -174,9 +232,16 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
-    if args.command == "memory":
+    if args.command in ("memory", "state"):
         cfg = load_config(config_path)
         code = run_memory_cli(cfg, args)
+        if code != 0:
+            sys.exit(code)
+        return
+
+    if args.command == "config":
+        cfg = load_config(config_path)
+        code = run_config_cli(cfg, args)
         if code != 0:
             sys.exit(code)
         return

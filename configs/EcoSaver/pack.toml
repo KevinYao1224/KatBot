@@ -1,0 +1,30 @@
+# KatBot 省流潜水配置包（configs/EcoSaver/pack.toml）
+# 继承 Default 包，仅覆写更克制的四池预算、更长休息间隔与更严格的 @ 门控，适合低成本长期挂机。
+
+[meta]
+name = "EcoSaver"
+description = "极省流低功耗配置包（继承 Default）：月硬性上限 4M、休息间隔更长、更倾向潜水。"
+author = "KatBot"
+version = "1.4.0"
+extends = "Default"
+tags = ["eco", "low-cost", "quiet"]
+
+[energy]
+hourly_effective_budget = 60000
+daily_effective_budget = 250000
+weekly_effective_budget = 1200000
+monthly_effective_budget = 4000000
+consolidation_batch_min_msgs = 16
+
+[rhythm]
+rest_tick_min_sec = 420.0
+rest_tick_max_sec = 900.0
+at_wake_cooldown_sec = 75.0
+
+[session]
+max_messages_sent = 1
+active_max_messages_sent = 5
+
+[profiles]
+base_at_accept_prob = 0.35
+target_at_success_per_hour = 1.5

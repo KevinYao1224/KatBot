@@ -20,7 +20,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import __version__
 from ..config import format_money
-from ..state.psyche import local_day_key
+from ..config_packs import ConfigPackManager, snapshot_config_dict, validate_pack_name
+from ..state.cli import (
+    export_state_bundle_dict,
+    export_state_markdown,
+    import_state_bundle_dict,
+)
+from ..state.psyche import local_day_key, resolve_validated_budgets
 from ..store.models import MemoryItem, UserProfile
 
 if TYPE_CHECKING:
@@ -215,22 +221,26 @@ class WebUIServer:
                         except ValueError:
                             content_length = 0
 
-            body_bytes = b""
-            if method == "POST":
-                if content_length > 4096:
-                    await self._write_json(writer, 400, {"error": "Request body too large"})
-                    return
-                if content_length > 0:
-                    body_bytes = await asyncio.wait_for(
-                        reader.readexactly(content_length), timeout=5.0
-                    )
-            elif method not in ("GET", "HEAD"):
-                await self._write_json(writer, 405, {"error": "Only GET and POST /api/feed are allowed"})
-                return
-
             parsed = urlsplit(target)
             path = parsed.path or "/"
             query = parse_qs(parsed.query, keep_blank_values=True)
+
+            body_bytes = b""
+            if method == "POST":
+                max_body = 20 * 1024 * 1024 if path == "/api/state/import" else 512 * 1024
+                if content_length > max_body:
+                    await self._write_json(
+                        writer, 400, {"error": f"Request body too large (max {max_body} bytes)"}
+                    )
+                    return
+                if content_length > 0:
+                    read_timeout = 30.0 if path == "/api/state/import" else 10.0
+                    body_bytes = await asyncio.wait_for(
+                        reader.readexactly(content_length), timeout=read_timeout
+                    )
+            elif method not in ("GET", "HEAD"):
+                await self._write_json(writer, 405, {"error": "Only GET, HEAD and POST are allowed"})
+                return
 
             await self._dispatch(writer, method, path, query, body_bytes)
         except asyncio.TimeoutError:
@@ -256,16 +266,20 @@ class WebUIServer:
         body: bytes,
         *,
         head_only: bool = False,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         reason = _STATUS_TEXT.get(status, "OK")
-        headers = (
-            f"HTTP/1.1 {status} {reason}\r\n"
-            f"Content-Type: {content_type}\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Cache-Control: no-store\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-        ).encode("ascii")
+        hdr_lines = [
+            f"HTTP/1.1 {status} {reason}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+            "Connection: close",
+        ]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                hdr_lines.append(f"{k}: {v}")
+        headers = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1", errors="replace")
         writer.write(headers)
         if not head_only and body:
             writer.write(body)
@@ -299,12 +313,16 @@ class WebUIServer:
         head_only = method == "HEAD"
 
         if method == "POST":
+            try:
+                payload = json.loads(body_bytes.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                await self._write_json(writer, 400, {"error": "Invalid JSON body"})
+                return
+            if not isinstance(payload, dict):
+                await self._write_json(writer, 400, {"error": "JSON body must be an object"})
+                return
+
             if path == "/api/feed":
-                try:
-                    payload = json.loads(body_bytes.decode("utf-8") or "{}")
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    await self._write_json(writer, 400, {"error": "Invalid JSON body"})
-                    return
                 try:
                     amount = int(payload.get("amount") or 0)
                 except (TypeError, ValueError):
@@ -322,6 +340,145 @@ class WebUIServer:
                 )
                 await self._write_json(writer, 200, {"ok": True, **res})
                 return
+
+            if path == "/api/config":
+                try:
+                    mgr = ConfigPackManager(self._app.cfg)
+                    res = mgr.apply_patch(
+                        payload, persist=True, prompt_manager=self._app.prompts
+                    )
+                except ValueError as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(
+                    writer, 200, {"ok": True, **res, "state": self._build_config_state()}
+                )
+                return
+
+            if path == "/api/config/packs/apply":
+                pack_name = str(payload.get("pack") or "").strip()
+                if not pack_name:
+                    await self._write_json(writer, 400, {"error": "pack is required"})
+                    return
+                try:
+                    mgr = ConfigPackManager(self._app.cfg)
+                    res = mgr.apply_pack(
+                        pack_name, persist=True, prompt_manager=self._app.prompts
+                    )
+                except (FileNotFoundError, ValueError) as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(
+                    writer, 200, {"ok": True, **res, "state": self._build_config_state()}
+                )
+                return
+
+            if path == "/api/config/packs/save":
+                pack_name = str(payload.get("name") or "").strip()
+                try:
+                    mgr = ConfigPackManager(self._app.cfg)
+                    saved_path = mgr.save_pack(
+                        pack_name,
+                        description=str(payload.get("description") or "").strip(),
+                        author=str(payload.get("author") or "").strip(),
+                        extends=str(payload.get("extends") or "").strip(),
+                        tags=[
+                            str(t).strip()
+                            for t in (payload.get("tags") or [])
+                            if str(t).strip()
+                        ],
+                    )
+                    if payload.get("set_active", True):
+                        self._app.cfg.config_pack = validate_pack_name(pack_name)
+                        mgr.persist_runtime_overrides()
+                except ValueError as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(
+                    writer,
+                    200,
+                    {
+                        "ok": True,
+                        "pack": validate_pack_name(pack_name),
+                        "path": str(saved_path),
+                        "state": self._build_config_state(),
+                    },
+                )
+                return
+
+            if path == "/api/config/import":
+                content = str(payload.get("content") or "")
+                fmt = str(payload.get("format") or "").strip().lower()
+                save_as = str(payload.get("save_as") or "").strip()
+                apply_now = bool(payload.get("apply_now", True))
+                try:
+                    mgr = ConfigPackManager(self._app.cfg)
+                    res = mgr.import_pack_text(
+                        content,
+                        fmt=fmt,
+                        save_as=save_as,
+                        apply_now=apply_now,
+                        prompt_manager=self._app.prompts,
+                    )
+                except Exception as exc:
+                    await self._write_json(writer, 400, {"error": f"配置包导入失败: {exc}"})
+                    return
+                await self._write_json(
+                    writer, 200, {"ok": True, **res, "state": self._build_config_state()}
+                )
+                return
+
+            if path == "/api/prompts/file":
+                try:
+                    res = self._save_prompt_file(
+                        pack=str(payload.get("pack") or ""),
+                        rel_path=str(payload.get("path") or ""),
+                        content=str(payload.get("content") or ""),
+                    )
+                except ValueError as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(writer, 200, {"ok": True, **res})
+                return
+
+            if path == "/api/prompts/pack":
+                try:
+                    res = self._create_prompt_pack(
+                        name=str(payload.get("name") or ""),
+                        extends=str(payload.get("extends") or "Basic"),
+                        description=str(payload.get("description") or ""),
+                        persona_content=str(payload.get("persona_content") or ""),
+                        activate=bool(payload.get("activate", False)),
+                    )
+                except ValueError as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(writer, 200, {"ok": True, **res})
+                return
+
+            if path == "/api/state/import":
+                bundle = payload.get("bundle") if isinstance(payload.get("bundle"), dict) else payload
+                try:
+                    counts = await import_state_bundle_dict(
+                        self._app.cfg,
+                        bundle,
+                        replace=bool(payload.get("replace", False)),
+                        reembed=False,
+                        include_plans=bool(payload.get("include_plans", True)),
+                        include_handoff=bool(payload.get("include_handoff", True)),
+                        include_psyche=bool(payload.get("include_psyche", True)),
+                        include_roi=bool(payload.get("include_roi", True)),
+                        include_feeds=bool(payload.get("include_feeds", True)),
+                        include_usage=bool(payload.get("include_usage", False)),
+                        db=self._app.db,
+                        app_state=self._app.state,
+                    )
+                except Exception as exc:
+                    await self._write_json(writer, 400, {"error": f"状态包导入失败: {exc}"})
+                    return
+                await self._write_json(writer, 200, {"ok": True, "imported": counts})
+                return
+
             await self._write_json(writer, 405, {"error": f"POST not allowed on {path}"})
             return
 
@@ -395,6 +552,102 @@ class WebUIServer:
                 200,
                 {"now": time.time(), "traces": self._trace_buffer.list_recent(limit=limit)},
                 head_only=head_only,
+            )
+            return
+
+        if path == "/api/config":
+            await self._write_json(writer, 200, self._build_config_state(), head_only=head_only)
+            return
+
+        if path == "/api/config/packs":
+            mgr = ConfigPackManager(self._app.cfg)
+            await self._write_json(
+                writer,
+                200,
+                {
+                    "now": time.time(),
+                    "active_pack": self._app.cfg.config_pack,
+                    "packs": mgr.list_packs(),
+                },
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/config/export":
+            fmt = (query.get("fmt") or ["toml"])[0].strip().lower()
+            pack = (query.get("pack") or [""])[0].strip() or None
+            name = (query.get("name") or [""])[0].strip()
+            desc = (query.get("desc") or [""])[0].strip()
+            try:
+                mgr = ConfigPackManager(self._app.cfg)
+                text, filename = mgr.export_pack_text(
+                    fmt=fmt, pack_name=pack, name=name, description=desc
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                await self._write_json(writer, 400, {"error": str(exc)})
+                return
+            ctype = "application/json; charset=utf-8" if fmt == "json" else "text/plain; charset=utf-8"
+            await self._write_response(
+                writer,
+                200,
+                ctype,
+                text.encode("utf-8"),
+                head_only=head_only,
+                extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+            return
+
+        if path == "/api/prompts":
+            await self._write_json(writer, 200, self._build_prompts_overview(), head_only=head_only)
+            return
+
+        if path == "/api/prompts/file":
+            pack = (query.get("pack") or [self._app.cfg.prompts.pack])[0].strip()
+            rel = (query.get("path") or [""])[0].strip()
+            try:
+                data = self._read_prompt_file(pack=pack, rel_path=rel)
+            except (FileNotFoundError, ValueError) as exc:
+                await self._write_json(writer, 400, {"error": str(exc)})
+                return
+            await self._write_json(writer, 200, data, head_only=head_only)
+            return
+
+        if path == "/api/state/export":
+            fmt = (query.get("fmt") or ["json"])[0].strip().lower()
+            include_inactive = (query.get("include_inactive") or ["1"])[0] not in ("0", "false", "no")
+            include_usage = (query.get("include_usage") or ["1"])[0] not in ("0", "false", "no")
+            ts_tag = time.strftime("%Y%m%d_%H%M%S")
+            if fmt == "md":
+                md_text = export_state_markdown(
+                    self._app.cfg, include_inactive=include_inactive, db=self._app.db
+                )
+                await self._write_response(
+                    writer,
+                    200,
+                    "text/markdown; charset=utf-8",
+                    md_text.encode("utf-8"),
+                    head_only=head_only,
+                    extra_headers={
+                        "Content-Disposition": f'attachment; filename="katbot_state_{ts_tag}.md"'
+                    },
+                )
+                return
+            bundle = export_state_bundle_dict(
+                self._app.cfg,
+                include_inactive=include_inactive,
+                include_usage=include_usage,
+                db=self._app.db,
+            )
+            body = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+            await self._write_response(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                body,
+                head_only=head_only,
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="katbot_state_{ts_tag}.json"'
+                },
             )
             return
 
@@ -1053,4 +1306,234 @@ class WebUIServer:
             "user": summary,
             "scoped_memories": scoped_memories,
             "related_memories": related_memories,
+        }
+
+    # ------------------------------------------------------------------
+    # 配置台数据聚合与提示词包编辑（严格零密钥暴露 + 路径穿越防护）
+    # ------------------------------------------------------------------
+
+    def _build_config_state(self) -> dict[str, Any]:
+        app = self._app
+        cfg = app.cfg
+        mgr = ConfigPackManager(cfg)
+        snap = snapshot_config_dict(cfg)
+
+        # 脱敏展示 models.toml 中配置的供应商源（绝不返回 api_key 明文）
+        sources_sanitized = []
+        for name, src in sorted(cfg.llm.sources.items()):
+            has_key = bool(src.api_key or (src.api_key_env and bool(__import__("os").environ.get(src.api_key_env))))
+            sources_sanitized.append(
+                {
+                    "name": name,
+                    "api_base": src.api_base,
+                    "timeout_sec": src.timeout_sec,
+                    "api_key_env": src.api_key_env,
+                    "has_key": has_key,
+                }
+            )
+
+        # 已知定价目录（合并 models.toml [pricing] 与当前各角色在用模型）
+        catalog_map: dict[str, dict[str, Any]] = {}
+        for mname, mp in sorted(cfg.llm.pricing.items()):
+            catalog_map[mname] = {
+                "model": mname,
+                "has_pricing": mp.is_configured,
+                "currency": mp.currency,
+                "symbol": mp.currency_symbol,
+                "input_per_1m": mp.effective_input_rate(),
+                "cached_input_per_1m": mp.effective_cached_rate(),
+                "output_per_1m": mp.effective_output_rate(),
+            }
+        for role_name, mname in (
+            ("main", cfg.llm.route("main").model),
+            ("skim", cfg.llm.route("skim").model),
+            ("memory", cfg.llm.route("memory").model),
+            ("embedding", cfg.llm.embedding.model if cfg.llm.embedding else ""),
+        ):
+            if mname and mname not in catalog_map:
+                p = cfg.llm.resolve_pricing(mname, role=role_name)
+                catalog_map[mname] = {
+                    "model": mname,
+                    "has_pricing": p is not None,
+                    "currency": p.currency if p else None,
+                    "symbol": p.currency_symbol if p else None,
+                    "input_per_1m": p.effective_input_rate() if p else None,
+                    "cached_input_per_1m": p.effective_cached_rate() if p else None,
+                    "output_per_1m": p.effective_output_rate() if p else None,
+                }
+
+        b_h, b_d, b_w, b_m, awake_h, b_warnings = resolve_validated_budgets(cfg.energy, cfg.rhythm)
+        unit_ref = cfg.llm.estimate_effective_tokens_cost(1_000_000, cfg.energy, role="main")
+
+        return {
+            "now": time.time(),
+            "active_pack": cfg.config_pack or "",
+            "configs_dir": str(mgr.configs_dir),
+            "runtime_override_path": str(mgr.runtime_override_path),
+            "runtime_override_exists": mgr.runtime_override_path.is_file(),
+            "models_file": cfg.llm.models_file,
+            "config": snap,
+            "sources": sources_sanitized,
+            "pricing_catalog": list(catalog_map.values()),
+            "packs": mgr.list_packs(),
+            "prompt_packs": sorted(app.prompts._list_pack_names()),
+            "budget_validation": {
+                "awake_hours": awake_h,
+                "effective_hourly": b_h,
+                "effective_daily": b_d,
+                "effective_weekly": b_w,
+                "effective_monthly": b_m,
+                "warnings": b_warnings,
+                "unit_ref": unit_ref,
+            },
+        }
+
+    def _build_prompts_overview(self) -> dict[str, Any]:
+        pm = self._app.prompts
+        base = pm.base_dir
+        pack_names = sorted(
+            pm._list_pack_names(),
+            key=lambda n: (0 if n == (self._app.cfg.prompts.base_pack or "Basic") else 1, n.lower()),
+        )
+        packs_info: list[dict[str, Any]] = []
+        for pname in pack_names:
+            pdir = base / pname
+            chain = pm.get_pack_chain(pname)
+            desc = ""
+            extends = ""
+            pt = pdir / "pack.toml"
+            if pt.is_file():
+                try:
+                    import tomllib
+
+                    raw_pt = tomllib.loads(pt.read_text(encoding="utf-8"))
+                    desc = str(raw_pt.get("description") or "")
+                    extends = str(raw_pt.get("extends") or "")
+                except Exception:
+                    pass
+
+            own_files = sorted(
+                f.relative_to(pdir).as_posix()
+                for f in pdir.rglob("*")
+                if f.is_file() and f.suffix.lower() in (".md", ".txt")
+            )
+            # 按继承链汇总该包全部生效文件（标注本地覆写 vs 继承来源）
+            eff_map: dict[str, dict[str, Any]] = {}
+            for layer in reversed(chain):
+                ldir = base / layer
+                if not ldir.is_dir():
+                    continue
+                for f in ldir.rglob("*"):
+                    if f.is_file() and f.suffix.lower() in (".md", ".txt"):
+                        rel = f.relative_to(ldir).as_posix()
+                        eff_map[rel] = {
+                            "path": rel,
+                            "source_pack": layer,
+                            "is_override": layer == pname,
+                        }
+            packs_info.append(
+                {
+                    "name": pname,
+                    "extends": extends,
+                    "description": desc,
+                    "chain": chain,
+                    "is_active": pname == self._app.cfg.prompts.pack,
+                    "own_files": own_files,
+                    "effective_files": sorted(eff_map.values(), key=lambda x: x["path"]),
+                }
+            )
+        return {
+            "now": time.time(),
+            "base_dir": str(base),
+            "active_pack": self._app.cfg.prompts.pack,
+            "base_pack": self._app.cfg.prompts.base_pack,
+            "hot_reload": self._app.cfg.prompts.hot_reload,
+            "active_chain": pm.get_pack_chain(),
+            "packs": packs_info,
+        }
+
+    def _safe_prompt_relpath(self, rel_path: str) -> str:
+        cleaned = (rel_path or "").strip().replace("\\", "/").lstrip("/")
+        if not cleaned or ".." in cleaned.split("/"):
+            raise ValueError("非法的提示词相对路径")
+        if not cleaned.lower().endswith((".md", ".txt")):
+            raise ValueError("仅支持读写 .md 或 .txt 提示词文件")
+        return cleaned
+
+    def _read_prompt_file(self, *, pack: str, rel_path: str) -> dict[str, Any]:
+        safe_pack = validate_pack_name(pack)
+        safe_rel = self._safe_prompt_relpath(rel_path)
+        pm = self._app.prompts
+        chain = pm.get_pack_chain(safe_pack)
+        for layer in chain:
+            candidate = (pm.base_dir / layer / safe_rel).resolve()
+            if not str(candidate).startswith(str((pm.base_dir / layer).resolve())):
+                raise ValueError("路径越界")
+            if candidate.is_file():
+                return {
+                    "pack": safe_pack,
+                    "path": safe_rel,
+                    "resolved_pack": layer,
+                    "is_override": layer == safe_pack,
+                    "content": candidate.read_text(encoding="utf-8"),
+                }
+        raise FileNotFoundError(f"未在包 {safe_pack}（继承链 {chain}）中找到提示词文件: {safe_rel}")
+
+    def _save_prompt_file(self, *, pack: str, rel_path: str, content: str) -> dict[str, Any]:
+        safe_pack = validate_pack_name(pack)
+        safe_rel = self._safe_prompt_relpath(rel_path)
+        pm = self._app.prompts
+        pack_dir = (pm.base_dir / safe_pack).resolve()
+        if not pack_dir.is_dir():
+            raise ValueError(f"提示词包不存在: {safe_pack}")
+        target = (pack_dir / safe_rel).resolve()
+        if not str(target).startswith(str(pack_dir)):
+            raise ValueError("路径越界")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        pm.clear_cache()
+        return {
+            "pack": safe_pack,
+            "path": safe_rel,
+            "bytes": len(content.encode("utf-8")),
+        }
+
+    def _create_prompt_pack(
+        self,
+        *,
+        name: str,
+        extends: str = "Basic",
+        description: str = "",
+        persona_content: str = "",
+        activate: bool = False,
+    ) -> dict[str, Any]:
+        safe_name = validate_pack_name(name)
+        safe_ext = validate_pack_name(extends or "Basic")
+        pm = self._app.prompts
+        pack_dir = (pm.base_dir / safe_name).resolve()
+        if pack_dir.exists():
+            raise ValueError(f"提示词包已存在: {safe_name}")
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        (pack_dir / "pack.toml").write_text(
+            f'name = {json.dumps(safe_name, ensure_ascii=False)}\n'
+            f'extends = {json.dumps(safe_ext, ensure_ascii=False)}\n'
+            f'description = {json.dumps(description or f"自定义人格包 ({safe_name})", ensure_ascii=False)}\n',
+            encoding="utf-8",
+        )
+        persona_file = pack_dir / "personas" / "persona.md"
+        persona_file.parent.mkdir(parents=True, exist_ok=True)
+        persona_file.write_text(
+            persona_content.strip()
+            or f"你是 {{{{bot_name}}}}，这是自定义人格包【{safe_name}】。\n你可以在此覆写说话风格与人设，其余规则自动继承自 {safe_ext}。\n",
+            encoding="utf-8",
+        )
+        pm.clear_cache()
+        if activate:
+            mgr = ConfigPackManager(self._app.cfg)
+            mgr.apply_patch({"prompts": {"pack": safe_name}}, persist=True, prompt_manager=pm)
+        return {
+            "name": safe_name,
+            "extends": safe_ext,
+            "activated": activate,
+            "overview": self._build_prompts_overview(),
         }

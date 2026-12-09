@@ -2380,6 +2380,266 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_config_console_packs_prompts_editor_and_secret_isolation(self) -> None:
+        """验证 v1.4.0 配置台、配置包（继承/保存/导出/导入/CLI）与人格提示词在线编辑，并严格校验零密钥泄露。"""
+        import httpx
+
+        from katbot.config import LLMSourceConfig, ModelPricingConfig, load_config
+        from katbot.config_packs import ConfigPackManager
+
+        repo_root = Path(__file__).resolve().parent.parent
+        # 复制一份隔离的 prompts/ 与 configs/ 目录到临时测试目录，避免污染仓库文件
+        import shutil
+
+        tmp_prompts = self._tmp_dir / "prompts_v140"
+        tmp_configs = self._tmp_dir / "configs_v140"
+        shutil.copytree(self._prompts_dir, tmp_prompts)
+        shutil.copytree(repo_root / "configs", tmp_configs)
+
+        secret_api_key = "sk-TOP-SECRET-NEVER-LEAK-123456"
+        secret_ws_token = "ws-TOP-SECRET-TOKEN-999999"
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=tmp_prompts)
+        cfg.data_dir = self._tmp_dir
+        cfg.configs_dir = tmp_configs
+        cfg.transport.access_token = secret_ws_token
+        cfg.llm.sources["zen"] = LLMSourceConfig(
+            api_base="https://example.invalid/v1", api_key=secret_api_key, timeout_sec=60.0
+        )
+        cfg.llm.main.source = "zen"
+        cfg.llm.main.model = "qwen3.8-flash"
+        cfg.llm.pricing["qwen3.8-flash"] = ModelPricingConfig(
+            currency="USD", input_per_1m=0.15, cached_input_per_1m=0.016, output_per_1m=0.47
+        )
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+
+        llm = MockLLMClient()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        await app.start()
+        try:
+            assert app.webui is not None
+            async with httpx.AsyncClient(base_url=app.webui.url, timeout=5.0) as client:
+                # 1. GET /api/config 返回脱敏源、定价目录与配置包，绝不含密钥
+                r_cfg = await client.get("/api/config")
+                self.assertEqual(r_cfg.status_code, 200)
+                self.assertNotIn(secret_api_key, r_cfg.text)
+                self.assertNotIn(secret_ws_token, r_cfg.text)
+                cfg_data = r_cfg.json()
+                self.assertEqual(cfg_data["sources"][0]["name"], "zen")
+                self.assertTrue(cfg_data["sources"][0]["has_key"])
+                pack_names = [p["name"] for p in cfg_data["packs"]]
+                self.assertIn("Default", pack_names)
+                self.assertIn("EcoSaver", pack_names)
+
+                # 2. POST /api/config 热修改模型选型、四池成本与节律并持久化至 runtime_config.toml
+                r_upd = await client.post(
+                    "/api/config",
+                    json={
+                        "llm_preset": {
+                            "main": {"source": "zen", "model": "deepseek-v4.1-flash", "temperature": 0.65, "max_tokens": 1200}
+                        },
+                        "energy": {
+                            "hourly_effective_budget": 180_000,
+                            "daily_effective_budget": 700_000,
+                            "weekly_effective_budget": 3_800_000,
+                            "monthly_effective_budget": 14_000_000,
+                        },
+                        "rhythm": {"at_wake_cooldown_sec": 60.0},
+                    },
+                )
+                self.assertEqual(r_upd.status_code, 200)
+                self.assertEqual(app.cfg.llm.main.model, "deepseek-v4.1-flash")
+                self.assertEqual(app.cfg.energy.monthly_effective_budget, 14_000_000)
+                self.assertEqual(app.cfg.rhythm.at_wake_cooldown_sec, 60.0)
+                self.assertTrue(app.cfg.runtime_config_path.is_file())
+                rt_text = app.cfg.runtime_config_path.read_text(encoding="utf-8")
+                self.assertNotIn(secret_api_key, rt_text)
+                self.assertNotIn(secret_ws_token, rt_text)
+
+                # 3. 保存为新配置包 -> 导出 TOML/JSON -> 切换 EcoSaver -> 重新导入还原
+                r_save = await client.post(
+                    "/api/config/packs/save",
+                    json={"name": "MyCustom", "description": "自定义配置包", "extends": "Default"},
+                )
+                self.assertEqual(r_save.status_code, 200)
+                self.assertTrue((tmp_configs / "MyCustom" / "pack.toml").is_file())
+
+                r_exp_toml = await client.get("/api/config/export", params={"fmt": "toml", "pack": "MyCustom"})
+                self.assertEqual(r_exp_toml.status_code, 200)
+                self.assertNotIn(secret_api_key, r_exp_toml.text)
+                self.assertIn("14000000", r_exp_toml.text)
+
+                r_eco = await client.post("/api/config/packs/apply", json={"pack": "EcoSaver"})
+                self.assertEqual(r_eco.status_code, 200)
+                self.assertEqual(app.cfg.energy.monthly_effective_budget, 4_000_000)
+                self.assertEqual(app.cfg.rhythm.at_wake_cooldown_sec, 75.0)
+
+                r_imp = await client.post(
+                    "/api/config/import",
+                    json={"content": r_exp_toml.text, "format": "toml", "save_as": "ImportedPack", "apply_now": True},
+                )
+                self.assertEqual(r_imp.status_code, 200)
+                self.assertEqual(app.cfg.energy.monthly_effective_budget, 14_000_000)
+                self.assertEqual(app.cfg.config_pack, "ImportedPack")
+
+                # 4. 人格提示词包在线新建 + 读取继承文件 + 覆写保存热生效
+                r_new_pp = await client.post(
+                    "/api/prompts/pack",
+                    json={
+                        "name": "WebTestCat",
+                        "extends": "Basic",
+                        "description": "测试猫猫包",
+                        "persona_content": "你是 {{bot_name}}，一只来自 WebUI 测试包的小黑猫喵。",
+                        "activate": True,
+                    },
+                )
+                self.assertEqual(r_new_pp.status_code, 200)
+                self.assertEqual(app.cfg.prompts.pack, "WebTestCat")
+                rendered_sys = app.prompts.render("system", {"bot_name": "Kat"})
+                self.assertIn("来自 WebUI 测试包的小黑猫喵", rendered_sys)
+
+                r_pf = await client.post(
+                    "/api/prompts/file",
+                    json={
+                        "pack": "WebTestCat",
+                        "path": "personas/persona.md",
+                        "content": "你是 {{bot_name}}，已经通过 WebUI 热更新为橘猫喵。",
+                    },
+                )
+                self.assertEqual(r_pf.status_code, 200)
+                rendered_sys2 = app.prompts.render("system", {"bot_name": "Kat"})
+                self.assertIn("热更新为橘猫喵", rendered_sys2)
+
+            # 5. 验证重启后 load_config 自动叠加 runtime_config.toml，保留 WebUI 修改
+            base_cfg_file = self._tmp_dir / "base_cfg.toml"
+            base_cfg_file.write_text(
+                f'data_dir = "{self._tmp_dir.as_posix()}"\n'
+                f'configs_dir = "{tmp_configs.as_posix()}"\n'
+                '[llm]\nprovider = "mock"\nmodels_file = ""\n'
+                '[llm.main]\nmodel = "qwen3.8-flash"\n',
+                encoding="utf-8",
+            )
+            reloaded = load_config(base_cfg_file)
+            self.assertEqual(reloaded.energy.monthly_effective_budget, 14_000_000)
+            self.assertEqual(reloaded.prompts.pack, "WebTestCat")
+            _ = ConfigPackManager(reloaded)
+        finally:
+            await app.stop()
+
+    async def test_full_state_bundle_v2_export_import_webui_and_cli(self) -> None:
+        """验证 v1.4.0 整机全量记忆与状态包（v2）在 WebUI 与 CLI 下的无损打包导出与覆盖导入。"""
+        import httpx
+
+        from katbot.state.cli import export_memory_data, import_memory_data
+
+        class _StaticVecLLM(MockLLMClient):
+            async def embed(self, texts: list[str]) -> list[list[float]] | None:
+                return [[0.8, 0.6] for _ in texts]
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+
+        llm = _StaticVecLLM()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        await app.start()
+        try:
+            assert app.webui is not None
+            # 灌入全量各域状态：长期记忆(含向量)、人物档案(含好感与时间戳)、计划、交接、心情、四池、ROI、投喂与用量
+            await app.state.long_term.anote_impression(
+                content="小明喜欢在周五晚上打斯普拉遁",
+                scope_type="user",
+                scope_id="61001",
+                category="preference",
+                keywords="小明 斯普拉遁",
+                importance=0.85,
+            )
+            app.state.people.observe_sender("61001", "小明同学")
+            app.state.people.update_impression("61001", impression="喷喷高手", familiarity="熟络", affinity_delta=0.25)
+            app.state.people.record_at_success("61001")
+            app.state.plans.add("周五问小明要不要组排", delay_minutes=120, chat_id="group:9911")
+            app.state.short_term.build_and_save_handoff(
+                short_term_memo="刚聊完喷喷祭典", mood="开心", last_focus_chat_id=None
+            )
+            app.state.psyche.mood.apply_delta(22.0, vibe="great")
+            app.state.psyche.energy_engine.record_usage(
+                role="main", model="qwen3.8-flash", prompt_tokens=15_000, completion_tokens=1_000
+            )
+            app.state.psyche.feed_tokens(30_000, note="导出测试鸡腿", source="webui")
+            app.state.roi.record_outcome("group:9911", mood_delta=12.0, effective_tokens=4000.0)
+
+            async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
+                # 1. WebUI 一键导出全量 JSON 与 Markdown
+                r_exp = await client.get("/api/state/export", params={"fmt": "json", "include_usage": "1"})
+                self.assertEqual(r_exp.status_code, 200)
+                bundle = r_exp.json()
+                self.assertEqual(bundle["format_version"], 2)
+                self.assertEqual(bundle["bundle_type"], "katbot_state_bundle")
+                self.assertEqual(len(bundle["memories"]), 1)
+                self.assertIsNotNone(bundle["memories"][0]["embedding_b64"])
+                self.assertEqual(len(bundle["user_profiles"]), 1)
+                self.assertGreaterEqual(len(bundle["user_profiles"][0]["at_success_ts"]), 1)
+                self.assertEqual(len(bundle["plans"]), 1)
+                self.assertEqual(len(bundle["roi_stats"]), 1)
+                self.assertEqual(len(bundle["token_feeds"]), 1)
+                self.assertGreaterEqual(len(bundle["token_usage"]), 1)
+                self.assertIsNotNone(bundle["psyche"]["mood"])
+                self.assertIsNotNone(bundle["psyche"]["energy_reservoirs"])
+
+                r_md = await client.get("/api/state/export", params={"fmt": "md"})
+                self.assertEqual(r_md.status_code, 200)
+                self.assertIn("四池 ODE 余额", r_md.text)
+
+                # 2. 清空数据库全部记忆与状态，然后通过 WebUI POST /api/state/import 覆盖还原
+                app.db.clear_memories()
+                app.db.clear_user_profiles()
+                app.db.clear_plans()
+                app.db.clear_handoff()
+                app.db.clear_roi_stats()
+                app.db.clear_token_feeds()
+                app.db.clear_token_usage()
+                for k in ("mood", "energy_reservoirs", "chatter_brake"):
+                    app.db.delete_state(k)
+
+                r_imp = await client.post(
+                    "/api/state/import",
+                    json={"bundle": bundle, "replace": True, "include_usage": True},
+                )
+                self.assertEqual(r_imp.status_code, 200)
+                imp_cnt = r_imp.json()["imported"]
+                self.assertEqual(imp_cnt["memories"], 1)
+                self.assertEqual(imp_cnt["profiles"], 1)
+                self.assertEqual(imp_cnt["plans"], 1)
+                self.assertEqual(imp_cnt["roi_stats"], 1)
+                self.assertEqual(imp_cnt["feeds"], 1)
+                self.assertGreaterEqual(imp_cnt["psyche"], 2)
+
+                # 校验各状态域无损还原
+                self.assertGreater(app.state.psyche.mood.evaluate().score, 65.0)
+                self.assertIsNotNone(app.db.get_roi_stat("group:9911"))
+                restored_prof = app.state.people.get("61001")
+                self.assertIsNotNone(restored_prof)
+                self.assertAlmostEqual(restored_prof.affinity, 0.25, places=2)
+                self.assertEqual(len(restored_prof.at_success_ts), 1)
+        finally:
+            await app.stop()
+
+        # 3. 验证 CLI 导出/导入与 WebUI 完全同源
+        cli_out = self._tmp_dir / "cli_state_v2.json"
+        exp_cnt = export_memory_data(cfg, cli_out, fmt="json", include_inactive=True)
+        self.assertEqual(exp_cnt["memories"], 1)
+        self.assertEqual(exp_cnt["roi_stats"], 1)
+        imp_res = await import_memory_data(cfg, cli_out, replace=True, include_usage=True)
+        self.assertEqual(imp_res["memories"], 1)
+        self.assertEqual(imp_res["roi_stats"], 1)
+        self.assertEqual(imp_res["feeds"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

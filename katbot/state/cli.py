@@ -63,169 +63,293 @@ def _serialize_memory(item: MemoryItem, emb_blob: bytes | None) -> dict[str, Any
     }
 
 
+def export_state_bundle_dict(
+    cfg: KatBotConfig,
+    *,
+    include_inactive: bool = False,
+    include_usage: bool = True,
+    db: KatBotDB | None = None,
+) -> dict[str, Any]:
+    """将整个机器人的全部记忆与状态一口气打包为无损 JSON 字典（format_version=2，CLI 与 WebUI 共用）。
+
+    包含：长期记忆（含 float32 向量）、计划栈、完整人物档案（含互动与@时间戳）、
+    短期交接、上次唤醒行为、拟人身心状态（心情条 + 四池 ODE 余额 + 防刷屏记录）、
+    ROI 性价比统计、开发者投喂记录、近 30 天 Token 用量账本、会话游标元数据及当前脱敏配置快照。
+    """
+    from ..config_packs import snapshot_config_dict
+
+    own_db = db is None
+    conn = db if db is not None else KatBotDB(cfg.db_path)
+    try:
+        now = time.time()
+        status_filter = "all" if include_inactive else "active"
+        mem_rows = conn.list_memories_with_embeddings(status=status_filter, limit=20000)
+        plans = conn.list_all_plans(limit=2000) if include_inactive else conn.list_pending_plans(limit=2000)
+        profiles = conn.list_user_profiles(limit=5000)
+        handoff = conn.load_handoff()
+        last_wake = conn.load_last_wake()
+        roi_stats = conn.list_roi_stats(limit=5000)
+        feeds = conn.list_recent_feeds(limit=500)
+        usage_rows = (
+            conn.list_token_usage_rows(since_ts=now - 30 * 86400, limit=20000)
+            if include_usage
+            else []
+        )
+        chat_cursors = conn.list_chat_cursor_stats(limit=500)
+
+        psyche_state = {
+            "mood": conn.get_state("mood"),
+            "energy_reservoirs": conn.get_state("energy_reservoirs"),
+            "chatter_brake": conn.get_state("chatter_brake"),
+        }
+
+        return {
+            "format_version": 2,
+            "bundle_type": "katbot_state_bundle",
+            "exported_at": now,
+            "bot_name": cfg.bot.name,
+            "handoff": {
+                "short_term_memo": handoff.short_term_memo,
+                "mood": handoff.mood,
+                "last_focus_chat_id": handoff.last_focus_chat_id,
+                "last_focus_chat_name": handoff.last_focus_chat_name,
+                "verbatim_tail": handoff.verbatim_tail,
+                "updated_at": handoff.updated_at,
+            },
+            "last_wake": (
+                {
+                    "session_id": last_wake.session_id,
+                    "wake_reason": last_wake.wake_reason,
+                    "wake_summary": last_wake.wake_summary,
+                    "close_reason": last_wake.close_reason,
+                    "steps": last_wake.steps,
+                    "messages_sent": last_wake.messages_sent,
+                    "focus_chat_id": last_wake.focus_chat_id,
+                    "focus_chat_name": last_wake.focus_chat_name,
+                    "next_wake_hint": last_wake.next_wake_hint,
+                    "started_at": last_wake.started_at,
+                    "ended_at": last_wake.ended_at,
+                }
+                if last_wake is not None
+                else None
+            ),
+            "psyche": psyche_state,
+            "roi_stats": roi_stats,
+            "token_feeds": list(reversed(feeds)),
+            "token_usage": usage_rows,
+            "chat_cursors": [
+                {
+                    "chat_id": c["chat_id"],
+                    "chat_type": c["chat_type"],
+                    "name": c["name"],
+                    "status": c["status"],
+                    "last_read_seq": c["last_read_seq"],
+                    "latest_seq": c["latest_seq"],
+                }
+                for c in chat_cursors
+            ],
+            "plans": [
+                {
+                    "content": p.content,
+                    "due_at": p.due_at,
+                    "chat_id": p.chat_id,
+                    "status": p.status,
+                    "created_at": p.created_at,
+                }
+                for p in plans
+            ],
+            "user_profiles": [
+                {
+                    "user_id": pr.user_id,
+                    "canonical_name": pr.canonical_name,
+                    "last_nickname": pr.last_nickname,
+                    "aliases": pr.aliases,
+                    "impression": pr.impression,
+                    "familiarity": pr.familiarity,
+                    "affinity": pr.affinity,
+                    "at_attempt_ts": list(pr.at_attempt_ts),
+                    "at_success_ts": list(pr.at_success_ts),
+                    "updated_at": pr.updated_at,
+                }
+                for pr in profiles
+            ],
+            "memories": [_serialize_memory(item, emb) for item, emb in mem_rows],
+            "config_snapshot": snapshot_config_dict(cfg),
+        }
+    finally:
+        if own_db:
+            conn.close()
+
+
+def export_state_markdown(
+    cfg: KatBotConfig,
+    *,
+    include_inactive: bool = False,
+    db: KatBotDB | None = None,
+) -> str:
+    """将全量状态与记忆导出为人类可读 Markdown 报告。"""
+    bundle = export_state_bundle_dict(
+        cfg, include_inactive=include_inactive, include_usage=False, db=db
+    )
+    now = float(bundle["exported_at"])
+    ho = bundle["handoff"]
+    lw = bundle.get("last_wake")
+    psy = bundle.get("psyche") or {}
+    plans = bundle.get("plans") or []
+    memories = bundle.get("memories") or []
+    profiles = bundle.get("user_profiles") or []
+    roi_stats = bundle.get("roi_stats") or []
+
+    lines = [
+        f"# KatBot 全量记忆与状态导出 ({datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')})",
+        "",
+        "## 一、短期交接与上次唤醒（Handoff & LastWake）",
+        f"- 心情标签：{ho['mood']}",
+        f"- 交接备忘：{ho['short_term_memo'] or '(空)'}",
+        f"- 最后聚焦会话：{ho['last_focus_chat_name'] or ho['last_focus_chat_id'] or '(无)'}",
+    ]
+    if lw:
+        lines.append(
+            f"- 上次唤醒：{lw['wake_reason']} / steps={lw['steps']} / "
+            f"sent={lw['messages_sent']} / close={lw['close_reason']}"
+        )
+    if ho.get("verbatim_tail"):
+        lines.append("- 最后原话尾巴：")
+        for t in ho["verbatim_tail"]:
+            lines.append(f"  - `{t.get('sender', '?')}`: {t.get('content', '')}")
+
+    lines.append("")
+    lines.append("## 二、拟人身心状态与 ROI（Psyche & ROI）")
+    mood_d = psy.get("mood") or {}
+    res_d = psy.get("energy_reservoirs") or {}
+    lines.append(f"- 连续心情条：{mood_d.get('score', 50.0)}/100 (last_vibe={mood_d.get('last_vibe', 'neutral')})")
+    if res_d:
+        lines.append(
+            f"- 四池 ODE 余额 ({res_d.get('month_key', '-')})："
+            f"时={res_d.get('hour_rem', 0):,.0f} / 日={res_d.get('day_rem', 0):,.0f} / "
+            f"周={res_d.get('week_rem', 0):,.0f} / 月={res_d.get('month_rem', 0):,.0f}"
+        )
+    lines.append(f"- ROI 统计实体数：{len(roi_stats)} 个")
+
+    lines.append("")
+    lines.append(f"## 三、计划栈（共 {len(plans)} 条）")
+    if plans:
+        for idx, p in enumerate(plans, 1):
+            lines.append(f"- #{idx} [{p['status']}] {p['content']}")
+    else:
+        lines.append("- (无)")
+
+    lines.append("")
+    lines.append(f"## 四、长期记忆（共 {len(memories)} 条）")
+    if memories:
+        for m in memories:
+            rel = format_relative_time(float(m["created_at"]), now)
+            emb_tag = "VEC" if m.get("embedding_b64") else "FTS"
+            lines.append(
+                f"- #{m['id']} [{m['status']}/{m['scope_type']}:{m['scope_id']}/{m['category']}/{emb_tag}] "
+                f"(imp={m['importance']:.2f}, conf={m['confidence']:.2f}, hits={m['access_count']}, {rel}) "
+                f"{m['content']}"
+            )
+    else:
+        lines.append("- (无)")
+
+    lines.append("")
+    lines.append(f"## 五、群成员印象档案（共 {len(profiles)} 人）")
+    if profiles:
+        for pr in profiles:
+            cname = pr.get("canonical_name") or pr.get("last_nickname") or pr["user_id"]
+            last_nick = pr.get("last_nickname") or ""
+            nick_note = f" / 现名:`{last_nick}`" if last_nick and last_nick != cname else ""
+            lines.append(
+                f"- `{cname}`{nick_note} (QQ:{pr['user_id']}) [{pr['familiarity']} | 好感 {pr['affinity']:+.2f}] "
+                f"{pr.get('impression') or '(暂无印象)'}"
+            )
+    else:
+        lines.append("- (无)")
+    return "\n".join(lines) + "\n"
+
+
 def export_memory_data(
     cfg: KatBotConfig,
     output_path: str | Path,
     *,
     fmt: str = "json",
     include_inactive: bool = False,
+    include_usage: bool = True,
 ) -> dict[str, int]:
-    """将长期记忆、待办计划、人物档案、短期交接与上次唤醒记录导出为 JSON（含向量）或 Markdown。"""
-    db = KatBotDB(cfg.db_path)
-    try:
-        status_filter = "all" if include_inactive else "active"
-        mem_rows = db.list_memories_with_embeddings(status=status_filter, limit=10000)
-        plans = db.list_all_plans(limit=1000) if include_inactive else db.list_pending_plans(limit=1000)
-        profiles = db.list_user_profiles(limit=1000)
-        handoff = db.load_handoff()
-        last_wake = db.load_last_wake()
+    """将全量记忆与状态导出为无损 JSON（v2，含向量/身心/四池/ROI/投喂/档案）或 Markdown。"""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if fmt.lower() == "md":
+        bundle = export_state_bundle_dict(
+            cfg, include_inactive=include_inactive, include_usage=False
+        )
+        out.write_text(
+            export_state_markdown(cfg, include_inactive=include_inactive),
+            encoding="utf-8",
+        )
+        return {
+            "memories": len(bundle["memories"]),
+            "plans": len(bundle["plans"]),
+            "profiles": len(bundle["user_profiles"]),
+            "roi_stats": len(bundle["roi_stats"]),
+            "feeds": len(bundle["token_feeds"]),
+            "usage": 0,
+        }
 
-        out = Path(output_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        now = time.time()
-
-        if fmt.lower() == "md":
-            lines = [
-                f"# KatBot 状态与记忆导出 ({datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')})",
-                "",
-                "## 一、短期交接与上次唤醒（Handoff & LastWake）",
-                f"- 心情：{handoff.mood}",
-                f"- 交接备忘：{handoff.short_term_memo or '(空)'}",
-                f"- 最后聚焦会话：{handoff.last_focus_chat_name or handoff.last_focus_chat_id or '(无)'}",
-            ]
-            if last_wake is not None:
-                lines.append(
-                    f"- 上次唤醒：{last_wake.wake_reason} / steps={last_wake.steps} / "
-                    f"sent={last_wake.messages_sent} / close={last_wake.close_reason}"
-                )
-            if handoff.verbatim_tail:
-                lines.append("- 最后原话尾巴：")
-                for t in handoff.verbatim_tail:
-                    lines.append(f"  - `{t.get('sender', '?')}`: {t.get('content', '')}")
-            lines.append("")
-            lines.append(f"## 二、计划栈（共 {len(plans)} 条）")
-            if plans:
-                for p in plans:
-                    lines.append(f"- #{p.id} [{p.status}] {p.content}")
-            else:
-                lines.append("- (无)")
-            lines.append("")
-            lines.append(f"## 三、长期记忆（共 {len(mem_rows)} 条）")
-            if mem_rows:
-                for item, emb in mem_rows:
-                    rel = format_relative_time(item.created_at, now)
-                    emb_tag = "VEC" if emb else "FTS"
-                    lines.append(
-                        f"- #{item.id} [{item.status}/{item.scope_type}:{item.scope_id}/{item.category}/{emb_tag}] "
-                        f"(imp={item.importance:.2f}, conf={item.confidence:.2f}, hits={item.access_count}, {rel}) "
-                        f"{item.content}"
-                    )
-            else:
-                lines.append("- (无)")
-            lines.append("")
-            lines.append(f"## 四、群成员印象档案（共 {len(profiles)} 人）")
-            if profiles:
-                for pr in profiles:
-                    cname = pr.canonical_name or pr.last_nickname or pr.user_id
-                    nick_note = (
-                        f" / 现名:`{pr.last_nickname}`"
-                        if pr.last_nickname and pr.last_nickname != cname
-                        else ""
-                    )
-                    lines.append(
-                        f"- `{cname}`{nick_note} (QQ:{pr.user_id}) [{pr.familiarity} | 好感 {pr.affinity:+.2f}] "
-                        f"{pr.impression or '(暂无印象)'}"
-                    )
-            else:
-                lines.append("- (无)")
-            out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        else:
-            payload = {
-                "format_version": 1,
-                "exported_at": now,
-                "bot_name": cfg.bot.name,
-                "handoff": {
-                    "short_term_memo": handoff.short_term_memo,
-                    "mood": handoff.mood,
-                    "last_focus_chat_id": handoff.last_focus_chat_id,
-                    "last_focus_chat_name": handoff.last_focus_chat_name,
-                    "verbatim_tail": handoff.verbatim_tail,
-                    "updated_at": handoff.updated_at,
-                },
-                "last_wake": (
-                    {
-                        "session_id": last_wake.session_id,
-                        "wake_reason": last_wake.wake_reason,
-                        "wake_summary": last_wake.wake_summary,
-                        "close_reason": last_wake.close_reason,
-                        "steps": last_wake.steps,
-                        "messages_sent": last_wake.messages_sent,
-                        "focus_chat_id": last_wake.focus_chat_id,
-                        "focus_chat_name": last_wake.focus_chat_name,
-                        "next_wake_hint": last_wake.next_wake_hint,
-                        "started_at": last_wake.started_at,
-                        "ended_at": last_wake.ended_at,
-                    }
-                    if last_wake is not None
-                    else None
-                ),
-                "plans": [
-                    {
-                        "content": p.content,
-                        "due_at": p.due_at,
-                        "chat_id": p.chat_id,
-                        "status": p.status,
-                        "created_at": p.created_at,
-                    }
-                    for p in plans
-                ],
-                "user_profiles": [
-                    {
-                        "user_id": pr.user_id,
-                        "canonical_name": pr.canonical_name,
-                        "last_nickname": pr.last_nickname,
-                        "aliases": pr.aliases,
-                        "impression": pr.impression,
-                        "familiarity": pr.familiarity,
-                        "affinity": pr.affinity,
-                        "updated_at": pr.updated_at,
-                    }
-                    for pr in profiles
-                ],
-                "memories": [_serialize_memory(item, emb) for item, emb in mem_rows],
-            }
-            out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        return {"memories": len(mem_rows), "plans": len(plans), "profiles": len(profiles)}
-    finally:
-        db.close()
+    bundle = export_state_bundle_dict(
+        cfg, include_inactive=include_inactive, include_usage=include_usage
+    )
+    out.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "memories": len(bundle["memories"]),
+        "plans": len(bundle["plans"]),
+        "profiles": len(bundle["user_profiles"]),
+        "roi_stats": len(bundle["roi_stats"]),
+        "feeds": len(bundle["token_feeds"]),
+        "usage": len(bundle["token_usage"]),
+    }
 
 
-async def import_memory_data(
+async def import_state_bundle_dict(
     cfg: KatBotConfig,
-    input_path: str | Path,
+    data: dict[str, Any],
     *,
     replace: bool = False,
     reembed: bool = False,
     include_plans: bool = True,
     include_handoff: bool = True,
+    include_psyche: bool = True,
+    include_roi: bool = True,
+    include_feeds: bool = True,
+    include_usage: bool = False,
+    db: KatBotDB | None = None,
+    app_state: Any = None,
 ) -> dict[str, int]:
-    """从 JSON 备份导入长期记忆、计划栈、人物档案与交接状态。"""
-    src = Path(input_path)
-    if not src.is_file():
-        raise FileNotFoundError(f"导入文件不存在: {src}")
-    data = json.loads(src.read_text(encoding="utf-8"))
+    """从 JSON 字典导入全量记忆与状态（同时兼容 v1 旧备份与 v2 全量状态包，CLI 与 WebUI 共用）。"""
+    if not isinstance(data, dict):
+        raise ValueError("导入的 JSON 顶层必须是对象")
 
-    db = KatBotDB(cfg.db_path)
+    own_db = db is None
+    conn = db if db is not None else KatBotDB(cfg.db_path)
     llm = OpenAICompatibleLLMClient(cfg.llm) if reembed else None
     try:
         if replace:
-            db.clear_memories()
-            db.clear_user_profiles()
+            conn.clear_memories()
+            conn.clear_user_profiles()
             if include_plans:
-                db.clear_plans()
+                conn.clear_plans()
             if include_handoff:
-                db.clear_handoff()
+                conn.clear_handoff()
+            if include_psyche:
+                for k in ("mood", "energy_reservoirs", "chatter_brake"):
+                    conn.delete_state(k)
+            if include_roi:
+                conn.clear_roi_stats()
+            if include_feeds:
+                conn.clear_token_feeds()
+            if include_usage:
+                conn.clear_token_usage()
 
         mem_list = data.get("memories") or []
         vectors: list[list[float]] | None = None
@@ -261,7 +385,7 @@ async def import_memory_data(
                 emb_blob = pack_embedding(vectors[idx])
             elif m.get("embedding_b64"):
                 emb_blob = base64.b64decode(m["embedding_b64"])
-            db.add_memory_raw(item, embedding_blob=emb_blob)
+            conn.add_memory_raw(item, embedding_blob=emb_blob)
             imported_mems += 1
 
         imported_plans = 0
@@ -270,21 +394,21 @@ async def import_memory_data(
                 p_content = str(p.get("content") or "").strip()
                 if not p_content:
                     continue
-                created = db.add_plan(
+                created = conn.add_plan(
                     p_content,
                     due_at=float(p["due_at"]) if p.get("due_at") is not None else None,
                     chat_id=p.get("chat_id"),
                 )
                 status = str(p.get("status") or "pending")
                 if status != "pending":
-                    db.update_plan_status(created.id, status)
+                    conn.update_plan_status(created.id, status)
                 imported_plans += 1
 
         imported_handoff = 0
         if include_handoff and isinstance(data.get("handoff"), dict):
             h = data["handoff"]
             if h.get("short_term_memo") or h.get("verbatim_tail"):
-                db.save_handoff(
+                conn.save_handoff(
                     HandoffState(
                         short_term_memo=str(h.get("short_term_memo") or ""),
                         mood=str(h.get("mood") or "平静"),
@@ -297,7 +421,7 @@ async def import_memory_data(
                 imported_handoff = 1
         if include_handoff and isinstance(data.get("last_wake"), dict):
             lw = data["last_wake"]
-            db.save_last_wake(
+            conn.save_last_wake(
                 LastWakeRecord(
                     session_id=str(lw.get("session_id") or ""),
                     wake_reason=str(lw.get("wake_reason") or ""),
@@ -321,12 +445,12 @@ async def import_memory_data(
             raw_canonical = str(pr.get("canonical_name") or "").strip()
             last_nick = str(pr.get("last_nickname") or uid)
             aliases = list(pr.get("aliases") or [])
-            canonical = db.allocate_unique_canonical_name(
+            canonical = conn.allocate_unique_canonical_name(
                 [raw_canonical, last_nick, *aliases],
                 uid,
                 exclude_user_id=uid,
             )
-            db.upsert_user_profile(
+            conn.upsert_user_profile(
                 UserProfile(
                     user_id=uid,
                     canonical_name=canonical,
@@ -335,21 +459,106 @@ async def import_memory_data(
                     impression=str(pr.get("impression") or ""),
                     familiarity=str(pr.get("familiarity") or "陌生"),
                     affinity=float(pr.get("affinity", 0.0)),
+                    at_attempt_ts=[float(x) for x in (pr.get("at_attempt_ts") or [])],
+                    at_success_ts=[float(x) for x in (pr.get("at_success_ts") or [])],
                     updated_at=float(pr.get("updated_at", now)),
                 )
             )
             imported_profiles += 1
+
+        imported_psyche = 0
+        if include_psyche and isinstance(data.get("psyche"), dict):
+            psy = data["psyche"]
+            for state_key in ("mood", "energy_reservoirs", "chatter_brake"):
+                val = psy.get(state_key)
+                if isinstance(val, dict):
+                    conn.set_state(state_key, val)
+                    imported_psyche += 1
+
+        imported_roi = 0
+        if include_roi and isinstance(data.get("roi_stats"), list):
+            for rs in data["roi_stats"]:
+                if isinstance(rs, dict) and rs.get("entity_key"):
+                    conn.upsert_roi_stat(rs)
+                    imported_roi += 1
+
+        imported_feeds = 0
+        if include_feeds and isinstance(data.get("token_feeds"), list):
+            for rec in data["token_feeds"]:
+                if isinstance(rec, dict) and int(rec.get("amount") or 0) > 0:
+                    conn.insert_token_feed_raw(rec)
+                    imported_feeds += 1
+
+        imported_usage = 0
+        if include_usage and isinstance(data.get("token_usage"), list):
+            for u in data["token_usage"]:
+                if isinstance(u, dict) and float(u.get("effective_tokens") or 0.0) > 0:
+                    conn.record_token_usage(
+                        ts=float(u.get("ts") or now),
+                        day_key=str(u.get("day_key") or ""),
+                        role=str(u.get("role") or "main"),
+                        model=str(u.get("model") or ""),
+                        prompt_tokens=int(u.get("prompt_tokens") or 0),
+                        cached_tokens=int(u.get("cached_tokens") or 0),
+                        completion_tokens=int(u.get("completion_tokens") or 0),
+                        reasoning_tokens=int(u.get("reasoning_tokens") or 0),
+                        effective_tokens=float(u.get("effective_tokens") or 0.0),
+                    )
+                    imported_usage += 1
+
+        if app_state is not None:
+            try:
+                app_state.psyche.energy_engine._load_chatter()
+            except Exception:
+                pass
 
         return {
             "memories": imported_mems,
             "plans": imported_plans,
             "handoff": imported_handoff,
             "profiles": imported_profiles,
+            "psyche": imported_psyche,
+            "roi_stats": imported_roi,
+            "feeds": imported_feeds,
+            "usage": imported_usage,
         }
     finally:
         if llm is not None:
             await llm.close()
-        db.close()
+        if own_db:
+            conn.close()
+
+
+async def import_memory_data(
+    cfg: KatBotConfig,
+    input_path: str | Path,
+    *,
+    replace: bool = False,
+    reembed: bool = False,
+    include_plans: bool = True,
+    include_handoff: bool = True,
+    include_psyche: bool = True,
+    include_roi: bool = True,
+    include_feeds: bool = True,
+    include_usage: bool = False,
+) -> dict[str, int]:
+    """从 JSON 备份文件导入全量记忆与状态（兼容 v1 与 v2 格式）。"""
+    src = Path(input_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"导入文件不存在: {src}")
+    data = json.loads(src.read_text(encoding="utf-8"))
+    return await import_state_bundle_dict(
+        cfg,
+        data,
+        replace=replace,
+        reembed=reembed,
+        include_plans=include_plans,
+        include_handoff=include_handoff,
+        include_psyche=include_psyche,
+        include_roi=include_roi,
+        include_feeds=include_feeds,
+        include_usage=include_usage,
+    )
 
 
 def clear_memory_data(cfg: KatBotConfig, *, scope: str = "memory_all") -> dict[str, int]:
@@ -415,10 +624,12 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
             cfg,
             args.output,
             fmt=fmt,
-            include_inactive=args.include_inactive,
+            include_inactive=getattr(args, "include_inactive", False),
+            include_usage=not getattr(args, "no_usage", False),
         )
         print(
-            f"导出完成 -> {args.output}（格式={fmt}，记忆 {res['memories']} 条，计划 {res['plans']} 条）"
+            f"导出完成 -> {args.output}（格式={fmt}，记忆 {res['memories']} 条，档案 {res['profiles']} 人，"
+            f"计划 {res['plans']} 条，ROI {res['roi_stats']} 条，投喂 {res['feeds']} 条，用量 {res['usage']} 条）"
         )
         return 0
 
@@ -429,13 +640,18 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
                 args.input,
                 replace=args.replace,
                 reembed=args.reembed,
-                include_plans=not args.no_plans,
-                include_handoff=not args.no_handoff,
+                include_plans=not getattr(args, "no_plans", False),
+                include_handoff=not getattr(args, "no_handoff", False),
+                include_psyche=not getattr(args, "no_psyche", False),
+                include_roi=not getattr(args, "no_roi", False),
+                include_feeds=not getattr(args, "no_feeds", False),
+                include_usage=getattr(args, "include_usage", False),
             )
         )
         print(
-            f"导入完成 <- {args.input}（记忆 {res['memories']} 条，计划 {res['plans']} 条，"
-            f"交接={'已更新' if res['handoff'] else '跳过'}）"
+            f"导入完成 <- {args.input}（记忆 {res['memories']} 条，档案 {res['profiles']} 人，"
+            f"计划 {res['plans']} 条，身心 {res['psyche']} 项，ROI {res['roi_stats']} 条，"
+            f"投喂 {res['feeds']} 条，交接={'已更新' if res['handoff'] else '跳过'}）"
         )
         return 0
 
@@ -478,4 +694,98 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
         return 0
 
     print("请指定 memory 子命令：list / profiles / export / import / clear（加 -h 查看参数）")
+    return 1
+
+
+def run_config_cli(cfg: KatBotConfig, args: Any) -> int:
+    """执行 `katbot config <list|apply|export|import>` 子命令（与 WebUI 配置包完全同源）。"""
+    from ..config_packs import ConfigPackManager
+
+    mgr = ConfigPackManager(cfg)
+    action = getattr(args, "cfg_action", None)
+
+    if action == "list":
+        packs = mgr.list_packs()
+        print(
+            f"配置包目录: {mgr.configs_dir} | 当前激活包: {cfg.config_pack or '(未绑定/自定义)'} | "
+            f"运行期覆写: {mgr.runtime_override_path}"
+        )
+        if not packs:
+            print("(暂无配置包)")
+            return 0
+        for p in packs:
+            mark = "* " if p["is_active"] else "  "
+            chain = " -> ".join(p["chain"])
+            print(f"{mark}{p['name']} [{chain}] {p['description']}")
+        return 0
+
+    if action == "apply":
+        try:
+            res = mgr.apply_pack(args.pack, persist=True)
+        except Exception as exc:
+            print(f"应用配置包失败: {exc}")
+            return 1
+        print(
+            f"已应用配置包 {res['pack']}（继承链: {' -> '.join(res['chain'])}）并持久化至 {res['persisted_to']}\n"
+            f"- 生效模块: {', '.join(res['applied_sections'])}"
+        )
+        for n in res.get("notices") or []:
+            print(f"- 提示: {n}")
+        for w in res.get("budget_warnings") or []:
+            print(f"- 预算告警: {w}")
+        return 0
+
+    if action == "export":
+        fmt = args.format
+        if not fmt:
+            fmt = "json" if str(args.output).lower().endswith(".json") else "toml"
+        try:
+            text, _ = mgr.export_pack_text(
+                fmt=fmt,
+                pack_name=args.pack or None,
+                name=args.name or "",
+                description=args.desc or "",
+            )
+        except Exception as exc:
+            print(f"导出配置包失败: {exc}")
+            return 1
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"配置包导出完成 -> {out}（格式={fmt}，零密钥脱敏，可直接分享或通过 WebUI/CLI 导入）")
+        return 0
+
+    if action == "import":
+        src = Path(args.input)
+        if not src.is_file():
+            print(f"配置文件不存在: {src}")
+            return 1
+        fmt = args.format
+        if not fmt:
+            fmt = "json" if src.suffix.lower() == ".json" else "toml"
+        try:
+            res = mgr.import_pack_text(
+                src.read_text(encoding="utf-8"),
+                fmt=fmt,
+                save_as=args.save_pack or "",
+                apply_now=args.apply or (not args.save_pack),
+            )
+        except Exception as exc:
+            print(f"导入配置包失败: {exc}")
+            return 1
+        print(
+            f"配置包导入成功 <- {src}（格式={res['format']}，包含模块: {', '.join(res['sections'])}）"
+        )
+        if res.get("saved_pack"):
+            print(f"- 已存入配置包库: {res['saved_pack']} ({res['saved_path']})")
+        if res.get("applied"):
+            ar = res["apply_result"] or {}
+            print(f"- 已写入运行期配置: {ar.get('persisted_to', '')}（服务重启后持久生效）")
+            for n in ar.get("notices") or []:
+                print(f"- 提示: {n}")
+            for w in ar.get("budget_warnings") or []:
+                print(f"- 预算告警: {w}")
+        return 0
+
+    print("请指定 config 子命令：list / apply / export / import（加 -h 查看参数）")
     return 1

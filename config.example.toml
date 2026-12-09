@@ -1,6 +1,9 @@
 # KatBot 配置文件模板（复制为 config.toml 后修改）
 data_dir = "data"
 skills_dir = "skills"
+# 可分享配置包目录（类似 prompts/，仅包含非密钥配置）与可选默认激活配置包（如 "Default" / "EcoSaver"）
+configs_dir = "configs"
+config_pack = ""
 log_level = "INFO"
 
 [bot]

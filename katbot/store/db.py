@@ -1788,3 +1788,67 @@ class KatBotDB:
             }
             for r in rows
         ]
+
+    def delete_state(self, key: str) -> None:
+        self._conn.execute("DELETE FROM runtime_state WHERE key = ?", (key,))
+        self._conn.commit()
+
+    def clear_roi_stats(self) -> int:
+        cur = self._conn.execute("DELETE FROM roi_stats")
+        self._conn.commit()
+        return cur.rowcount or 0
+
+    def clear_token_feeds(self) -> int:
+        cur = self._conn.execute("DELETE FROM token_feeds")
+        self._conn.commit()
+        return cur.rowcount or 0
+
+    def clear_token_usage(self) -> int:
+        cur = self._conn.execute("DELETE FROM token_usage")
+        self._conn.commit()
+        return cur.rowcount or 0
+
+    def list_token_usage_rows(self, *, since_ts: float = 0.0, limit: int = 20000) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT ts, day_key, role, model, prompt_tokens, cached_tokens,
+                   completion_tokens, reasoning_tokens, effective_tokens
+            FROM token_usage
+            WHERE ts >= ?
+            ORDER BY ts ASC
+            LIMIT ?
+            """,
+            (float(since_ts), int(limit)),
+        ).fetchall()
+        return [
+            {
+                "ts": float(r["ts"]),
+                "day_key": str(r["day_key"]),
+                "role": str(r["role"]),
+                "model": str(r["model"]),
+                "prompt_tokens": int(r["prompt_tokens"]),
+                "cached_tokens": int(r["cached_tokens"]),
+                "completion_tokens": int(r["completion_tokens"]),
+                "reasoning_tokens": int(r["reasoning_tokens"]),
+                "effective_tokens": float(r["effective_tokens"]),
+            }
+            for r in rows
+        ]
+
+    def insert_token_feed_raw(self, rec: dict[str, Any]) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO token_feeds(day_key, amount, mood_bonus, note, source, consumed_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(rec.get("day_key") or ""),
+                int(rec.get("amount") or 0),
+                float(rec.get("mood_bonus") or 0.0),
+                str(rec.get("note") or ""),
+                str(rec.get("source") or "import"),
+                float(rec["consumed_at"]) if rec.get("consumed_at") is not None else None,
+                float(rec.get("created_at") or time.time()),
+            ),
+        )
+        self._conn.commit()
