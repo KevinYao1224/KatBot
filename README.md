@@ -52,7 +52,27 @@ python -m katbot.main --sim --config config.toml --real-llm
    python -m katbot.main -c config.toml
    ```
 
-### 3. 运行自动化测试
+### 3. 记忆管理命令（查看 / 导出 / 导入 / 清空）
+
+- `list` 与 `export` 基于 SQLite WAL 并发读，**服务运行中可直接执行，无需停服**；
+- `clear` 与 `import --replace` **建议先停止服务**，避免运行中 Session 结束时把旧交接或后台巩固结果回写进来。
+
+```bash
+# 查看当前长期记忆与衰减留存分值
+python -m katbot.main memory list -c config.toml
+
+# 导出为无损 JSON（含 float32 向量）或可读 Markdown
+python -m katbot.main memory export -c config.toml -o backup.json
+python -m katbot.main memory export -c config.toml -o backup.md
+
+# 从 JSON 导入（默认增量合并；--replace 覆盖导入；--reembed 用当前 Embedding API 重算向量）
+python -m katbot.main memory import -c config.toml backup.json --replace
+
+# 按范围清空（不加 --yes 仅预览数量；scope 支持 ltm / handoff / plans / memory_all / all）
+python -m katbot.main memory clear -c config.toml --scope memory_all --yes
+```
+
+### 4. 运行自动化测试
 
 ```bash
 python -m unittest discover -s tests -v

@@ -602,6 +602,118 @@ class KatBotDB:
         ).fetchall()
         return [self._row_to_memory(r) for r in rows]
 
+    def list_memories_with_embeddings(
+        self,
+        *,
+        status: str = "active",
+        limit: int = 5000,
+    ) -> list[tuple[MemoryItem, bytes | None]]:
+        """按状态列出记忆及其原始 float32 embedding 字节（供 CLI 查看与无损导出）。"""
+        if status == "all":
+            rows = self._conn.execute(
+                "SELECT * FROM memories ORDER BY id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM memories WHERE status = ? ORDER BY id ASC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+        return [
+            (self._row_to_memory(r), bytes(r["embedding"]) if r["embedding"] is not None else None)
+            for r in rows
+        ]
+
+    def add_memory_raw(self, item: MemoryItem, *, embedding_blob: bytes | None = None) -> MemoryItem:
+        """直接插入一条记忆及可选原始 float32 字节（用于 JSON 无损导入）。"""
+        tokens = tokenize_for_fts(f"{item.content} {item.keywords}")
+        cur = self._conn.execute(
+            """
+            INSERT INTO memories(
+                scope_type, scope_id, category, content, keywords, search_tokens,
+                embedding, importance, confidence, access_count, created_at,
+                last_accessed_at, expires_at, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item.scope_type,
+                item.scope_id,
+                item.category,
+                item.content,
+                item.keywords,
+                tokens,
+                embedding_blob,
+                item.importance,
+                item.confidence,
+                item.access_count,
+                item.created_at,
+                item.last_accessed_at,
+                item.expires_at,
+                item.status,
+            ),
+        )
+        item.id = int(cur.lastrowid)
+        self._conn.commit()
+        return item
+
+    def list_all_plans(self, limit: int = 500) -> list[PlanItem]:
+        rows = self._conn.execute(
+            "SELECT * FROM plans ORDER BY id ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            PlanItem(
+                id=int(r["id"]),
+                content=r["content"],
+                due_at=float(r["due_at"]) if r["due_at"] is not None else None,
+                chat_id=r["chat_id"],
+                status=r["status"],
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_table_counts(self) -> dict[str, int]:
+        """返回核心数据表的当前记录数，便于清空前预览确认。"""
+        counts: dict[str, int] = {}
+        for tbl in ("memories", "plans", "messages", "chats", "skim_cache"):
+            row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+            counts[tbl] = int(row["cnt"]) if row else 0
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM runtime_state WHERE key = 'handoff'"
+        ).fetchone()
+        counts["handoff"] = int(row["cnt"]) if row else 0
+        return counts
+
+    def clear_memories(self) -> int:
+        cnt = self.get_table_counts()["memories"]
+        self._conn.execute("DELETE FROM memories")
+        # 重建 FTS5 索引确保彻底干净
+        self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+        self._conn.commit()
+        return cnt
+
+    def clear_plans(self) -> int:
+        cnt = self.get_table_counts()["plans"]
+        self._conn.execute("DELETE FROM plans")
+        self._conn.commit()
+        return cnt
+
+    def clear_handoff(self) -> int:
+        cnt = self.get_table_counts()["handoff"]
+        self._conn.execute("DELETE FROM runtime_state WHERE key = 'handoff'")
+        self._conn.commit()
+        return cnt
+
+    def clear_messages_and_chats(self) -> int:
+        cnt = self.get_table_counts()["messages"]
+        self._conn.execute("DELETE FROM messages")
+        self._conn.execute("DELETE FROM chat_cursors")
+        self._conn.execute("DELETE FROM chats")
+        self._conn.execute("DELETE FROM skim_cache")
+        self._conn.commit()
+        return cnt
+
     def search_memories_fts(
         self,
         query: str,

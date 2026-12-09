@@ -713,6 +713,78 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_memory_cli_export_clear_and_import_roundtrip(self) -> None:
+        """验证记忆管理 CLI：无损 JSON 导出(含向量)、Markdown 导出、按 scope 细粒度清空与重新导入。"""
+        from katbot.memory.cli import clear_memory_data, export_memory_data, import_memory_data
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        llm = MockLLMClient(embed_fn=lambda texts: [[0.6, 0.8, 0.0] for _ in texts])
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            await transport.inject_message(
+                chat_id="group:7007",
+                chat_name="备份测试群",
+                sender_id="u1",
+                sender_name="阿明",
+                content="留存一条原始聊天记录",
+            )
+            await app.memory.anote_impression(
+                content="阿明爱喝冰美式",
+                scope_type="user",
+                scope_id="u1",
+                keywords="冰美式 咖啡",
+                importance=0.85,
+            )
+            app.db.add_plan("晚上看看群里动静")
+            app.memory.build_and_save_handoff(
+                short_term_memo="刚记下阿明喝冰美式", mood="清醒", last_focus_chat_id="group:7007"
+            )
+        finally:
+            await app.stop()
+
+        json_backup = self._tmp_dir / "mem_backup.json"
+        md_backup = self._tmp_dir / "mem_backup.md"
+
+        # 1. 导出 JSON 与 Markdown
+        exp_json = export_memory_data(cfg, json_backup, fmt="json")
+        self.assertEqual(exp_json["memories"], 1)
+        self.assertEqual(exp_json["plans"], 1)
+        export_memory_data(cfg, md_backup, fmt="md")
+        self.assertIn("阿明爱喝冰美式", md_backup.read_text(encoding="utf-8"))
+
+        # 2. 按 memory_all 清空：长期记忆、计划、交接全清，但原始消息流保留！
+        removed = clear_memory_data(cfg, scope="memory_all")
+        self.assertEqual(removed["memories"], 1)
+        self.assertEqual(removed["plans"], 1)
+        self.assertEqual(removed["handoff"], 1)
+
+        from katbot.store.db import KatBotDB
+
+        db_check = KatBotDB(cfg.db_path)
+        try:
+            counts = db_check.get_table_counts()
+            self.assertEqual(counts["memories"], 0)
+            self.assertEqual(counts["messages"], 1)  # 原始消息流未被误删
+        finally:
+            db_check.close()
+
+        # 3. 从 JSON 导入恢复（含 float32 向量无损恢复）
+        imp = await import_memory_data(cfg, json_backup, replace=False)
+        self.assertEqual(imp["memories"], 1)
+        self.assertEqual(imp["plans"], 1)
+        self.assertEqual(imp["handoff"], 1)
+
+        db_after = KatBotDB(cfg.db_path)
+        try:
+            embs = db_after.list_active_memory_embeddings()
+            self.assertEqual(len(embs), 1)
+            self.assertIn("冰美式", embs[0][0].content)
+            self.assertEqual(db_after.load_handoff().short_term_memo, "刚记下阿明喝冰美式")
+        finally:
+            db_after.close()
+
 
 if __name__ == "__main__":
     unittest.main()
