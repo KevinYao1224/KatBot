@@ -1,12 +1,14 @@
-# KatBot
+# KatBot `v1.0.0`
 
 一个独立、极简、拟人化、非工具向的实验性 QQ 机器人运行时（Python `asyncio` + 单文件 SQLite WAL）。
 
 KatBot 不采用“收到一条消息就回一条”的传统被动客服管线，而是将底座 I/O 与认知决策解耦为**异步双平面架构**：
-- **Plane 1（世界底座与能力层）**：常驻收发消息、维护本地消息流与游标、长期记忆（FTS5 + 艾宾浩斯衰减 + 随机联想）、渐进式 Skill 系统与源码级 `Capability` 扩展，通过中间 `ToolBroker` 统一暴露为 Tool。
+- **Plane 1（世界底座与能力层）**：常驻收发消息与进退群状态、维护本地消息流与游标、长期记忆（FTS5 + Embedding 混合检索 + 艾宾浩斯衰减 + 随机联想）、包式提示词体系（`Basic` + 扩展包）、渐进式 Skill 系统与源码级 `Capability` 扩展，通过中间 `ToolBroker` 统一暴露为 Tool。
 - **Plane 2（调度与认知会话层）**：由节律状态机（活跃期 / 休息期 / 睡眠期）与异步事件触发器驱动，每次唤醒启动一个独立生命周期的 **Agent Session**，并在单意识锁内运行。
 
-完整架构设计与数据流说明请参阅 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+- **项目意图、核心限制、已完成状态与后续计划（推荐开发者与 AI Agent 优先阅读）**：[`AGENTS.md`](AGENTS.md)
+- **完整架构设计与数据流说明**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **包式提示词扩展说明**：[`prompts/README.md`](prompts/README.md)
 
 ---
 

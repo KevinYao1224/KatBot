@@ -1,7 +1,8 @@
-# KatBot 架构设计文档
+# KatBot 架构设计文档 (`v1.0.0`)
 
 > **项目定位**：一个独立、轻量、拟人化、非工具向的实验性 QQ 机器人运行时（Standalone Cognitive Bot Runtime）。  
-> **核心理念**：不围绕“来一条消息就回一条”的被动客服管线运行，而是模拟真人周期性刷手机、按注意力选会话、渐进翻阅聊天记录、进入连续聊天或直接潜水的**节律驱动 Agent Session 架构**。
+> **核心理念**：以“坦荡知道自己由 LLM 驱动的普通群友机器人”为定位，不围绕“来一条消息就回一条”的被动客服管线运行，而是模拟真人周期性刷手机、按注意力选会话、渐进翻阅聊天记录、进入连续聊天或直接潜水的**节律驱动 Agent Session 架构**。  
+> **快速交接总览**：项目意图、核心硬限制与后续迭代计划请见根目录 [`AGENTS.md`](../AGENTS.md)。
 
 ---
 
@@ -196,7 +197,7 @@ stateDiagram-v2
 
 | 表名 | 用途 | 关键字段 |
 | :--- | :--- | :--- |
-| `chats` | 会话元信息 | `chat_id (PK)`, `chat_type (group/private)`, `name`, `last_active_at` |
+| `chats` | 会话元信息 | `chat_id (PK)`, `chat_type (group/private)`, `name`, `last_active_at`, `status (active/left)` |
 | `messages` | 全量 Append-Only 原始消息流 | `seq (PK AUTOINCREMENT)`, `chat_id`, `platform_msg_id`, `sender_id`, `sender_name`, `is_self`, `content`, `reply_to_seq`, `is_at_bot`, `created_at` |
 | `chat_cursors` | 各会话未读红点游标 | `chat_id (PK)`, `last_read_seq`, `updated_at` |
 | `memories` | 长期记忆条目 | `id (PK)`, `scope_type`, `scope_id`, `category`, `content`, `keywords`, `embedding (BLOB float32)`, `importance`, `confidence`, `access_count`, `created_at`, `last_accessed_at`, `expires_at`, `status (active/invalidated/archived)` |
@@ -263,8 +264,7 @@ KatBot/
 
 ---
 
-## 6. 演进路线建议
+## 6. 版本基线与演进路线
 
-- **v0.1（当前初稿）**：完整跑通双平面异步骨架、SQLite 存储、三层视野分辨率 + Skim Subagent、原文尾巴交接、`listen_chat` 连续专注对话、FTS5 长期记忆 + 随机联想 + 后台巩固、OneBot v11 反向 WS 与 CLI 仿真器。
-- **v0.2（接入真实 QQ 调优）**：在 LuckyLilliaBot 新增一条反向 WS 指向 KatBot 测试端口；基于真实群聊日志微调防抖时长、节律衰减曲线与 Prompt 口语度。
-- **v0.3（能力丰富）**：可选接入轻量远程 Embedding API 做混合检索（FTS5 + Cosine RRF）、接入图片视觉理解/表情包收集 Capability、增加 Web 观测只读面板查看内心 CoT 与记忆演变。
+- **`v1.0.0`（当前已发布基线）**：完成双平面异步架构、SQLite WAL 存储与自动迁移、三层视野分辨率 + Skim Subagent、原文尾巴交接、`listen_chat` 连续专注对话、FTS5 + 远程 Embedding（RRF 混合召回与静默降级）+ 艾宾浩斯衰减 + 随机联想 + 所见即所记后台巩固、包式提示词（`Basic` + 扩展包自动回退）、自我认知 `self_architecture` Skill、开发者身份标注与私聊必回、进退群感知 + 启动群列表同步 + `list_chats`、记忆管理 CLI（`list/export/import/clear`）、OneBot v11 反向 WS 与 CLI 仿真器（12 项端到端测试通过并完成真实 QQ 联调）。
+- **后续迭代计划（`v1.1+`）**：详见根目录 [`AGENTS.md`](../AGENTS.md) 第 4 节（含后台巩固蓄水门槛、Token 用量账本、Core Tool Schema 精简、两阶段精确记忆巩固、QQ 表情映射与按需看图、结构化 Trace 观测台与回放基准）。
