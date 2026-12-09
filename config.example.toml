@@ -135,9 +135,24 @@ tired_threshold = 0.15
 # 极简 15 分钟防刷屏刹车（与 Token 精力正交，仅限短时发言密度）
 chatter_soft_msgs_15m = 6
 chatter_hard_msgs_15m = 10
-# 心情条基线与自然回归半衰期（小时）
+# 心情条基线、回归半衰期与长期死区负反馈（均值落在 [30, 70] 内零梯度不干涉，超出才动态调节增减增益）
 mood_baseline = 50.0
 mood_half_life_hours = 4.0
+mood_deadband_low = 30.0
+mood_deadband_high = 70.0
+mood_ema_hours = 48.0
+mood_adapt_rate = 0.08
+# 精力消耗节奏死区负反馈（清醒期长期精力均值落在 [0.35, 0.78] 内零梯度不干涉，超出才动态调节节律/互动乘子）
+energy_deadband_low = 0.35
+energy_deadband_high = 0.78
+energy_ema_hours = 24.0
+energy_adapt_rate = 0.06
+# 主动挑起话题（0-Token 非齐次泊松触发，与精力/心情/群点入及@频次/ROI 正相关，软目标约每天 1.5 次）
+proactive_enabled = true
+proactive_target_per_day = 1.5
+proactive_min_cooldown_hours = 3.0
+proactive_quiet_min_minutes = 15.0
+proactive_self_monologue_cooldown_hours = 8.0
 # 预期性价比 ROI 基准单轮能耗与探索加成权重
 roi_base_cost_tokens = 8000.0
 roi_prior_alpha = 1.5
@@ -165,6 +180,8 @@ active_talker_bonus_cap = 1.0
 active_talker_log_weight = 0.35
 # Bot 好感系数 affinity ∈ [-1, 1] 对响应概率的指数修正强度
 affinity_weight = 0.70
+# 普通用户私聊相对群内 @ 的概率门控权重乘子（默认 1.0 表示与群内 @ 相同门控）
+private_at_prob_mult = 1.0
 # open_chat 末尾最多附带几名眼熟群友的极简印象提示
 open_chat_brief_max_people = 4
 

@@ -5,7 +5,7 @@
 name = "EcoSaver"
 description = "极省流低功耗配置包（继承 Default）：月硬性上限 4M、休息间隔更长、更倾向潜水。"
 author = "KatBot"
-version = "1.4.0"
+version = "1.5.0"
 extends = "Default"
 tags = ["eco", "low-cost", "quiet"]
 
@@ -14,6 +14,7 @@ hourly_effective_budget = 60000
 daily_effective_budget = 250000
 weekly_effective_budget = 1200000
 monthly_effective_budget = 4000000
+proactive_target_per_day = 0.8
 consolidation_batch_min_msgs = 16
 
 [rhythm]

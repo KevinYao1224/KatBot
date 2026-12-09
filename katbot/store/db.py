@@ -1471,6 +1471,13 @@ class KatBotDB:
         ).fetchone()
         return float(row["total"]) if row else 0.0
 
+    def get_last_token_usage_ts(self) -> float | None:
+        """返回最近一次真实 Token 消耗记录的时间戳（用于四池 ODE 冷启动精准锚定回充起点）。"""
+        row = self._conn.execute("SELECT MAX(ts) AS max_ts FROM token_usage").fetchone()
+        if not row or row["max_ts"] is None:
+            return None
+        return float(row["max_ts"])
+
     def get_day_token_summary(self, day_key: str) -> dict[str, Any]:
         """汇总指定自然日的 Token 消耗总量、KV Cache 命中率与按角色拆分。"""
         row = self._conn.execute(

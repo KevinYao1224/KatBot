@@ -261,6 +261,39 @@ class KatBotApp:
                     meta={"sender_id": saved.sender_id},
                 )
             )
+        elif saved.chat_type == "private":
+            accepted, ev = self.state.roll_at_acceptance(
+                saved.sender_id, now=saved.created_at, is_private=True
+            )
+            if not accepted:
+                logger.info(
+                    "个体私聊概率门控暂缓普通私聊强唤醒（留存未读池）: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f, mult=%.2f)",
+                    speaker_label,
+                    saved.sender_id,
+                    ev.accept_prob * 100,
+                    ev.success_60m,
+                    ev.target_per_hour,
+                    ev.attempts_15m,
+                    ev.affinity,
+                    ev.prob_mult,
+                )
+                return
+
+            submitted = self.scheduler.submit_signal(
+                WakeSignal(
+                    reason=WakeReason.AT_BOT,
+                    priority=50,
+                    chat_id=saved.chat_id,
+                    summary=(
+                        f"{speaker_label} 发来私聊找你"
+                        f"（此人近1小时已成功找你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
+                    ),
+                    interrupt_active=True,
+                    meta={"sender_id": saved.sender_id, "is_private_dm": True},
+                )
+            )
+            if submitted:
+                self.state.record_at_success(saved.sender_id, now=saved.created_at)
         elif saved.is_at_bot:
             if is_admin:
                 e_snap = self.state.psyche.energy_engine.evaluate(saved.created_at)
@@ -284,6 +317,7 @@ class KatBotApp:
                 )
                 if submitted:
                     self.state.record_at_success(saved.sender_id, now=saved.created_at)
+                    self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
                 return
 
             accepted, ev = self.state.roll_at_acceptance(
@@ -317,6 +351,7 @@ class KatBotApp:
             )
             if submitted:
                 self.state.record_at_success(saved.sender_id, now=saved.created_at)
+                self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
 
     async def _handle_groups_sync(self, groups: list[tuple[str, str]]) -> None:
         """启动连上 LLBot 后同步当前在群列表，自动对齐离线期间的进/退群。"""

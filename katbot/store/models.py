@@ -16,6 +16,7 @@ class WakeReason(str, Enum):
     ADMIN_MESSAGE = "admin_message"  # 管理员发来消息
     SPECIAL_PRIVATE = "special_private"  # 特殊关注的私聊用户发消息
     PLAN_DUE = "plan_due"  # 机器人自己设的计划到点
+    PROACTIVE_TOPIC = "proactive_topic"  # 冷场时主动冒泡挑起话题
     CUSTOM_HOOK = "custom_hook"  # 外部或源码扩展自定义触发
 
 

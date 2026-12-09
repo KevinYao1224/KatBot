@@ -5,7 +5,7 @@
 name = "Default"
 description = "KatBot 默认均衡配置包：四池连续 ODE 精力（月硬性 12M）、自主 ACTIVE 连聊与温和防刷屏。"
 author = "KatBot"
-version = "1.4.0"
+version = "1.5.0"
 tags = ["default", "balanced"]
 
 [llm_preset.main]
@@ -44,6 +44,19 @@ chatter_soft_msgs_15m = 6
 chatter_hard_msgs_15m = 10
 mood_baseline = 50.0
 mood_half_life_hours = 4.0
+mood_deadband_low = 30.0
+mood_deadband_high = 70.0
+mood_ema_hours = 48.0
+mood_adapt_rate = 0.08
+energy_deadband_low = 0.35
+energy_deadband_high = 0.78
+energy_ema_hours = 24.0
+energy_adapt_rate = 0.06
+proactive_enabled = true
+proactive_target_per_day = 1.5
+proactive_min_cooldown_hours = 3.0
+proactive_quiet_min_minutes = 15.0
+proactive_self_monologue_cooldown_hours = 8.0
 roi_base_cost_tokens = 8000.0
 roi_prior_alpha = 1.5
 roi_prior_beta = 1.5
@@ -106,6 +119,7 @@ target_at_success_per_hour = 2.0
 active_talker_bonus_cap = 1.0
 active_talker_log_weight = 0.35
 affinity_weight = 0.7
+private_at_prob_mult = 1.0
 open_chat_brief_max_people = 4
 
 [memory]

@@ -37,6 +37,7 @@ from ..store.models import (
 from .long_term import LongTermMemoryState
 from .people import AtGateEvaluation, PeopleStateManager
 from .plans import PlanStateManager
+from .proactive import ProactiveCandidate, ProactiveEvaluation, ProactiveTopicManager
 from .psyche import PsycheSnapshot, PsycheStateManager, RhythmState, local_day_key
 from .roi import ROIEvaluation, ROIStateManager
 from .short_term import ShortTermStateManager
@@ -112,6 +113,7 @@ class BotState:
             db, cfg.rhythm, cfg.energy, cfg.session, homeostasis_cfg=cfg.homeostasis
         )
         self.roi = ROIStateManager(db, cfg.energy)
+        self.proactive = ProactiveTopicManager(db, cfg.energy, cfg.rhythm)
 
         # 将全部 LLM / Embedding 真实 Token 消耗自动记账到 TokenEnergyEngine
         llm.set_on_usage(self._on_llm_usage)
@@ -200,16 +202,22 @@ class BotState:
         self,
         user_id: str,
         now: float | None = None,
+        *,
+        is_private: bool = False,
     ) -> AtGateEvaluation:
-        """统一评估某用户此刻 @Bot 的接受概率（自动融合当前全局 Token 精力与该用户 ROI 性价比）。"""
+        """统一评估某用户此刻 @Bot 或普通私聊的接受概率（融合 Token 精力、用户 ROI、精力死区意愿乘子与私聊权重）。"""
         ts = now if now is not None else time.time()
         e_snap = self.psyche.energy_engine.evaluate(ts)
         roi_ev = self.roi.evaluate(f"user:{user_id}", ts)
+        ea_snap = self.psyche.energy_pace.evaluate(ts)
+        priv_mult = float(self._cfg.profiles.private_at_prob_mult) if is_private else 1.0
+        prob_mult = max(0.0, ea_snap.at_willingness_mult * priv_mult)
         return self.people.evaluate_at_gate(
             user_id,
             ts,
             energy_factor=e_snap.at_energy_multiplier,
             roi_factor=roi_ev.at_roi_mult,
+            prob_mult=prob_mult,
             p_joy=roi_ev.p_joy,
             expected_cost_tokens=roi_ev.expected_cost_tokens,
             roi=roi_ev.roi,
@@ -221,16 +229,21 @@ class BotState:
         *,
         now: float | None = None,
         rng_value: float | None = None,
+        is_private: bool = False,
     ) -> tuple[bool, AtGateEvaluation]:
         ts = now if now is not None else time.time()
         e_snap = self.psyche.energy_engine.evaluate(ts)
         roi_ev = self.roi.evaluate(f"user:{user_id}", ts)
+        ea_snap = self.psyche.energy_pace.evaluate(ts)
+        priv_mult = float(self._cfg.profiles.private_at_prob_mult) if is_private else 1.0
+        prob_mult = max(0.0, ea_snap.at_willingness_mult * priv_mult)
         return self.people.roll_at_acceptance(
             user_id,
             now=ts,
             rng_value=rng_value,
             energy_factor=e_snap.at_energy_multiplier,
             roi_factor=roi_ev.at_roi_mult,
+            prob_mult=prob_mult,
             p_joy=roi_ev.p_joy,
             expected_cost_tokens=roi_ev.expected_cost_tokens,
             roi=roi_ev.roi,
@@ -238,6 +251,45 @@ class BotState:
 
     def record_at_success(self, user_id: str, now: float | None = None) -> None:
         self.people.record_at_success(user_id, now=now)
+
+    def record_chat_visit(self, chat_id: str, now: float | None = None) -> None:
+        self.proactive.record_chat_visit(chat_id, now=now)
+
+    def record_chat_at_response(self, chat_id: str, now: float | None = None) -> None:
+        self.proactive.record_chat_at_response(chat_id, now=now)
+
+    def evaluate_proactive(self, now: float | None = None) -> ProactiveEvaluation:
+        ts = now if now is not None else time.time()
+        psyche_snap = self.psyche.evaluate(ts)
+        return self.proactive.evaluate(
+            energy_snap=psyche_snap.energy,
+            mood_snap=psyche_snap.mood,
+            energy_adaptive=psyche_snap.energy_adaptive,
+            roi_mgr=self.roi,
+            now=ts,
+        )
+
+    def maybe_trigger_proactive_topic(
+        self,
+        *,
+        elapsed_sec: float,
+        now: float | None = None,
+        rng_value: float | None = None,
+    ) -> tuple[ProactiveCandidate | None, ProactiveEvaluation, float]:
+        ts = now if now is not None else time.time()
+        psyche_snap = self.psyche.evaluate(ts)
+        return self.proactive.maybe_roll_trigger(
+            elapsed_sec=elapsed_sec,
+            energy_snap=psyche_snap.energy,
+            mood_snap=psyche_snap.mood,
+            energy_adaptive=psyche_snap.energy_adaptive,
+            roi_mgr=self.roi,
+            now=ts,
+            rng_value=rng_value,
+        )
+
+    def reset_adaptive_controllers(self, now: float | None = None) -> dict[str, Any]:
+        return self.psyche.reset_adaptive_controllers(now)
 
     def evaluate_group_roi(self, chat_id: str, now: float | None = None) -> ROIEvaluation:
         return self.roi.evaluate(chat_id, now)
@@ -373,10 +425,11 @@ class BotState:
         return [(u, roi_ev) for _, u, roi_ev in scored]
 
     def run_rest_maintenance(self, now: float | None = None) -> tuple[bool, int]:
-        """检查是否到达休息期维护周期；到达则归档淡忘记忆并清理 30 天前 Token 明细。"""
+        """检查是否到达休息期维护周期；到达则采样死区自适应控制器、归档淡忘记忆并清理 30 天前 Token 明细。"""
         ts = now if now is not None else time.time()
         if not self.psyche.should_run_rest_maintenance(ts):
             return False, 0
+        self.psyche.sample_adaptive_controllers(ts)
         archived = self.long_term.run_decay_maintenance()
         self._db.prune_old_token_usage(ts - 30 * 86400.0)
         return True, archived
@@ -418,11 +471,13 @@ class BotState:
         handoff = self.short_term.load_handoff()
         last_wake = self.short_term.load_last_wake()
         pending_plans = self.plans.list_pending(limit=6)
-        sparks = (
-            self.long_term.sample_serendipity()
-            if signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE)
-            else []
-        )
+        if signal.reason == WakeReason.PROACTIVE_TOPIC:
+            spark_cnt = max(2, int(self._cfg.memory.serendipity_count))
+            sparks = self.long_term.sample_serendipity(count=spark_cnt)
+        elif signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE):
+            sparks = self.long_term.sample_serendipity()
+        else:
+            sparks = []
         feeds = (
             self.psyche.consume_pending_feeds(ts)
             if consume_feeds
@@ -609,7 +664,8 @@ class BotState:
             last_focus_chat_id=resolved_focus,
         )
 
-        # 5. 持久化上一次唤醒行为记录
+        # 5. 持久化上一次唤醒行为记录 & 采样死区负反馈控制器
+        self.psyche.sample_adaptive_controllers(ended_at)
         last_wake = self.short_term.record_last_wake(
             session_id=session_id,
             wake_reason=signal.reason.value,

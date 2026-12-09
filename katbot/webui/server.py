@@ -106,6 +106,7 @@ def _serialize_at_gate(ev: Any) -> dict[str, Any]:
         "affinity_mult": ev.affinity_mult,
         "energy_factor": ev.energy_factor,
         "roi_factor": ev.roi_factor,
+        "prob_mult": getattr(ev, "prob_mult", 1.0),
         "p_joy": ev.p_joy,
         "expected_cost_tokens": ev.expected_cost_tokens,
         "roi": ev.roi,
@@ -453,6 +454,11 @@ class WebUIServer:
                 except ValueError as exc:
                     await self._write_json(writer, 400, {"error": str(exc)})
                     return
+                await self._write_json(writer, 200, {"ok": True, **res})
+                return
+
+            if path == "/api/state/reset_adaptive":
+                res = self._app.state.reset_adaptive_controllers()
                 await self._write_json(writer, 200, {"ok": True, **res})
                 return
 
@@ -859,6 +865,14 @@ class WebUIServer:
         e_active = state.psyche.energy_engine.evaluate(now, is_active=True)
         e_cur = e_active if rhythm.state.value == "active" else e_rest
         mood_snap = state.psyche.mood.evaluate(now)
+        ea_snap = state.psyche.energy_pace.evaluate(now)
+        pro_ev = state.proactive.evaluate(
+            energy_snap=e_cur,
+            mood_snap=mood_snap,
+            energy_adaptive=ea_snap,
+            roi_mgr=state.roi,
+            now=now,
+        )
 
         day_key = local_day_key(now)
         day_usage = app.db.get_day_token_summary(day_key)
@@ -982,6 +996,19 @@ class WebUIServer:
                     "label": mood_snap.label,
                     "last_vibe": mood_snap.last_vibe,
                     "updated_at": mood_snap.updated_at,
+                    "long_ema": mood_snap.long_ema,
+                    "deadband_zone": mood_snap.deadband_zone,
+                    "pos_gain": mood_snap.pos_gain,
+                    "neg_gain": mood_snap.neg_gain,
+                    "delta_bias": mood_snap.delta_bias,
+                },
+                "energy_adaptive": {
+                    "energy_ema": ea_snap.energy_ema,
+                    "deadband_zone": ea_snap.deadband_zone,
+                    "tick_pace_mult": ea_snap.tick_pace_mult,
+                    "at_willingness_mult": ea_snap.at_willingness_mult,
+                    "proactive_pace_mult": ea_snap.proactive_pace_mult,
+                    "updated_at": ea_snap.updated_at,
                 },
                 "energy": {
                     "enabled": app.cfg.energy.enabled,
@@ -1037,6 +1064,34 @@ class WebUIServer:
                     "state_label": e_cur.state_label,
                     "msgs_15m": e_cur.msgs_15m,
                 },
+            },
+            "proactive": {
+                "enabled": pro_ev.enabled,
+                "eligible": pro_ev.eligible,
+                "reason": pro_ev.reason,
+                "target_per_day": pro_ev.target_per_day,
+                "effective_per_day": pro_ev.effective_per_day,
+                "energy_factor": pro_ev.energy_factor,
+                "mood_factor": pro_ev.mood_factor,
+                "dry_factor": pro_ev.dry_factor,
+                "activity_factor": pro_ev.activity_factor,
+                "pace_mult": pro_ev.pace_mult,
+                "today_count": pro_ev.today_count,
+                "last_trigger_at": pro_ev.last_trigger_at,
+                "hours_since_last": pro_ev.hours_since_last,
+                "cooldown_remaining_sec": pro_ev.cooldown_remaining_sec,
+                "candidates": [
+                    {
+                        "chat_id": c.chat_id,
+                        "chat_name": c.chat_name,
+                        "weight": c.weight,
+                        "opens_7d": c.opens_7d,
+                        "ats_7d": c.ats_7d,
+                        "roi": c.roi,
+                        "idle_minutes": c.idle_minutes,
+                    }
+                    for c in pro_ev.candidates[:8]
+                ],
             },
             "token_usage": {
                 "today": day_usage,

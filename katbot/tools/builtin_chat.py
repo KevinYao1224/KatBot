@@ -251,6 +251,8 @@ def register_chat_tools(
         ctx.focus_chat_type = chat_type
         if chat_id not in ctx.visited_chat_ids:
             ctx.visited_chat_ids.append(chat_id)
+        if state is not None and chat_type == "group":
+            state.record_chat_visit(chat_id)
 
         header = f"【{chat_name} ({chat_id})】"
         if earlier_unread_cnt > 0:

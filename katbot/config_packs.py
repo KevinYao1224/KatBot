@@ -60,6 +60,19 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "chatter_hard_msgs_15m",
         "mood_baseline",
         "mood_half_life_hours",
+        "mood_deadband_low",
+        "mood_deadband_high",
+        "mood_ema_hours",
+        "mood_adapt_rate",
+        "energy_deadband_low",
+        "energy_deadband_high",
+        "energy_ema_hours",
+        "energy_adapt_rate",
+        "proactive_enabled",
+        "proactive_target_per_day",
+        "proactive_min_cooldown_hours",
+        "proactive_quiet_min_minutes",
+        "proactive_self_monologue_cooldown_hours",
         "roi_base_cost_tokens",
         "roi_prior_alpha",
         "roi_prior_beta",
@@ -122,6 +135,7 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "active_talker_bonus_cap",
         "active_talker_log_weight",
         "affinity_weight",
+        "private_at_prob_mult",
         "open_chat_brief_max_people",
     ),
     "memory": (
@@ -410,8 +424,24 @@ def apply_sanitized_payload_to_config(
                 coerced = max(0.3, min(0.95, float(coerced)))
             elif sec == "profiles" and f.endswith("_prob"):
                 coerced = max(0.0, min(1.0, float(coerced)))
+            elif sec == "profiles" and f == "private_at_prob_mult":
+                coerced = max(0.0, min(3.0, float(coerced)))
             elif sec == "energy" and f.endswith("_threshold"):
                 coerced = max(0.01, min(0.99, float(coerced)))
+            elif sec == "energy" and f in ("mood_deadband_low", "mood_deadband_high", "mood_baseline"):
+                coerced = max(0.0, min(100.0, float(coerced)))
+            elif sec == "energy" and f in ("energy_deadband_low", "energy_deadband_high"):
+                coerced = max(0.05, min(0.95, float(coerced)))
+            elif sec == "energy" and f in ("mood_ema_hours", "energy_ema_hours", "mood_half_life_hours"):
+                coerced = max(1.0, min(720.0, float(coerced)))
+            elif sec == "energy" and f in ("mood_adapt_rate", "energy_adapt_rate"):
+                coerced = max(0.0, min(0.5, float(coerced)))
+            elif sec == "energy" and f == "proactive_target_per_day":
+                coerced = max(0.0, min(24.0, float(coerced)))
+            elif sec == "energy" and f in ("proactive_min_cooldown_hours", "proactive_self_monologue_cooldown_hours"):
+                coerced = max(0.0, min(72.0, float(coerced)))
+            elif sec == "energy" and f == "proactive_quiet_min_minutes":
+                coerced = max(0.0, min(240.0, float(coerced)))
             elif sec == "energy" and f.endswith("_weight"):
                 coerced = max(0.01, float(coerced))
             elif sec == "energy" and f.endswith("_budget"):

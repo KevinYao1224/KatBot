@@ -77,10 +77,18 @@ class WakeContextBuilder:
         )
         reason_map = {
             WakeReason.HEARTBEAT: heartbeat_desc,
-            WakeReason.AT_BOT: "有人在群里直接 @ 了你",
+            WakeReason.AT_BOT: (
+                "有人发来私聊找你"
+                if (signal.meta or {}).get("is_private_dm")
+                else "有人在群里直接 @ 了你"
+            ),
             WakeReason.ADMIN_MESSAGE: "收到管理员发来的消息",
             WakeReason.SPECIAL_PRIVATE: "收到特别关注对象的私聊消息",
             WakeReason.PLAN_DUE: "自己之前定下的一个小计划到点了",
+            WakeReason.PROACTIVE_TOPIC: (
+                "难得有点闲且精力心情不错，突然想主动去群里冒个泡、随口挑个有意思的话头"
+                "（千万别强行尬聊、别编造虚假人类生活经历，如果点进去发现实在没啥想说的也可以直接 close_session 潜水）"
+            ),
             WakeReason.CUSTOM_HOOK: "外部触发事件唤醒",
         }
         reason_desc = reason_map.get(signal.reason, signal.reason.value)
@@ -107,6 +115,10 @@ class WakeContextBuilder:
                     uid = u.chat_id.split(":", 1)[-1]
                     if self._cfg.bot.is_admin(uid):
                         tags.append("开发者私聊·必回!")
+                    elif uid in self._cfg.bot.special_private_ids:
+                        tags.append("特别私聊!")
+                    else:
+                        tags.append("私聊找你!")
                 elif roi_ev.vibe_tag:
                     tags.append(roi_ev.vibe_tag)
                 tag_str = f" [{' | '.join(tags)}]" if tags else ""

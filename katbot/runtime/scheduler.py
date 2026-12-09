@@ -54,6 +54,7 @@ class CognitiveScheduler:
         self._session_lock = asyncio.Lock()
         self._session_active = False
         self._last_at_wake_at: float = 0.0
+        self._last_tick_at: float = time.time()
 
     @property
     def is_session_active(self) -> bool:
@@ -117,6 +118,8 @@ class CognitiveScheduler:
 
     async def _handle_heartbeat_tick(self) -> SessionOutcome | None:
         now = time.time()
+        elapsed_tick = max(1.0, now - self._last_tick_at)
+        self._last_tick_at = now
         self._state.maybe_decay_rhythm(now)
 
         # 1. 休息/睡眠期顺手执行低频维护（经由 BotState 执行长期记忆衰减归档）
@@ -148,9 +151,33 @@ class CognitiveScheduler:
         if self._state.is_sleeping():
             return None
 
-        # 4. 检查消息蓄水池是否有通过自然防抖的新消息（无未读则 0 Token 跳过）
+        # 4. 检查消息蓄水池是否有通过自然防抖的新消息（无未读时在休息期可 0-Token 掷骰决定是否主动冒泡）
         unreads = self._db.get_unread_summaries()
         if not unreads:
+            if self._state.psyche.rhythm.state.value == "resting":
+                cand, p_ev, prob = self._state.maybe_trigger_proactive_topic(
+                    elapsed_sec=elapsed_tick, now=now
+                )
+                if cand is not None:
+                    logger.info(
+                        "触发主动挑起话题: group=%s(%s), rate=%.2f/day, p=%.3f, weight=%.2f",
+                        cand.chat_name,
+                        cand.chat_id,
+                        p_ev.effective_per_day,
+                        prob,
+                        cand.weight,
+                    )
+                    return await self.run_session_once(
+                        WakeSignal(
+                            reason=WakeReason.PROACTIVE_TOPIC,
+                            priority=15,
+                            chat_id=cand.chat_id,
+                            summary=(
+                                f"闲着没事，突然想进【{cand.chat_name}】({cand.chat_id})冒个泡挑个话头"
+                                "（结合刚闪过的记忆或群里最近聊过的事随口聊聊；实在没想说的也可以直接潜水不发）"
+                            ),
+                        )
+                    )
             return None
 
         newest_ts = max(u.latest_at for u in unreads)

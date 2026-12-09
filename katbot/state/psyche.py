@@ -336,16 +336,21 @@ class EnergySnapshot:
 
 @dataclass(slots=True)
 class MoodSnapshot:
-    """连续心情条实时快照（已应用向中性基线的时间回归）。"""
+    """连续心情条实时快照（已应用时间回归 + 长期均值死区自适应稳态状态）。"""
 
     score: float  # [0.0, 100.0]
     label: str
     last_vibe: str
     updated_at: float
+    long_ema: float = 50.0  # 长时间滑动平均心情（默认 48h 时间常数）
+    deadband_zone: str = "normal"  # "normal" (死区零梯度) | "high" (长期亢奋) | "low" (长期低落)
+    pos_gain: float = 1.0  # 正向心情动态增益乘子 [0.45, 1.65]
+    neg_gain: float = 1.0  # 负向心情动态增益乘子 [0.45, 1.65]
+    delta_bias: float = 0.0  # 心情更新微小偏移量 [-4.0, +4.0]
 
 
 class MoodTracker:
-    """带时间自然回归的连续心情条（持久化到 runtime_state['mood']）。"""
+    """带时间自然回归 + 长期均值死区负反馈（零梯度保留个性）的连续心情条。"""
 
     _STATE_KEY = "mood"
 
@@ -365,6 +370,63 @@ class MoodTracker:
             return "有点无聊"
         return "没兴致"
 
+    def _deadband_zone(self, long_ema: float) -> str:
+        lo = min(self._cfg.mood_deadband_low, self._cfg.mood_deadband_high)
+        hi = max(self._cfg.mood_deadband_low, self._cfg.mood_deadband_high)
+        if long_ema > hi:
+            return "high"
+        if long_ema < lo:
+            return "low"
+        return "normal"
+
+    def _compute_decayed(self, base_score: float, dt_hours: float) -> float:
+        baseline = float(self._cfg.mood_baseline)
+        half_life = max(0.5, float(self._cfg.mood_half_life_hours))
+        decayed = baseline + (base_score - baseline) * math.exp(
+            -max(0.0, dt_hours) * math.log(2.0) / half_life
+        )
+        return max(0.0, min(100.0, decayed))
+
+    def _evolve_ema(self, prev_ema: float, prev_score: float, cur_score: float, dt_hours: float) -> float:
+        tau = max(2.0, float(self._cfg.mood_ema_hours))
+        if dt_hours <= 0.0:
+            return prev_ema
+        alpha = 1.0 - math.exp(-dt_hours / tau)
+        # 区间平均心情近似（中点法）
+        avg_score = 0.5 * (prev_score + cur_score)
+        return max(0.0, min(100.0, prev_ema * (1.0 - alpha) + avg_score * alpha))
+
+    def _adapt_coefficients(
+        self,
+        *,
+        long_ema: float,
+        pos_gain: float,
+        neg_gain: float,
+        delta_bias: float,
+        step_scale: float = 1.0,
+    ) -> tuple[float, float, float]:
+        """死区负反馈更新律：死区 [low, high] 内严格零梯度不反馈，越界才平滑调节增益与偏移。"""
+        lo = min(self._cfg.mood_deadband_low, self._cfg.mood_deadband_high)
+        hi = max(self._cfg.mood_deadband_low, self._cfg.mood_deadband_high)
+        if lo <= long_ema <= hi:
+            return pos_gain, neg_gain, delta_bias
+
+        lr = max(0.0, float(self._cfg.mood_adapt_rate)) * max(0.1, min(3.0, step_scale))
+        if lr <= 0.0:
+            return pos_gain, neg_gain, delta_bias
+
+        if long_ema > hi:
+            err = min(1.0, (long_ema - hi) / max(1.0, 100.0 - hi))
+            pos_gain = max(0.45, min(1.65, pos_gain - lr * err))
+            neg_gain = max(0.45, min(1.65, neg_gain + lr * err))
+            delta_bias = max(-4.0, min(4.0, delta_bias - lr * 6.0 * err))
+        else:
+            err = min(1.0, (lo - long_ema) / max(1.0, lo))
+            pos_gain = max(0.45, min(1.65, pos_gain + lr * err))
+            neg_gain = max(0.45, min(1.65, neg_gain - lr * err))
+            delta_bias = max(-4.0, min(4.0, delta_bias + lr * 6.0 * err))
+        return round(pos_gain, 4), round(neg_gain, 4), round(delta_bias, 3)
+
     def evaluate(self, now: float | None = None) -> MoodSnapshot:
         ts = now if now is not None else time.time()
         raw = self._db.get_state(self._STATE_KEY)
@@ -375,20 +437,73 @@ class MoodTracker:
                 label=self.score_to_label(baseline),
                 last_vibe="neutral",
                 updated_at=ts,
+                long_ema=round(baseline, 2),
+                deadband_zone=self._deadband_zone(baseline),
+                pos_gain=1.0,
+                neg_gain=1.0,
+                delta_bias=0.0,
             )
         base_score = float(raw.get("score", baseline))
         updated_at = float(raw.get("updated_at", ts))
         last_vibe = str(raw.get("last_vibe") or "neutral")
+        prev_ema = float(raw.get("long_ema", baseline))
+        pos_gain = float(raw.get("pos_gain", 1.0))
+        neg_gain = float(raw.get("neg_gain", 1.0))
+        delta_bias = float(raw.get("delta_bias", 0.0))
 
         age_hours = max(0.0, (ts - updated_at) / 3600.0)
-        half_life = max(0.5, float(self._cfg.mood_half_life_hours))
-        decayed = baseline + (base_score - baseline) * math.exp(-age_hours * math.log(2.0) / half_life)
-        clamped = round(max(0.0, min(100.0, decayed)), 1)
+        cur_score = self._compute_decayed(base_score, age_hours)
+        cur_ema = self._evolve_ema(prev_ema, base_score, cur_score, age_hours)
+        clamped = round(cur_score, 1)
         return MoodSnapshot(
             score=clamped,
             label=self.score_to_label(clamped),
             last_vibe=last_vibe,
             updated_at=updated_at,
+            long_ema=round(cur_ema, 2),
+            deadband_zone=self._deadband_zone(cur_ema),
+            pos_gain=round(pos_gain, 4),
+            neg_gain=round(neg_gain, 4),
+            delta_bias=round(delta_bias, 3),
+        )
+
+    def sample_long_term(self, now: float | None = None) -> MoodSnapshot:
+        """定期采样推进长期心情均值并按死区规则微调自适应系数（死区内零梯度）。"""
+        ts = now if now is not None else time.time()
+        cur = self.evaluate(ts)
+        raw = self._db.get_state(self._STATE_KEY) or {}
+        prev_ts = float(raw.get("updated_at", ts))
+        dt_hours = max(0.0, (ts - prev_ts) / 3600.0)
+        step_scale = max(0.25, min(2.0, dt_hours / 1.0)) if dt_hours > 0 else 0.5
+        pos_gain, neg_gain, delta_bias = self._adapt_coefficients(
+            long_ema=cur.long_ema,
+            pos_gain=cur.pos_gain,
+            neg_gain=cur.neg_gain,
+            delta_bias=cur.delta_bias,
+            step_scale=step_scale,
+        )
+        self._db.set_state(
+            self._STATE_KEY,
+            {
+                "score": cur.score,
+                "last_vibe": cur.last_vibe,
+                "updated_at": ts,
+                "long_ema": cur.long_ema,
+                "pos_gain": pos_gain,
+                "neg_gain": neg_gain,
+                "delta_bias": delta_bias,
+            },
+        )
+        return MoodSnapshot(
+            score=cur.score,
+            label=cur.label,
+            last_vibe=cur.last_vibe,
+            updated_at=ts,
+            long_ema=cur.long_ema,
+            deadband_zone=self._deadband_zone(cur.long_ema),
+            pos_gain=pos_gain,
+            neg_gain=neg_gain,
+            delta_bias=delta_bias,
         )
 
     def apply_delta(
@@ -400,7 +515,32 @@ class MoodTracker:
     ) -> MoodSnapshot:
         ts = now if now is not None else time.time()
         cur = self.evaluate(ts)
-        new_score = round(max(0.0, min(100.0, cur.score + float(delta))), 1)
+        raw_d = float(delta)
+
+        # 用当前自适应系数将原始 delta 映射为实际心情增减
+        if raw_d > 0:
+            eff_d = raw_d * cur.pos_gain + cur.delta_bias
+            if vibe == "fed":
+                eff_d = max(1.0, raw_d * cur.pos_gain)
+        elif raw_d < 0:
+            eff_d = raw_d * cur.neg_gain + cur.delta_bias
+        else:
+            eff_d = cur.delta_bias if abs(cur.delta_bias) >= 0.2 else 0.0
+
+        new_score = round(max(0.0, min(100.0, cur.score + eff_d)), 1)
+        # 离散事件发生时也给长期 EMA 一个轻量步进（防止短时间内高频事件漏计）
+        event_alpha = 1.0 / max(8.0, float(self._cfg.mood_ema_hours) * 0.5)
+        new_ema = round(
+            max(0.0, min(100.0, cur.long_ema * (1.0 - event_alpha) + new_score * event_alpha)),
+            2,
+        )
+        pos_gain, neg_gain, delta_bias = self._adapt_coefficients(
+            long_ema=new_ema,
+            pos_gain=cur.pos_gain,
+            neg_gain=cur.neg_gain,
+            delta_bias=cur.delta_bias,
+            step_scale=1.0,
+        )
         new_vibe = vibe or cur.last_vibe
         self._db.set_state(
             self._STATE_KEY,
@@ -408,6 +548,10 @@ class MoodTracker:
                 "score": new_score,
                 "last_vibe": new_vibe,
                 "updated_at": ts,
+                "long_ema": new_ema,
+                "pos_gain": pos_gain,
+                "neg_gain": neg_gain,
+                "delta_bias": delta_bias,
             },
         )
         return MoodSnapshot(
@@ -415,7 +559,182 @@ class MoodTracker:
             label=self.score_to_label(new_score),
             last_vibe=new_vibe,
             updated_at=ts,
+            long_ema=new_ema,
+            deadband_zone=self._deadband_zone(new_ema),
+            pos_gain=pos_gain,
+            neg_gain=neg_gain,
+            delta_bias=delta_bias,
         )
+
+    def reset_adaptive(self, now: float | None = None) -> MoodSnapshot:
+        """一键重置心情自适应系数回默认 1.0 / 0.0（保留当前瞬时心情）。"""
+        ts = now if now is not None else time.time()
+        cur = self.evaluate(ts)
+        baseline = float(self._cfg.mood_baseline)
+        self._db.set_state(
+            self._STATE_KEY,
+            {
+                "score": cur.score,
+                "last_vibe": cur.last_vibe,
+                "updated_at": ts,
+                "long_ema": round(baseline, 2),
+                "pos_gain": 1.0,
+                "neg_gain": 1.0,
+                "delta_bias": 0.0,
+            },
+        )
+        return self.evaluate(ts)
+
+
+@dataclass(slots=True)
+class EnergyAdaptiveSnapshot:
+    """精力消耗节奏死区自适应控制器快照（死区内零梯度，与配置文件基础值相乘共同生效）。"""
+
+    energy_ema: float  # [0.0, 1.0] 清醒期长时间加权平均精力
+    deadband_zone: str  # "normal" | "fast_burn" | "slow_burn"
+    tick_pace_mult: float  # 乘入 RESTING 心跳间隔 [0.65, 1.80]
+    at_willingness_mult: float  # 乘入个体 @/普通私聊概率门控 [0.55, 1.45]
+    proactive_pace_mult: float  # 乘入主动挑起话题速率 [0.40, 1.80]
+    updated_at: float
+
+
+class EnergyPaceController:
+    """精力消耗节奏死区负反馈控制器（持久化于 runtime_state['energy_adaptive']）。
+
+    配置文件提供基础参数，本控制器在 BotState 中维护动态状态乘子：
+    - 当长期精力均值落在舒适死区 [energy_deadband_low, energy_deadband_high] 内：
+      梯度严格为 0，完全不干涉，保留 Bot 独特个性；
+    - 当长期均值低于下限（耗尽过快）：缓增心跳间隔乘子，缓降 @/主动冒泡意愿乘子；
+    - 当长期均值高于上限（长期闲置用不完）：温和加快巡检与互动意愿，盘活闲置预算。
+    """
+
+    _STATE_KEY = "energy_adaptive"
+
+    def __init__(self, db: KatBotDB, cfg: EnergyConfig) -> None:
+        self._db = db
+        self._cfg = cfg
+
+    def _deadband_zone(self, energy_ema: float) -> str:
+        lo = min(self._cfg.energy_deadband_low, self._cfg.energy_deadband_high)
+        hi = max(self._cfg.energy_deadband_low, self._cfg.energy_deadband_high)
+        if energy_ema < lo:
+            return "fast_burn"
+        if energy_ema > hi:
+            return "slow_burn"
+        return "normal"
+
+    def evaluate(self, now: float | None = None) -> EnergyAdaptiveSnapshot:
+        ts = now if now is not None else time.time()
+        raw = self._db.get_state(self._STATE_KEY)
+        if not raw:
+            default_ema = round(
+                0.5 * (self._cfg.energy_deadband_low + self._cfg.energy_deadband_high), 4
+            )
+            return EnergyAdaptiveSnapshot(
+                energy_ema=default_ema,
+                deadband_zone="normal",
+                tick_pace_mult=1.0,
+                at_willingness_mult=1.0,
+                proactive_pace_mult=1.0,
+                updated_at=ts,
+            )
+        ema = max(0.0, min(1.0, float(raw.get("energy_ema", 0.55))))
+        return EnergyAdaptiveSnapshot(
+            energy_ema=round(ema, 4),
+            deadband_zone=self._deadband_zone(ema),
+            tick_pace_mult=round(max(0.65, min(1.80, float(raw.get("tick_pace_mult", 1.0)))), 4),
+            at_willingness_mult=round(
+                max(0.55, min(1.45, float(raw.get("at_willingness_mult", 1.0)))), 4
+            ),
+            proactive_pace_mult=round(
+                max(0.40, min(1.80, float(raw.get("proactive_pace_mult", 1.0)))), 4
+            ),
+            updated_at=float(raw.get("updated_at", ts)),
+        )
+
+    def sample(
+        self,
+        energy_snap: EnergySnapshot,
+        *,
+        now: float | None = None,
+        is_sleeping: bool = False,
+    ) -> EnergyAdaptiveSnapshot:
+        """在清醒期采样当前精力水位并执行死区自适应调节（睡眠期跳过以免失真）。"""
+        ts = now if now is not None else time.time()
+        cur = self.evaluate(ts)
+        if is_sleeping:
+            return cur
+
+        obs = min(
+            0.4 * energy_snap.hour_energy + 0.6 * energy_snap.day_energy,
+            energy_snap.week_energy,
+            energy_snap.month_energy,
+        )
+        obs = max(0.0, min(1.0, obs))
+
+        tau = max(2.0, float(self._cfg.energy_ema_hours))
+        dt_hours = max(0.0, (ts - cur.updated_at) / 3600.0)
+        # 结合时间步进与最小事件权重，确保既平滑又能在连续 Session 耗尽时及时感知
+        time_alpha = 1.0 - math.exp(-dt_hours / tau) if dt_hours > 0 else 0.0
+        alpha = max(time_alpha, 1.0 / max(10.0, tau * 0.6))
+        new_ema = max(0.0, min(1.0, cur.energy_ema * (1.0 - alpha) + obs * alpha))
+
+        tick_m = cur.tick_pace_mult
+        at_m = cur.at_willingness_mult
+        pro_m = cur.proactive_pace_mult
+
+        lo = min(self._cfg.energy_deadband_low, self._cfg.energy_deadband_high)
+        hi = max(self._cfg.energy_deadband_low, self._cfg.energy_deadband_high)
+        lr = max(0.0, float(self._cfg.energy_adapt_rate))
+
+        if new_ema < lo and lr > 0.0:
+            err = min(1.0, (lo - new_ema) / max(0.05, lo))
+            tick_m = max(0.65, min(1.80, tick_m + lr * err))
+            at_m = max(0.55, min(1.45, at_m - lr * 0.75 * err))
+            pro_m = max(0.40, min(1.80, pro_m - lr * 1.10 * err))
+        elif new_ema > hi and lr > 0.0:
+            err = min(1.0, (new_ema - hi) / max(0.05, 1.0 - hi))
+            tick_m = max(0.65, min(1.80, tick_m - lr * 0.70 * err))
+            at_m = max(0.55, min(1.45, at_m + lr * 0.60 * err))
+            pro_m = max(0.40, min(1.80, pro_m + lr * 1.00 * err))
+        # 死区 [lo, hi] 内严格零梯度：tick_m, at_m, pro_m 保持完全不变
+
+        self._db.set_state(
+            self._STATE_KEY,
+            {
+                "energy_ema": round(new_ema, 4),
+                "tick_pace_mult": round(tick_m, 4),
+                "at_willingness_mult": round(at_m, 4),
+                "proactive_pace_mult": round(pro_m, 4),
+                "updated_at": ts,
+            },
+        )
+        return EnergyAdaptiveSnapshot(
+            energy_ema=round(new_ema, 4),
+            deadband_zone=self._deadband_zone(new_ema),
+            tick_pace_mult=round(tick_m, 4),
+            at_willingness_mult=round(at_m, 4),
+            proactive_pace_mult=round(pro_m, 4),
+            updated_at=ts,
+        )
+
+    def reset_adaptive(self, now: float | None = None) -> EnergyAdaptiveSnapshot:
+        """一键重置精力节奏自适应乘子回 1.0。"""
+        ts = now if now is not None else time.time()
+        default_ema = round(
+            0.5 * (self._cfg.energy_deadband_low + self._cfg.energy_deadband_high), 4
+        )
+        self._db.set_state(
+            self._STATE_KEY,
+            {
+                "energy_ema": default_ema,
+                "tick_pace_mult": 1.0,
+                "at_willingness_mult": 1.0,
+                "proactive_pace_mult": 1.0,
+                "updated_at": ts,
+            },
+        )
+        return self.evaluate(ts)
 
 
 @dataclass(slots=True)
@@ -496,10 +815,17 @@ class TokenEnergyEngine:
             updated_at=ts,
         )
 
-    def _load_reservoir(self, ts: float) -> tuple[_ReservoirState, bool]:
-        """读取持久化四池状态；返回 (状态对象, 是否已有持久化记录)。"""
+    def _load_reservoir(self, ts: float, *, persist_cold_start: bool = True) -> tuple[_ReservoirState, bool]:
+        """读取持久化四池状态；首次冷启动且库里已有历史消耗时以最近消耗时刻锚定并落盘，避免 ODE 回充被重置卡死。"""
         raw = self._db.get_state(self._RESERVOIR_KEY)
         if not raw or "month_rem" not in raw:
+            last_usage_ts = self._db.get_last_token_usage_ts()
+            if last_usage_ts is not None and last_usage_ts <= ts:
+                st = self._hydrate_reservoir(last_usage_ts)
+                if persist_cold_start:
+                    self._save_reservoir(st)
+                    return st, True
+                return st, False
             return self._hydrate_reservoir(ts), False
         return (
             _ReservoirState(
@@ -985,12 +1311,13 @@ class TokenEnergyEngine:
 
 @dataclass(slots=True)
 class PsycheSnapshot:
-    """统一拟人身心状态快照（生物节律 + Token 双池精力 + 心情条）。"""
+    """统一拟人身心状态快照（生物节律 + Token 四池精力 + 心情条 + 双死区自适应状态）。"""
 
     rhythm_state: RhythmState
     rhythm_label: str
     energy: EnergySnapshot
     mood: MoodSnapshot
+    energy_adaptive: EnergyAdaptiveSnapshot
     combined_label: str
 
     @property
@@ -1000,7 +1327,7 @@ class PsycheSnapshot:
 
 
 class PsycheStateManager:
-    """统一拟人身心状态管理器：聚合生物节律、Token 双池精力、心情条与开发者投喂。"""
+    """统一拟人身心状态管理器：聚合生物节律、Token 四池精力、心情条、双死区自适应与开发者投喂。"""
 
     def __init__(
         self,
@@ -1018,6 +1345,7 @@ class PsycheStateManager:
         self.rhythm = RhythmEngine(rhythm_cfg)
         self.energy_engine = TokenEnergyEngine(db, energy_cfg, session_cfg, rhythm_cfg)
         self.mood = MoodTracker(db, energy_cfg)
+        self.energy_pace = EnergyPaceController(db, energy_cfg)
 
     @property
     def homeostasis(self) -> TokenEnergyEngine:
@@ -1039,17 +1367,48 @@ class PsycheStateManager:
             ts, is_admin_wake=is_admin_wake, is_active=active_flag
         )
         m_snap = self.mood.evaluate(ts)
+        ea_snap = self.energy_pace.evaluate(ts)
         r_label = self.rhythm.state_label()
         return PsycheSnapshot(
             rhythm_state=self.rhythm.state,
             rhythm_label=r_label,
             energy=e_snap,
             mood=m_snap,
+            energy_adaptive=ea_snap,
             combined_label=(
                 f"{r_label} | 精力：{e_snap.state_label} | "
                 f"心情：{m_snap.score:.0f}/100（{m_snap.label}）"
             ),
         )
+
+    def sample_adaptive_controllers(self, now: float | None = None) -> tuple[MoodSnapshot, EnergyAdaptiveSnapshot]:
+        """推进心情与精力节奏两个死区自适应控制器（死区内严格零梯度）。"""
+        ts = now if now is not None else time.time()
+        m_snap = self.mood.sample_long_term(ts)
+        e_snap = self.energy_engine.evaluate(ts)
+        ea_snap = self.energy_pace.sample(e_snap, now=ts, is_sleeping=self.rhythm.is_sleep_hour(ts))
+        return m_snap, ea_snap
+
+    def reset_adaptive_controllers(self, now: float | None = None) -> dict[str, Any]:
+        """将心情与精力双死区自适应状态系数一键重置回初始值 1.0 / 0.0。"""
+        ts = now if now is not None else time.time()
+        m_snap = self.mood.reset_adaptive(ts)
+        ea_snap = self.energy_pace.reset_adaptive(ts)
+        return {
+            "mood": {
+                "score": m_snap.score,
+                "long_ema": m_snap.long_ema,
+                "pos_gain": m_snap.pos_gain,
+                "neg_gain": m_snap.neg_gain,
+                "delta_bias": m_snap.delta_bias,
+            },
+            "energy_adaptive": {
+                "energy_ema": ea_snap.energy_ema,
+                "tick_pace_mult": ea_snap.tick_pace_mult,
+                "at_willingness_mult": ea_snap.at_willingness_mult,
+                "proactive_pace_mult": ea_snap.proactive_pace_mult,
+            },
+        }
 
     def record_llm_usage(
         self,
@@ -1181,7 +1540,9 @@ class PsycheStateManager:
         delay = self.rhythm.next_tick_delay()
         if self.rhythm.state == RhythmState.ACTIVE:
             return delay
-        return delay * self.energy_engine.evaluate(now).tick_multiplier
+        e_mult = self.energy_engine.evaluate(now).tick_multiplier
+        pace_mult = self.energy_pace.evaluate(now).tick_pace_mult
+        return delay * e_mult * pace_mult
 
     def should_run_rest_maintenance(self, now: float | None = None) -> bool:
         return self.rhythm.should_run_rest_maintenance(now)

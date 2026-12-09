@@ -789,9 +789,10 @@
         <div id="cfg-cost-warnings-box" style="margin-bottom:10px"></div>
         <div class="form-grid" id="cfg-energy-form"></div>
         <div class="sub-actions">
-          <span class="muted" style="font-size:12px">修改立即生效于 TokenEnergyEngine / MoodTracker / ROIStateManager，并持久化至 runtime_config.toml</span>
+          <span class="muted" style="font-size:12px">修改立即生效于 TokenEnergyEngine / MoodTracker / EnergyPaceController / ProactiveTopicManager，并持久化至 runtime_config.toml</span>
           <div class="row">
-            <button class="btn" id="btn-cfg-cost-reload">重置</button>
+            <button class="btn" id="btn-reset-adaptive">重置心情/精力自适应系数</button>
+            <button class="btn" id="btn-cfg-cost-reload">重置表单</button>
             <button class="btn btn-primary" id="btn-cfg-cost-save">保存成本控制并热生效</button>
           </div>
         </div>
@@ -1143,11 +1144,11 @@
           ${fmtPoolBar('月(硬)', e.month_energy_pct, e.remaining_month, e.monthly_effective_budget, bc && bc.remaining_month ? ` · ${esc(bc.remaining_month.est_formatted)}` : '')}
         </div>
         <div class="card">
-          <div class="kpi-label">连续心情条（自然回归基线 50）</div>
+          <div class="kpi-label">连续心情条（死区负反馈 · 零梯度区间保持个性）</div>
           <div class="kpi-value" style="color:${moodColor}">${mood.score} <span style="font-size:14px;color:var(--muted)">/ 100 · ${esc(mood.label)}</span></div>
           <div class="bar-track"><div class="bar-fill" style="width:${mood.score}%;background:${moodColor}"></div></div>
-          <div class="kpi-sub">最近反馈: <span class="mono">${esc(mood.last_vibe)}</span> · 更新 ${fmtRel(mood.updated_at, now)}</div>
-          <div class="kpi-sub" style="margin-top:4px">15m 防刷屏: <span class="mono">${e.msgs_15m}</span> 句 ${e.chatter_throttled ? '<span class="badge b-amber">略克制</span>' : ''}</div>
+          <div class="kpi-sub">长期均值 <span class="mono">${mood.long_ema ?? 50}</span> <span class="badge ${mood.deadband_zone === 'normal' ? 'b-green' : 'b-amber'}">${mood.deadband_zone === 'normal' ? '死区内(零梯度)' : (mood.deadband_zone === 'high' ? '偏高负反馈' : '偏低负反馈')}</span> · 增益 +×${mood.pos_gain ?? 1} / -×${mood.neg_gain ?? 1} (${(mood.delta_bias ?? 0) >= 0 ? '+' : ''}${mood.delta_bias ?? 0})</div>
+          <div class="kpi-sub" style="margin-top:4px">最近反馈: <span class="mono">${esc(mood.last_vibe)}</span> · 15m 防刷屏: <span class="mono">${e.msgs_15m}</span> 句 ${e.chatter_throttled ? '<span class="badge b-amber">略克制</span>' : ''}</div>
         </div>
         <div class="card">
           <div class="kpi-label">今日等效 Token${tc.has_pricing && tc.total_formatted ? '与实时成本' : '与 KV Cache'}</div>
@@ -1163,7 +1164,13 @@
         </div>
       `;
 
-      // Psyche detail
+      // Psyche detail + Adaptive Deadband + Proactive Topic
+      const ea = data.psyche.energy_adaptive || { energy_ema: 0.56, deadband_zone: 'normal', tick_pace_mult: 1, at_willingness_mult: 1, proactive_pace_mult: 1 };
+      const pro = data.proactive || { enabled: false, eligible: false, reason: 'disabled', target_per_day: 0, effective_per_day: 0, today_count: 0, hours_since_last: 0, candidates: [] };
+      const eaZoneText = ea.deadband_zone === 'normal' ? '死区内(零梯度)' : (ea.deadband_zone === 'fast_burn' ? '耗尽过快(节能刹车)' : '长期闲置(温和提速)');
+      const proTop = (pro.candidates && pro.candidates.length)
+        ? pro.candidates.slice(0, 3).map((c) => `${esc(c.chat_name)}(w=${c.weight}, 开${c.opens_7d}/@${c.ats_7d})`).join(' · ')
+        : '暂无满足静默/防独白条件的候选群';
       $('ov-psyche-badge').textContent = `${r.state.toUpperCase()} · ${e.tier.toUpperCase()}`;
       $('ov-psyche-body').innerHTML = `
         <div style="margin-bottom:10px;color:#cbd8ee">${esc(e.state_label)}</div>
@@ -1171,11 +1178,11 @@
           <div class="kv"><div class="k">生物节律</div><div class="v">${esc(r.state_label)}</div></div>
           <div class="kv"><div class="k">活跃允许 / 速览模型 / 记忆巩固</div><div class="v">${e.allow_active ? '允许ACTIVE' : '禁ACTIVE'} · ${e.allow_skim_llm ? '可速览' : '仅缓存'} · ${esc(e.consolidation_mode)}</div></div>
           <div class="kv"><div class="k">ODE 动态释放流速（月→周 / 周→日 / 日→时）</div><div class="v">+${Math.round(e.rate_m_to_w_per_day).toLocaleString()}/d · +${Math.round(e.rate_w_to_d_per_day).toLocaleString()}/d · +${Math.round(e.rate_d_to_h_per_hour).toLocaleString()}/h</div></div>
-          <div class="kv"><div class="k">本月剩余天数 / 非睡眠时长</div><div class="v">${e.month_remaining_days} 天 · ${e.awake_hours}h/天</div></div>
-          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃)</div><div class="v">${e.min_unread_to_wake_rest >= 9999 ? '冻结(告急)' : e.min_unread_to_wake_rest + ' 条'} / ${e.min_unread_to_wake_active} 条</div></div>
-          <div class="kv"><div class="k">单轮发言配额 (休息 / 活跃)</div><div class="v">${e.effective_max_messages_rest} 句 / ${e.effective_max_messages_active} 句</div></div>
-          <div class="kv"><div class="k">步数上限 (休息 / 活跃) & 倍率</div><div class="v">${e.effective_max_steps_rest} / ${e.effective_max_steps_active} · tick×${e.tick_multiplier}</div></div>
-          <div class="kv"><div class="k">@ 精力系数 F_energy / 冷却倍率</div><div class="v">×${e.at_energy_multiplier} / ×${e.at_cooldown_multiplier}</div></div>
+          <div class="kv"><div class="k">精力节奏死区自适应 (${esc(eaZoneText)})</div><div class="v">EMA ${(ea.energy_ema * 100).toFixed(1)}% · tick×${ea.tick_pace_mult} · @×${ea.at_willingness_mult} · 主动×${ea.proactive_pace_mult}</div></div>
+          <div class="kv"><div class="k">主动挑起话题（软目标 ${pro.target_per_day}/天 · 今日 ${pro.today_count} 次）</div><div class="v">${pro.enabled ? `${pro.effective_per_day}/天 (${esc(pro.reason)}) · 距上次 ${pro.hours_since_last}h` : '已关闭'}</div></div>
+          <div class="kv"><div class="k">主动冒泡候选群（点入/回应@/ROI 正相关）</div><div class="v" style="font-size:12px">${proTop}</div></div>
+          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃) & 单轮配额</div><div class="v">${e.min_unread_to_wake_rest >= 9999 ? '冻结(告急)' : e.min_unread_to_wake_rest + ' 条'} / ${e.min_unread_to_wake_active} 条 · ${e.effective_max_messages_rest}/${e.effective_max_messages_active} 句</div></div>
+          <div class="kv"><div class="k">@ 精力系数 / 冷却倍率 / 步数上限</div><div class="v">×${e.at_energy_multiplier} / ×${e.at_cooldown_multiplier} · ${e.effective_max_steps_rest}/${e.effective_max_steps_active}步</div></div>
         </div>
       `;
 
@@ -1827,6 +1834,19 @@
       { k: 'chatter_hard_msgs_15m', label: '15m 防刷屏硬阈值(句)', type: 'int', step: 1 },
       { k: 'mood_baseline', label: '心情回归基线 (0-100)', type: 'float', step: 5 },
       { k: 'mood_half_life_hours', label: '心情回归半衰期 (小时)', type: 'float', step: 0.5 },
+      { k: 'mood_deadband_low', label: '心情死区下限 (低于此启动负反馈)', type: 'float', step: 5 },
+      { k: 'mood_deadband_high', label: '心情死区上限 (高于此启动负反馈)', type: 'float', step: 5 },
+      { k: 'mood_ema_hours', label: '心情长期均值窗口 (小时)', type: 'float', step: 6 },
+      { k: 'mood_adapt_rate', label: '心情死区自适应学习率', type: 'float', step: 0.02 },
+      { k: 'energy_deadband_low', label: '精力死区下限 (0-1，耗尽过快线)', type: 'float', step: 0.05 },
+      { k: 'energy_deadband_high', label: '精力死区上限 (0-1，长期闲置线)', type: 'float', step: 0.05 },
+      { k: 'energy_ema_hours', label: '精力长期均值窗口 (小时)', type: 'float', step: 4 },
+      { k: 'energy_adapt_rate', label: '精力节奏自适应学习率', type: 'float', step: 0.02 },
+      { k: 'proactive_enabled', label: '启用主动挑起话题（休息期 0-Token 泊松触发）', type: 'bool' },
+      { k: 'proactive_target_per_day', label: '主动挑话题软目标 (次/天)', type: 'float', step: 0.5 },
+      { k: 'proactive_min_cooldown_hours', label: '两次主动挑话题最小间隔 (小时)', type: 'float', step: 0.5 },
+      { k: 'proactive_quiet_min_minutes', label: '群内刚聊完静默门槛 (分钟)', type: 'float', step: 5 },
+      { k: 'proactive_self_monologue_cooldown_hours', label: '防自言自语独白冷却 (小时)', type: 'float', step: 1 },
       { k: 'roi_base_cost_tokens', label: 'ROI 基准单轮能耗', type: 'float', step: 1000 },
       { k: 'roi_decay', label: 'ROI 遗忘衰减因子', type: 'float', step: 0.05 },
       { k: 'consolidation_batch_min_msgs', label: '平稳态记忆蓄水巩固条数', type: 'int', step: 2 },
@@ -1883,6 +1903,7 @@
       { k: 'max_at_accept_prob', label: '@ 响应率上限', type: 'float', step: 0.05 },
       { k: 'target_at_success_per_hour', label: '单人每小时目标 @ 次数', type: 'float', step: 0.5 },
       { k: 'affinity_weight', label: '好感度修正权重', type: 'float', step: 0.1 },
+      { k: 'private_at_prob_mult', label: '普通私聊相对群@门控权重倍率', type: 'float', step: 0.1 },
     ];
 
     const MEMORY_FIELDS = [
@@ -2175,6 +2196,15 @@
       }
     };
 
+    $('btn-reset-adaptive').onclick = async () => {
+      try {
+        await postJson('/api/state/reset_adaptive', {});
+        showToast('toast-cfg-cost', true, '已将心情与精力节奏死区自适应系数全部重置回默认 1.0 / 0.0！');
+        await refreshActiveTab(false);
+      } catch (e) {
+        showToast('toast-cfg-cost', false, `重置失败：${e.message}`);
+      }
+    };
     $('btn-cfg-cost-reload').onclick = loadConfigConsole;
     $('btn-cfg-cost-save').onclick = async () => {
       try {

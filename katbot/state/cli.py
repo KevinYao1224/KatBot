@@ -100,7 +100,9 @@ def export_state_bundle_dict(
         psyche_state = {
             "mood": conn.get_state("mood"),
             "energy_reservoirs": conn.get_state("energy_reservoirs"),
+            "energy_adaptive": conn.get_state("energy_adaptive"),
             "chatter_brake": conn.get_state("chatter_brake"),
+            "proactive_state": conn.get_state("proactive_state"),
         }
 
         return {
@@ -222,7 +224,23 @@ def export_state_markdown(
     lines.append("## 二、拟人身心状态与 ROI（Psyche & ROI）")
     mood_d = psy.get("mood") or {}
     res_d = psy.get("energy_reservoirs") or {}
-    lines.append(f"- 连续心情条：{mood_d.get('score', 50.0)}/100 (last_vibe={mood_d.get('last_vibe', 'neutral')})")
+    ea_d = psy.get("energy_adaptive") or {}
+    pro_d = psy.get("proactive_state") or {}
+    lines.append(
+        f"- 连续心情条：{mood_d.get('score', 50.0)}/100 "
+        f"(last_vibe={mood_d.get('last_vibe', 'neutral')}, long_ema={mood_d.get('long_ema', 50.0)}, "
+        f"pos×{mood_d.get('pos_gain', 1.0)} / neg×{mood_d.get('neg_gain', 1.0)} / bias={mood_d.get('delta_bias', 0.0):+.2f})"
+    )
+    if ea_d:
+        lines.append(
+            f"- 精力节奏自适应：ema={ea_d.get('energy_ema', 0.56):.2f}, "
+            f"tick×{ea_d.get('tick_pace_mult', 1.0)}, at×{ea_d.get('at_willingness_mult', 1.0)}, "
+            f"proactive×{ea_d.get('proactive_pace_mult', 1.0)}"
+        )
+    if pro_d:
+        lines.append(
+            f"- 主动挑起话题：近7天触发 {len(pro_d.get('trigger_ts') or [])} 次"
+        )
     if res_d:
         lines.append(
             f"- 四池 ODE 余额 ({res_d.get('month_key', '-')})："
@@ -342,7 +360,13 @@ async def import_state_bundle_dict(
             if include_handoff:
                 conn.clear_handoff()
             if include_psyche:
-                for k in ("mood", "energy_reservoirs", "chatter_brake"):
+                for k in (
+                    "mood",
+                    "energy_reservoirs",
+                    "energy_adaptive",
+                    "chatter_brake",
+                    "proactive_state",
+                ):
                     conn.delete_state(k)
             if include_roi:
                 conn.clear_roi_stats()
@@ -469,7 +493,13 @@ async def import_state_bundle_dict(
         imported_psyche = 0
         if include_psyche and isinstance(data.get("psyche"), dict):
             psy = data["psyche"]
-            for state_key in ("mood", "energy_reservoirs", "chatter_brake"):
+            for state_key in (
+                "mood",
+                "energy_reservoirs",
+                "energy_adaptive",
+                "chatter_brake",
+                "proactive_state",
+            ):
                 val = psy.get(state_key)
                 if isinstance(val, dict):
                     conn.set_state(state_key, val)

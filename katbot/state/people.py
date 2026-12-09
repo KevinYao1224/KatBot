@@ -46,6 +46,7 @@ class AtGateEvaluation:
     p_joy: float = 0.5  # 该用户历史触发心情增加的条件概率
     expected_cost_tokens: float = 8000.0  # 响应该用户 @ 的预期等效 Token 消耗
     roi: float = 0.5  # 相对性价比比值
+    prob_mult: float = 1.0  # 外部叠加乘子（如精力死区意愿乘子 * 私聊权重系数）
 
 
 class PeopleStateManager:
@@ -251,6 +252,7 @@ class PeopleStateManager:
         *,
         energy_factor: float = 1.0,
         roi_factor: float = 1.0,
+        prob_mult: float = 1.0,
         p_joy: float = 0.5,
         expected_cost_tokens: float = 8000.0,
         roi: float = 0.5,
@@ -281,6 +283,7 @@ class PeopleStateManager:
                 p_joy=p_joy,
                 expected_cost_tokens=expected_cost_tokens,
                 roi=roi,
+                prob_mult=1.0,
             )
 
         prof = self._get_or_create(uid)
@@ -299,9 +302,10 @@ class PeopleStateManager:
         affinity_mult = math.exp(self._cfg.affinity_weight * affinity)
         e_fac = max(0.0, float(energy_factor))
         r_fac = max(0.25, float(roi_factor))
+        p_mult = max(0.0, float(prob_mult))
 
-        if e_fac <= 0.0:
-            # 电量告急（<15%）：直接冻结普通群友 @（0 Token 保电）
+        if e_fac <= 0.0 or p_mult <= 0.0:
+            # 电量告急（<15%）或乘子归零：直接冻结普通群友 @/私聊（0 Token 保电）
             accept_prob = 0.0
         else:
             raw_prob = (
@@ -311,6 +315,7 @@ class PeopleStateManager:
                 * affinity_mult
                 * e_fac
                 * r_fac
+                * p_mult
             )
             accept_prob = max(
                 self._cfg.min_at_accept_prob,
@@ -335,6 +340,7 @@ class PeopleStateManager:
             p_joy=round(p_joy, 4),
             expected_cost_tokens=round(expected_cost_tokens, 1),
             roi=round(roi, 4),
+            prob_mult=round(p_mult, 4),
         )
 
     def roll_at_acceptance(
@@ -345,17 +351,19 @@ class PeopleStateManager:
         rng_value: float | None = None,
         energy_factor: float = 1.0,
         roi_factor: float = 1.0,
+        prob_mult: float = 1.0,
         p_joy: float = 0.5,
         expected_cost_tokens: float = 8000.0,
         roi: float = 0.5,
     ) -> tuple[bool, AtGateEvaluation]:
-        """登记一次 @ 尝试并按个体概率门控决定是否接受唤醒。"""
+        """登记一次 @ 或普通私聊尝试并按个体概率门控决定是否接受唤醒。"""
         ts = now if now is not None else time.time()
         ev = self.evaluate_at_gate(
             user_id,
             ts,
             energy_factor=energy_factor,
             roi_factor=roi_factor,
+            prob_mult=prob_mult,
             p_joy=p_joy,
             expected_cost_tokens=expected_cost_tokens,
             roi=roi,

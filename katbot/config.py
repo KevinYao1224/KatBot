@@ -463,9 +463,24 @@ class EnergyConfig:
     # 极简 15 分钟防刷屏刹车（与 Token 精力正交）
     chatter_soft_msgs_15m: int = 6
     chatter_hard_msgs_15m: int = 10
-    # 心情条参数
+    # 心情条与长期均值死区负反馈参数（死区内零梯度保留个性，越界平滑拉回）
     mood_baseline: float = 50.0
     mood_half_life_hours: float = 4.0
+    mood_deadband_low: float = 30.0
+    mood_deadband_high: float = 70.0
+    mood_ema_hours: float = 48.0
+    mood_adapt_rate: float = 0.08
+    # 精力消耗节奏死区负反馈参数（死区内零梯度，长期过快/过慢时微调动态状态乘子）
+    energy_deadband_low: float = 0.35
+    energy_deadband_high: float = 0.78
+    energy_ema_hours: float = 24.0
+    energy_adapt_rate: float = 0.06
+    # 主动挑起话题（非齐次泊松 0-Token 触发，非硬指标软目标每天 1-2 次）
+    proactive_enabled: bool = True
+    proactive_target_per_day: float = 1.5
+    proactive_min_cooldown_hours: float = 3.0
+    proactive_quiet_min_minutes: float = 15.0
+    proactive_self_monologue_cooldown_hours: float = 8.0
     # 预期消耗 ROI 与探索加成参数
     roi_base_cost_tokens: float = 8_000.0
     roi_prior_alpha: float = 1.5
@@ -509,6 +524,7 @@ class ProfilesConfig:
     active_talker_bonus_cap: float = 1.0  # 正常聊天较活跃的群友最多额外获得的每小时目标加成
     active_talker_log_weight: float = 0.35  # 正常发言频率与目标值的对数关联权重
     affinity_weight: float = 0.70  # 好感系数 affinity ∈ [-1, 1] 对响应概率的指数修正强度
+    private_at_prob_mult: float = 1.0  # 普通用户私聊相对群内 @ 的响应概率倍率（默认 1.0 与群 @ 一致）
     open_chat_brief_max_people: int = 4  # open_chat 末尾最多附带几名眼熟群友的极简提示
 
 

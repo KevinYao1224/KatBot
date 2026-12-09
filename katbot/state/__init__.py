@@ -14,8 +14,11 @@ from .long_term import LongTermMemoryState, MemoryManager, RecallHit, RecallResu
 from .manager import BotState, SessionBudget, WakeStateSnapshot
 from .people import AtGateEvaluation, PeopleStateManager, UserProfileManager
 from .plans import PlanStateManager
+from .proactive import ProactiveCandidate, ProactiveEvaluation, ProactiveTopicManager
 from .psyche import (
     VIBE_MOOD_DELTAS,
+    EnergyAdaptiveSnapshot,
+    EnergyPaceController,
     EnergySnapshot,
     HomeostasisMonitor,
     HomeostasisSnapshot,
@@ -34,6 +37,8 @@ from .tools import register_state_tools
 __all__ = [
     "AtGateEvaluation",
     "BotState",
+    "EnergyAdaptiveSnapshot",
+    "EnergyPaceController",
     "EnergySnapshot",
     "HomeostasisMonitor",
     "HomeostasisSnapshot",
@@ -43,6 +48,9 @@ __all__ = [
     "MoodTracker",
     "PeopleStateManager",
     "PlanStateManager",
+    "ProactiveCandidate",
+    "ProactiveEvaluation",
+    "ProactiveTopicManager",
     "PsycheSnapshot",
     "PsycheStateManager",
     "ROIEvaluation",

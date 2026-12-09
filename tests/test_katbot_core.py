@@ -2640,6 +2640,417 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(imp_res["roi_stats"], 1)
         self.assertEqual(imp_res["feeds"], 1)
 
+    async def test_v150_ode_cold_start_recovers_hour_energy_smoothly(self) -> None:
+        """验证 v1.5.0 线上 ODE 冷启动修复：库里已有历史消耗且无 energy_reservoirs 时，空闲期间能从最近消耗时刻平滑回充而非卡死 0%。"""
+        from katbot.store.db import KatBotDB
+        from katbot.state.psyche import TokenEnergyEngine, local_day_key
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir / "ode_cold_start"
+        cfg.energy.hourly_effective_budget = 100_000
+        cfg.energy.daily_effective_budget = 500_000
+        cfg.energy.weekly_effective_budget = 2_500_000
+        cfg.energy.monthly_effective_budget = 8_000_000
+        db = KatBotDB(cfg.db_path)
+        try:
+
+            base_ts = 1_760_000_000.0
+            # 直接写历史 token_usage（模拟旧版本升级过来，尚未写入 energy_reservoirs）
+            db.record_token_usage(
+                ts=base_ts,
+                day_key=local_day_key(base_ts),
+                role="main",
+                model="qwen3.8-flash",
+                prompt_tokens=140_000,
+                cached_tokens=0,
+                completion_tokens=0,
+                reasoning_tokens=0,
+                effective_tokens=140_000.0,
+            )
+            self.assertIsNone(db.get_state("energy_reservoirs"))
+
+            eng = TokenEnergyEngine(db, cfg.energy, cfg.session, cfg.rhythm)
+            # 20 分钟后（仍在 60 分钟窗口内，但已空闲 20 分钟）：应以 base_ts 为锚点落盘并平滑回充，不再卡死 0%
+            snap_20m = eng.evaluate(base_ts + 1200.0)
+            self.assertIsNotNone(db.get_state("energy_reservoirs"))
+            self.assertGreater(snap_20m.hour_energy_pct, 5.0)
+            self.assertGreater(snap_20m.remaining_hour, 5_000.0)
+
+            # 再过 20 分钟，小时池继续单调平滑上升
+            snap_40m = eng.evaluate(base_ts + 2400.0)
+            self.assertGreater(snap_40m.remaining_hour, snap_20m.remaining_hour)
+        finally:
+            db.close()
+
+    async def test_v150_ordinary_private_dm_gated_like_group_at(self) -> None:
+        """验证 v1.5.0 普通用户私聊与群内 @ 统一走个体概率门控、private_at_prob_mult、冷却与低电冻结。"""
+        from katbot.store.models import Message
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir / "ordinary_dm_gate"
+        cfg.bot.admin_ids = ["999999"]
+        cfg.bot.special_private_ids = ["888888"]
+        cfg.profiles.base_at_accept_prob = 0.50
+        cfg.profiles.private_at_prob_mult = 1.20
+        cfg.rhythm.at_wake_cooldown_sec = 60.0
+        cfg.rhythm.sleep_start_hour = 2
+        cfg.rhythm.sleep_end_hour = 7
+
+        transport = MockTransport()
+        llm = MockLLMClient(scripted_responses=[])
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        try:
+            # 1. private_at_prob_mult 生效：普通私聊评估概率高于普通群 @（未超上限时）
+            ev_group = app.state.evaluate_at_gate("50001", is_private=False)
+            ev_priv = app.state.evaluate_at_gate("50001", is_private=True)
+            self.assertGreater(ev_priv.accept_prob, ev_group.accept_prob)
+            self.assertAlmostEqual(ev_priv.prob_mult, 1.20, places=2)
+
+            # 2. 普通用户发私聊，在允许概率下触发 WakeReason.AT_BOT + is_private_dm=True
+            cfg.profiles.base_at_accept_prob = 1.0
+            cfg.profiles.max_at_accept_prob = 1.0
+            app.state.psyche.rhythm._state = app.state.psyche.rhythm.state  # keep resting
+            # 固定白天时间戳避免深夜休眠干扰
+            day_ts = 1_760_000_000.0
+            dm1 = Message(
+                chat_id="private:50001",
+                chat_type="private",
+                sender_id="50001",
+                sender_name="路人甲",
+                content="在吗，聊两句",
+                created_at=day_ts,
+            )
+            # 确保不处于睡眠判定
+            cfg.rhythm.ignore_at_during_sleep = False
+            await app._handle_incoming_message(dm1, "路人甲")
+            wakes = app.bus.drain_wakes()
+            self.assertEqual(len(wakes), 1)
+            self.assertEqual(wakes[0].reason, WakeReason.AT_BOT)
+            self.assertTrue(wakes[0].meta.get("is_private_dm"))
+
+            # 3. 冷却期内连续发私聊被拦截（不产生第二个强唤醒，留存未读池）
+            dm2 = Message(
+                chat_id="private:50001",
+                chat_type="private",
+                sender_id="50001",
+                sender_name="路人甲",
+                content="怎么不回我？",
+                created_at=day_ts + 5.0,
+            )
+            await app._handle_incoming_message(dm2, "路人甲")
+            self.assertEqual(len(app.bus.drain_wakes()), 0)
+
+            # 4. 电量告急（critical）时普通私聊概率归零冻结，但管理员私聊仍豁免
+            app.scheduler._last_at_wake_at = 0.0
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="mock",
+                prompt_tokens=cfg.energy.hourly_effective_budget,
+                now=day_ts + 120.0,
+            )
+            dm3 = Message(
+                chat_id="private:50001",
+                chat_type="private",
+                sender_id="50001",
+                sender_name="路人甲",
+                content="低电私聊",
+                created_at=day_ts + 125.0,
+            )
+            await app._handle_incoming_message(dm3, "路人甲")
+            self.assertEqual(len(app.bus.drain_wakes()), 0)
+
+            admin_dm = Message(
+                chat_id="private:999999",
+                chat_type="private",
+                sender_id="999999",
+                sender_name="开发者",
+                content="紧急检查",
+                created_at=day_ts + 130.0,
+            )
+            await app._handle_incoming_message(admin_dm, "开发者")
+            admin_wakes = app.bus.drain_wakes()
+            self.assertEqual(len(admin_wakes), 1)
+            self.assertEqual(admin_wakes[0].reason, WakeReason.ADMIN_MESSAGE)
+        finally:
+            await app.stop()
+
+    async def test_v150_proactive_topic_initiation_and_guards(self) -> None:
+        """验证 v1.5.0 主动挑起话题：与精力/心情/群点入及@频次正相关、静默与防独白护栏、触发唤醒附带双随机联想。"""
+        from katbot.store.models import Message, WakeSignal
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir / "proactive_topic"
+        cfg.energy.proactive_enabled = True
+        cfg.energy.proactive_target_per_day = 2.0
+        cfg.energy.proactive_min_cooldown_hours = 3.0
+        cfg.energy.proactive_quiet_min_minutes = 15.0
+        cfg.energy.proactive_self_monologue_cooldown_hours = 8.0
+
+        transport = MockTransport()
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(
+                    content="看看群里聊什么",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc1",
+                            name="close_session",
+                            arguments={"short_term_memo": "先潜水", "session_vibe": "neutral"},
+                        )
+                    ],
+                )
+            ]
+        )
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        try:
+            now = time.time()
+            # 准备 3 个活跃群：
+            # group:hot —— 40 分钟前群友发过话，且 Bot 常点入常回应 @（应为高权重候选）
+            # group:recent —— 3 分钟前刚有人说话（<15m 应被静默护栏跳过）
+            # group:mono —— 2 小时前最后一句是 Bot 自己发的（<8h 应被防独白护栏跳过）
+            app.db.append_message(
+                Message(
+                    chat_id="group:hot",
+                    chat_type="group",
+                    sender_id="1001",
+                    sender_name="阿强",
+                    content="今天天气不错",
+                    created_at=now - 2400.0,
+                ),
+                chat_name="热聊群",
+            )
+            app.db.append_message(
+                Message(
+                    chat_id="group:recent",
+                    chat_type="group",
+                    sender_id="1002",
+                    sender_name="小红",
+                    content="刚刚还在聊呢",
+                    created_at=now - 180.0,
+                ),
+                chat_name="刚聊完群",
+            )
+            app.db.append_message(
+                Message(
+                    chat_id="group:mono",
+                    chat_type="group",
+                    sender_id=cfg.bot.self_id,
+                    sender_name=cfg.bot.name,
+                    content="我刚说完没人接",
+                    is_self=True,
+                    created_at=now - 7200.0,
+                ),
+                chat_name="冷场独白群",
+            )
+            # 全部标为已读（无未读）
+            for cid in ("group:hot", "group:recent", "group:mono"):
+                app.db.advance_read_cursor(cid, app.db.get_latest_seq(cid))
+
+            # 先评估一次基准权重
+            ev_base = app.state.evaluate_proactive(now)
+            self.assertTrue(ev_base.eligible)
+            cand_ids = [c.chat_id for c in ev_base.candidates]
+            self.assertEqual(cand_ids, ["group:hot"])
+            base_rate = ev_base.effective_per_day
+            base_weight = ev_base.candidates[0].weight
+
+            # 提高群点入、群 @ 响应与心情 -> 权重与触发速率严格正相关上升
+            for k in range(4):
+                app.state.record_chat_visit("group:hot", now=now - (k + 1) * 300.0)
+                app.state.record_chat_at_response("group:hot", now=now - (k + 1) * 300.0)
+            app.state.psyche.mood.apply_delta(30.0, vibe="great", now=now)
+            ev_boosted = app.state.evaluate_proactive(now)
+            self.assertGreater(ev_boosted.candidates[0].weight, base_weight)
+            self.assertGreater(ev_boosted.effective_per_day, base_rate)
+
+            # 写入 3 条长期记忆用于验证 PROACTIVE_TOPIC 唤醒会附带 >=2 条随机联想
+            for i in range(3):
+                await app.state.long_term.anote_impression(
+                    content=f"有趣的小记忆片段 #{i + 1}",
+                    scope_type="group",
+                    scope_id="group:hot",
+                    category="episode",
+                    keywords=f"记忆{i}",
+                    importance=0.8,
+                )
+
+            # 掷骰命中（rng_value=0.0 必中）
+            cand, _ev, prob = app.state.maybe_trigger_proactive_topic(
+                elapsed_sec=600.0, now=now, rng_value=0.0
+            )
+            self.assertIsNotNone(cand)
+            assert cand is not None
+            self.assertEqual(cand.chat_id, "group:hot")
+            self.assertGreater(prob, 0.0)
+
+            # 触发后立即可见冷却拦截（<3h 不允许连续再触发）
+            ev_after = app.state.evaluate_proactive(now + 60.0)
+            self.assertFalse(ev_after.eligible)
+            self.assertTrue(ev_after.reason.startswith("cooldown"))
+
+            # 验证 PROACTIVE_TOPIC 唤醒快照附带 >=2 条随机联想与反尬聊引导
+            sig = WakeSignal(
+                reason=WakeReason.PROACTIVE_TOPIC,
+                priority=15,
+                chat_id="group:hot",
+                summary="想进热聊群冒个泡",
+            )
+            snap = app.state.build_wake_snapshot(sig, now=now)
+            self.assertGreaterEqual(len(snap.serendipity_sparks), 2)
+            obs = app.context_builder.build_wake_observation(sig)
+            self.assertIn("冒个泡", obs)
+            self.assertIn("不要强行尬聊" if "不要强行尬聊" in obs else "别强行尬聊", obs)
+        finally:
+            await app.stop()
+
+    async def test_v150_dual_deadband_adaptive_controllers_webui_and_v2_backup(self) -> None:
+        """验证 v1.5.0 心情与精力双死区负反馈控制器（死区严格零梯度、死区外平滑调节、WebUI 重置与 v2 状态包无损导出导入）。"""
+        import httpx
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir / "dual_deadband"
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+        cfg.energy.mood_deadband_low = 30.0
+        cfg.energy.mood_deadband_high = 70.0
+        cfg.energy.mood_adapt_rate = 0.12
+        cfg.energy.energy_deadband_low = 0.35
+        cfg.energy.energy_deadband_high = 0.78
+        cfg.energy.energy_adapt_rate = 0.10
+
+        transport = MockTransport()
+        llm = MockLLMClient(scripted_responses=[])
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        await app.start()
+        try:
+            assert app.webui is not None
+            t0 = 1_760_000_000.0
+
+            # 1. 心情死区内 [30, 70] 严格零梯度：pos_gain/neg_gain/delta_bias 保持 1.0 / 1.0 / 0.0
+            m1 = app.state.psyche.mood.apply_delta(5.0, vibe="fun", now=t0)
+            self.assertEqual(m1.deadband_zone, "normal")
+            self.assertEqual(m1.pos_gain, 1.0)
+            self.assertEqual(m1.neg_gain, 1.0)
+            self.assertEqual(m1.delta_bias, 0.0)
+
+            # 2. 长期持续高心情（>70）：触发负反馈 -> pos_gain 下降、neg_gain 上升、delta_bias 为负
+            app.db.set_state(
+                "mood",
+                {
+                    "score": 92.0,
+                    "last_vibe": "great",
+                    "updated_at": t0,
+                    "long_ema": 82.0,
+                    "pos_gain": 1.0,
+                    "neg_gain": 1.0,
+                    "delta_bias": 0.0,
+                },
+            )
+            m_high = app.state.psyche.mood.sample_long_term(now=t0 + 3600.0)
+            self.assertEqual(m_high.deadband_zone, "high")
+            self.assertLess(m_high.pos_gain, 1.0)
+            self.assertGreater(m_high.neg_gain, 1.0)
+            self.assertLess(m_high.delta_bias, 0.0)
+
+            # 3. 长期持续低心情（<30）：触发负反馈 -> pos_gain 上升、neg_gain 下降、delta_bias 为正
+            app.db.set_state(
+                "mood",
+                {
+                    "score": 12.0,
+                    "last_vibe": "awkward",
+                    "updated_at": t0 + 3600.0,
+                    "long_ema": 18.0,
+                    "pos_gain": 1.0,
+                    "neg_gain": 1.0,
+                    "delta_bias": 0.0,
+                },
+            )
+            m_low = app.state.psyche.mood.sample_long_term(now=t0 + 7200.0)
+            self.assertEqual(m_low.deadband_zone, "low")
+            self.assertGreater(m_low.pos_gain, 1.0)
+            self.assertLess(m_low.neg_gain, 1.0)
+            self.assertGreater(m_low.delta_bias, 0.0)
+
+            # 4. 精力死区内 [0.35, 0.78] 严格零梯度
+            e_mid = app.state.psyche.energy_engine.evaluate(t0)
+            # 先把 energy_ema 设在死区中点 0.55，并用一个中段精力快照采样
+            app.db.set_state(
+                "energy_adaptive",
+                {
+                    "energy_ema": 0.55,
+                    "tick_pace_mult": 1.0,
+                    "at_willingness_mult": 1.0,
+                    "proactive_pace_mult": 1.0,
+                    "updated_at": t0,
+                },
+            )
+            e_mid.hour_energy = 0.55
+            e_mid.day_energy = 0.55
+            e_mid.week_energy = 0.80
+            e_mid.month_energy = 0.90
+            ea_norm = app.state.psyche.energy_pace.sample(e_mid, now=t0 + 600.0, is_sleeping=False)
+            self.assertEqual(ea_norm.deadband_zone, "normal")
+            self.assertEqual(ea_norm.tick_pace_mult, 1.0)
+            self.assertEqual(ea_norm.at_willingness_mult, 1.0)
+            self.assertEqual(ea_norm.proactive_pace_mult, 1.0)
+
+            # 5. 精力长期耗尽过快（<0.35）：tick_pace_mult 上升（更省流）、at_willingness_mult & proactive_pace_mult 下降
+            app.db.set_state(
+                "energy_adaptive",
+                {
+                    "energy_ema": 0.15,
+                    "tick_pace_mult": 1.0,
+                    "at_willingness_mult": 1.0,
+                    "proactive_pace_mult": 1.0,
+                    "updated_at": t0,
+                },
+            )
+            e_low = app.state.psyche.energy_engine.evaluate(t0)
+            e_low.hour_energy = 0.10
+            e_low.day_energy = 0.15
+            e_low.week_energy = 0.50
+            e_low.month_energy = 0.80
+            ea_fast = app.state.psyche.energy_pace.sample(e_low, now=t0 + 3600.0, is_sleeping=False)
+            self.assertEqual(ea_fast.deadband_zone, "fast_burn")
+            self.assertGreater(ea_fast.tick_pace_mult, 1.0)
+            self.assertLess(ea_fast.at_willingness_mult, 1.0)
+            self.assertLess(ea_fast.proactive_pace_mult, 1.0)
+
+            # 6. 验证 v2 状态包完整导出并还原 energy_adaptive / proactive_state / mood 自适应参数
+            app.state.record_chat_visit("group:1234", now=t0)
+            async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
+                ov = (await client.get("/api/overview")).json()
+                self.assertIn("energy_adaptive", ov["psyche"])
+                self.assertIn("proactive", ov)
+                self.assertEqual(ov["psyche"]["energy_adaptive"]["deadband_zone"], "fast_burn")
+                self.assertGreater(ov["psyche"]["mood"]["pos_gain"], 1.0)
+
+                bundle = (await client.get("/api/state/export", params={"fmt": "json"})).json()
+                self.assertIsNotNone(bundle["psyche"]["energy_adaptive"])
+                self.assertIsNotNone(bundle["psyche"]["proactive_state"])
+
+                # 7. WebUI 一键重置自适应系数回 1.0 / 0.0
+                r_rst = await client.post("/api/state/reset_adaptive", json={})
+                self.assertEqual(r_rst.status_code, 200)
+                rst_data = r_rst.json()
+                self.assertEqual(rst_data["mood"]["pos_gain"], 1.0)
+                self.assertEqual(rst_data["mood"]["delta_bias"], 0.0)
+                self.assertEqual(rst_data["energy_adaptive"]["tick_pace_mult"], 1.0)
+                self.assertEqual(rst_data["energy_adaptive"]["at_willingness_mult"], 1.0)
+
+                # 8. 再通过 WebUI /api/state/import 覆盖导入，确认自适应状态无损恢复
+                r_imp = await client.post(
+                    "/api/state/import", json={"bundle": bundle, "replace": True}
+                )
+                self.assertEqual(r_imp.status_code, 200)
+                self.assertEqual(
+                    app.state.psyche.energy_pace.evaluate().deadband_zone, "fast_burn"
+                )
+                self.assertGreater(app.state.psyche.mood.evaluate().pos_gain, 1.0)
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
