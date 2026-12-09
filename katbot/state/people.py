@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from ..config import BotIdentityConfig, ProfilesConfig
 from ..store.db import KatBotDB
 from ..store.models import UserProfile
+from ..utils import format_relative_time
 
 
 @dataclass(slots=True)
@@ -433,33 +434,87 @@ class PeopleStateManager:
         prof.updated_at = time.time()
         return self._db.upsert_user_profile(prof)
 
-    def format_briefs_for_speakers(self, sender_ids: list[str]) -> str:
-        """为 open_chat 生成极简眼熟提示（仅针对刚发言的 2-4 名已有印象/好感波动的群友）。"""
+    def format_briefs_for_speakers(
+        self,
+        sender_ids: list[str],
+        *,
+        trigger_user_id: str | None = None,
+        preview_earliest_ts: float = 0.0,
+        preview_earliest_ts_by_uid: dict[str, float] | None = None,
+        now: float | None = None,
+    ) -> str:
+        """为醒来预览 / open_chat 生成极简眼熟提示（v1.8.2：触发人增强 + 非重复最近互动锚点）。"""
         if not self._cfg.enabled or self._cfg.open_chat_brief_max_people <= 0:
             return ""
+        current = now if now is not None else time.time()
+        trig_uid = str(trigger_user_id or "").strip()
+        ordered_ids: list[str] = []
+        if trig_uid:
+            ordered_ids.append(trig_uid)
+        ordered_ids.extend(sender_ids)
+
         seen: set[str] = set()
         lines: list[str] = []
-        for uid in sender_ids:
+        for uid in ordered_ids:
             if not uid or uid in seen or uid in ("system", self._bot_cfg.self_id):
                 continue
             seen.add(uid)
             prof = self._db.get_user_profile(uid)
             if prof is None:
                 continue
-            if not prof.impression and abs(prof.affinity) < 0.05 and prof.familiarity == "陌生":
+            is_trig = bool(trig_uid and uid == trig_uid)
+            has_last_inter = bool(prof.last_interaction_summary)
+            if (
+                not is_trig
+                and not prof.impression
+                and not has_last_inter
+                and abs(prof.affinity) < 0.05
+                and prof.familiarity == "陌生"
+            ):
                 continue
             aff_tag = ""
             if not self.is_exempt_user(uid) and abs(prof.affinity) >= 0.05:
                 aff_tag = f"/好感{prof.affinity:+.2f}"
-            short_imp = (prof.impression[:32] + "…") if len(prof.impression) > 32 else prof.impression
+            imp_cap = 60 if is_trig else 32
+            short_imp = (
+                (prof.impression[:imp_cap] + "…")
+                if len(prof.impression) > imp_cap
+                else prof.impression
+            )
             desc = short_imp or "暂无详细印象"
+
+            # 仅当最近一次互动早于该人所在预览窗口（或超过 10 分钟）时附带，防止与眼前原话重复
+            inter_part = ""
+            if prof.last_interaction_summary:
+                last_at = float(prof.last_interaction_at or 0.0)
+                eff_earliest = (
+                    preview_earliest_ts_by_uid.get(uid, preview_earliest_ts)
+                    if preview_earliest_ts_by_uid is not None
+                    else preview_earliest_ts
+                )
+                not_in_preview = (
+                    eff_earliest <= 0.0
+                    or last_at <= 0.0
+                    or last_at < (eff_earliest - 60.0)
+                    or (current - last_at) >= 600.0
+                )
+                if not_in_preview:
+                    rel = format_relative_time(last_at, current) if last_at > 0 else "之前"
+                    s_txt = prof.last_interaction_summary
+                    if len(s_txt) > 36:
+                        s_txt = s_txt[:35].rstrip() + "…"
+                    inter_part = f" · 上次互动({rel}): {s_txt}"
+
             canonical = prof.canonical_name or prof.last_nickname or uid
             cur_tag = (
                 f" / 现名:{prof.last_nickname}"
                 if prof.last_nickname and prof.last_nickname.casefold() != canonical.casefold()
                 else ""
             )
-            lines.append(f"- {canonical}（{prof.familiarity}{cur_tag}{aff_tag}）：{desc}")
+            trig_tag = " · 刚找你" if is_trig else ""
+            lines.append(
+                f"- {canonical}（{prof.familiarity}{cur_tag}{aff_tag}{trig_tag}）：{desc}{inter_part}"
+            )
             if len(lines) >= self._cfg.open_chat_brief_max_people:
                 break
         if not lines:
@@ -479,13 +534,21 @@ class PeopleStateManager:
                 f"近期互动：近15分钟 @ 了 {ev.attempts_15m} 次，近1小时成功 @ 醒 {ev.success_60m} 次（稳态目标约 {ev.target_per_hour:.1f} 次/h），正常发言 {ev.normal_msgs_60m} 条"
             )
         cur_nick = prof.last_nickname or canonical
+        last_inter_line = ""
+        if prof.last_interaction_summary:
+            rel = (
+                format_relative_time(prof.last_interaction_at, now)
+                if prof.last_interaction_at > 0
+                else "之前"
+            )
+            last_inter_line = f"\n上次互动（{rel}）：{prof.last_interaction_summary}"
         return (
             f"【人物印象档案：{canonical}】\n"
             f"固定称呼（唯一识别名）：{canonical}\n"
             f"当前群名片/昵称：{cur_nick}\n"
             f"曾用昵称/外号：{aliases_str}\n"
             f"熟络度：{prof.familiarity}\n"
-            f"个人印象：{prof.impression or '(暂时没什么特别印象)'}\n"
+            f"个人印象：{prof.impression or '(暂时没什么特别印象)'}{last_inter_line}\n"
             f"{at_line}"
         )
 

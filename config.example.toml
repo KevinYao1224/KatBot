@@ -50,6 +50,12 @@ access_token = ""
 # 连发多条短句之间的拟人打字停顿（秒）
 send_interval_min_sec = 0.8
 send_interval_max_sec = 2.2
+# Plane 1 拟人异步发射队列（PacedOutbox）：同群相邻间隔、跨群错峰与温和极端刷屏保护
+outbox_same_chat_min_sec = 2.0
+outbox_same_chat_max_sec = 5.5
+outbox_cross_chat_min_sec = 0.8
+outbox_cross_chat_max_sec = 2.2
+outbox_extreme_stale_msgs = 12
 
 [llm]
 # "openai" 使用下方 OpenAI-Compatible 配置；"mock" 为离线模拟
@@ -98,6 +104,9 @@ active_brief_rest_max_sec = 18.0
 # 非活跃（休息）期最低 4 分钟瞥一眼（240-600 秒随机），主要判断是否变得活跃
 rest_tick_min_sec = 240.0
 rest_tick_max_sec = 600.0
+# 休息期无 @ 时至少攒满 N 条未读才心跳唤醒（过滤单条碎句空转；超时兜底 15 分钟哪怕 1 条也看一眼）
+rest_min_unread = 2
+rest_max_unread_age_sec = 900.0
 # 深夜睡眠期极低频巡检（秒）
 sleep_tick_min_sec = 1200.0
 sleep_tick_max_sec = 3000.0
@@ -163,7 +172,7 @@ roi_exploration_weight = 0.12
 feed_mood_per_10k = 1.5
 feed_mood_max_bonus = 12.0
 # 精力处于平稳段时后台记忆巩固的蓄水最小消息数
-consolidation_batch_min_msgs = 10
+consolidation_batch_min_msgs = 16
 
 [profiles]
 # 群成员个人印象档案 + 个体 @ 硬性概率忽略与负反馈稳态门控
@@ -190,6 +199,14 @@ open_chat_brief_max_people = 4
 handoff_tail_count = 8
 # 点进未读很多的群聊时，默认只展示最底部最新几条原文
 open_chat_latest_count = 8
+# 醒来快照自动内联最优先目标/未读会话（支持多群并发展开，统一人物与记忆池，无群间隔离）
+wake_preview_enabled = true
+wake_preview_messages = 5
+wake_preview_max_chars = 450
+wake_preview_active_messages = 10
+wake_preview_active_max_chars = 900
+wake_preview_max_chats = 3
+wake_preview_total_max_chars = 1600
 # 相对向上翻一屏的条数
 scroll_page_size = 12
 # 近景高清原文基础边界（默认 100 条 / 4 小时；会根据未读数与距上次唤醒时长自动放宽，最高 2.5x 条数 / 3x 时长）
@@ -210,14 +227,18 @@ max_steps = 8
 # 达到预算 80% 时注入温和收尾提示，100% 时强制交接退出
 soft_limit_ratio = 0.8
 max_messages_sent = 2
-# ACTIVE 活跃连续发言模式预算上限（允许单轮连续发言 7-8 条 + 多次 listen_chat）
+# 非活跃期跨群批处理单轮总发言上限（单群仍受 max_messages_sent 约束）
+rest_batch_max_messages = 4
+# ACTIVE 活跃连续发言模式预算上限（允许单轮连续发言 7-8 条）
 active_max_duration_sec = 180.0
 active_max_steps = 20
 active_max_messages_sent = 8
-# listen_chat 连续对话默认/最大单次等待秒数与连发防抖
+# listen_chat 副轨连续盯屏等待秒数与单轮防退化硬限次（普通群聊默认 1 次，私聊/管理员 3 次）
 default_listen_wait_sec = 18.0
 max_listen_wait_sec = 35.0
 listen_debounce_sec = 2.5
+max_listen_calls_group = 1
+max_listen_calls_private = 3
 # 思考期间群里突然新刷超过该条数时触发过时提醒
 stale_check_threshold = 12
 
@@ -227,6 +248,13 @@ enable_background_consolidation = true
 consolidation_two_stage = true
 serendipity_count = 1
 recall_default_top_k = 6
+# 醒来混合 Embedding RAG 高阈值预注入（touch=False 防永生、短超时降级 FTS5、宁缺毋滥）
+wake_rag_enabled = true
+wake_rag_top_k = 3
+wake_rag_min_vec_sim = 0.50
+wake_rag_min_fts_rel = 0.45
+wake_rag_max_chars = 200
+wake_rag_timeout_sec = 1.5
 default_half_life_days = 14.0
 archive_score_threshold = 0.12
 # 中期记忆笔记板硬性容量限制（常驻注入醒来上下文，满额需先删再写）

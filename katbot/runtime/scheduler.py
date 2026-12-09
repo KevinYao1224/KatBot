@@ -13,6 +13,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
@@ -57,10 +58,34 @@ class CognitiveScheduler:
         self._last_tick_at: float = time.time()
         # per-plan 提醒退避记录：{plan_id: (last_reminded_ts, remind_count)}
         self._plan_reminded: dict[int, tuple[float, int]] = {}
+        # 调度器故障恢复与健康遥测
+        self._consecutive_errors: int = 0
+        self._last_error: str = ""
+        self._last_error_at: float = 0.0
+        self._error_backoff_base_sec: float = 2.0
+        self._fatal_event: asyncio.Event = asyncio.Event()
 
     @property
     def is_session_active(self) -> bool:
         return self._session_active
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._running and self._main_task is not None and not self._main_task.done())
+
+    @property
+    def fatal_event(self) -> asyncio.Event:
+        return self._fatal_event
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return {
+            "running": self._running,
+            "alive": self.is_alive,
+            "session_active": self._session_active,
+            "consecutive_errors": self._consecutive_errors,
+            "last_error": self._last_error,
+            "last_error_at": self._last_error_at,
+        }
 
     def is_at_in_cooldown(self, now: float | None = None) -> bool:
         """只读检查普通 @ / 私聊强唤醒当前是否处于动态冷却期内。"""
@@ -72,8 +97,25 @@ class CognitiveScheduler:
         if self._running:
             return
         self._running = True
+        self._fatal_event.clear()
+        self._consecutive_errors = 0
         self._main_task = asyncio.create_task(self._loop(), name="katbot-scheduler")
+        self._main_task.add_done_callback(self._on_main_task_done)
         logger.info("认知调度器已启动（当前节律：%s）", self._state.psyche.rhythm.state.value)
+
+    def _on_main_task_done(self, task: asyncio.Task[None]) -> None:
+        if not self._running:
+            return
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._last_error_at = time.time()
+            logger.critical("认知调度器主任务意外终止，将通知主进程退出以便守护进程拉起: %s", self._last_error)
+        else:
+            logger.critical("认知调度器主任务在 running=True 状态下意外结束")
+        self._fatal_event.set()
 
     async def stop(self) -> None:
         self._running = False
@@ -113,19 +155,38 @@ class CognitiveScheduler:
 
     async def _loop(self) -> None:
         while self._running:
-            delay = self._state.compute_next_tick_delay()
-            signal = await self._bus.get_wake(timeout=delay)
-            if not self._running:
-                break
+            try:
+                delay = self._state.compute_next_tick_delay()
+                signal = await self._bus.get_wake(timeout=delay)
+                if not self._running:
+                    break
 
-            if signal is not None:
-                batch = [signal, *self._bus.drain_wakes()]
-                chosen = max(batch, key=lambda s: (s.priority, s.created_at))
-                # 不再强行拉入 ACTIVE：即使收到管理员/特殊私聊或 @，也由模型在 Session 中自主决定是否进入 ACTIVE
-                await self.run_session_once(chosen)
-                continue
-
-            await self._handle_heartbeat_tick()
+                if signal is not None:
+                    batch = [signal, *self._bus.drain_wakes()]
+                    chosen = max(batch, key=lambda s: (s.priority, s.created_at))
+                    # 不再强行拉入 ACTIVE：即使收到管理员/特殊私聊或 @，也由模型在 Session 中自主决定是否进入 ACTIVE
+                    await self.run_session_once(chosen)
+                else:
+                    await self._handle_heartbeat_tick()
+                self._consecutive_errors = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._consecutive_errors += 1
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                self._last_error_at = time.time()
+                backoff = min(
+                    60.0,
+                    max(0.01, float(self._error_backoff_base_sec)) * (2 ** min(self._consecutive_errors - 1, 5)),
+                )
+                logger.exception(
+                    "认知调度器主循环单轮异常（连续第 %d 次），%.2fs 后自动恢复",
+                    self._consecutive_errors,
+                    backoff,
+                )
+                if not self._running:
+                    break
+                await asyncio.sleep(backoff)
 
     async def _handle_heartbeat_tick(self) -> SessionOutcome | None:
         now = time.time()

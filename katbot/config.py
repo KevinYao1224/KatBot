@@ -67,6 +67,12 @@ class TransportConfig:
     access_token: str = ""
     send_interval_min_sec: float = 0.8  # 连发多条短句之间的最小拟人间隔
     send_interval_max_sec: float = 2.2
+    # v1.9.0 Plane 1 拟人异步发射队列（PacedOutbox）节拍与温和刷屏保护
+    outbox_same_chat_min_sec: float = 2.0  # 同群批量连发相邻消息最小间隔（秒）
+    outbox_same_chat_max_sec: float = 5.5  # 同群批量连发相邻消息最大间隔（秒）
+    outbox_cross_chat_min_sec: float = 0.8  # 跨群错峰发射最小间隔（秒）
+    outbox_cross_chat_max_sec: float = 2.2  # 跨群错峰发射最大间隔（秒）
+    outbox_extreme_stale_msgs: int = 12  # 温和保护：仅突发极端刷屏 >= N 条时取消同群剩余未发草稿（0 表示不取消）
 
 
 @dataclass(slots=True)
@@ -402,6 +408,8 @@ class RhythmConfig:
     active_brief_rest_max_sec: float = 18.0
     rest_tick_min_sec: float = 240.0  # 非活跃期最低 4 分钟瞥一眼，主要判断是否变活跃
     rest_tick_max_sec: float = 600.0
+    rest_min_unread: int = 2  # v1.8.2 休息期无@时至少攒满 N 条未读才心跳唤醒（过滤单条碎句空转，设为1恢复旧行为）
+    rest_max_unread_age_sec: float = 900.0  # 休息期单条未读最长晾置兜底（15分钟），超时哪怕只有1条也放行看一眼
     sleep_tick_min_sec: float = 1200.0
     sleep_tick_max_sec: float = 3000.0
     active_idle_decay_sec: float = 120.0  # 活跃期连续无互动超过 120 秒（约 4 个 30s 心跳）滑回休息期
@@ -420,6 +428,7 @@ class RhythmConfig:
     active_cycle_hot_unread: int = 6  # 单群短时热聊触发上线水群的未读条数门槛
     active_cycle_hot_window_min: float = 10.0  # 热聊统计时间窗（分钟）
     active_idle_heartbeats_exit: int = 2  # ACTIVE 连续 N 次心跳无新未读则自然下线回 RESTING
+    active_batch_unread_trigger: int = 10  # v1.9.0 ACTIVE 期间未满心跳即攒够 N 条未读时提前触发下一波批处理
 
 
 @dataclass(slots=True)
@@ -428,6 +437,13 @@ class HorizonConfig:
 
     handoff_tail_count: int = 8  # 两次唤醒交接自动附带的最后 5-10 句原文
     open_chat_latest_count: int = 8  # 进群默认展示的最新原文条数
+    wake_preview_enabled: bool = True  # v1.8.1 醒来快照自动内联最优先会话最新原文预览，省去“看一眼就潜水”的多余 read_chat
+    wake_preview_messages: int = 5  # 普通心跳醒来内联预览最多展示的最新消息条数（0 表示关闭）
+    wake_preview_max_chars: int = 450  # v1.8.2 普通心跳醒来预览字符软预算（防止长文刷屏吹爆动态区）
+    wake_preview_active_messages: int = 10  # 高意向唤醒(@/私聊/活跃周期/计划到点)内联预览最大条数
+    wake_preview_active_max_chars: int = 900  # 高意向唤醒内联预览字符软预算
+    wake_preview_max_chats: int = 3  # v1.9.0 单次多群并发唤醒最多同时展开的会话数（1=单群模式）
+    wake_preview_total_max_chars: int = 1600  # 多群并发预览总字符硬预算（防多群叠爆动态区）
     scroll_page_size: int = 12  # 相对向上翻一屏的条数
     near_max_messages: int = 100  # 近景高清原文基础回溯条数（动态最高可扩展至 2.5x = 250 条）
     near_max_age_sec: int = 4 * 3600  # 近景高清原文基础回溯时间（4小时，动态最高可扩展至 3x = 12 小时）
@@ -446,13 +462,16 @@ class SessionConfig:
     max_duration_sec: float = 90.0  # 非活跃期单次清醒最长时长（90 秒）
     max_steps: int = 8  # 非活跃期单次 Session 最大步数
     soft_limit_ratio: float = 0.8  # 达到预算 80% 注入温和收尾提醒
-    max_messages_sent: int = 2  # 非活跃期单次 Session 最大发送消息条数（随口回一两句不进 ACTIVE）
+    max_messages_sent: int = 2  # 非活跃期单群最大发送消息条数（随口回一两句不进 ACTIVE）
+    rest_batch_max_messages: int = 4  # v1.9.0 非活跃期跨群批处理单轮总发言上限（单群仍受 max_messages_sent 限制）
     active_max_duration_sec: float = 180.0  # ACTIVE 活跃连聊单次 Session 最长时长（3 分钟）
     active_max_steps: int = 20  # ACTIVE 活跃连聊单次 Session 最大步数
     active_max_messages_sent: int = 8  # ACTIVE 活跃连聊单次允许连续发言 7-8 条
     default_listen_wait_sec: float = 18.0  # listen_chat 默认等待回复时间
     max_listen_wait_sec: float = 35.0  # listen_chat 允许的最大单次等待时间
     listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
+    max_listen_calls_group: int = 1  # v1.9.0 普通群聊单轮 listen_chat 硬限次（防副轨退化为逐条轮询）
+    max_listen_calls_private: int = 3  # 私聊/管理员 1v1 单轮 listen_chat 上限
     stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
     # v1.8.0 滚动 Compact 定长循环 + 模型按需单步 Thinking 控制
     rolling_compact_enabled: bool = True  # 开启后每步固定 4 消息窗口（静态前缀高缓存 + 滚动 Compact 摘要），O(N^2)->O(N)
@@ -515,7 +534,7 @@ class EnergyConfig:
     feed_mood_per_10k: float = 1.5
     feed_mood_max_bonus: float = 12.0
     # 精力处于 normal(35%-70%) 时后台记忆巩固蓄水门槛
-    consolidation_batch_min_msgs: int = 10
+    consolidation_batch_min_msgs: int = 16
 
 
 @dataclass(slots=True)
@@ -560,6 +579,13 @@ class MemoryConfig:
     consolidation_two_stage: bool = True  # 两阶段精确巩固（抽候选原子事实 -> 逐条混合检索旧记忆 -> 精细更新）
     serendipity_count: int = 1  # 非紧急唤醒时随机联想抽样条数（0 表示关闭）
     recall_default_top_k: int = 6
+    # v1.8.2 醒来混合 Embedding RAG 高阈值预注入（touch=False、短超时降级、宁缺毋滥）
+    wake_rag_enabled: bool = True
+    wake_rag_top_k: int = 3
+    wake_rag_min_vec_sim: float = 0.50  # 向量余弦相似度硬门槛（不达标不注入，防止噪声污染）
+    wake_rag_min_fts_rel: float = 0.45  # 降级纯 FTS5 时的相关性硬门槛
+    wake_rag_max_chars: int = 200  # 预注入记忆总字数硬上限
+    wake_rag_timeout_sec: float = 1.5  # 外部 Embedding 短超时，超时自动静默降级为 FTS5
     default_half_life_days: float = 14.0  # 默认记忆衰减半衰期
     archive_score_threshold: float = 0.12  # 衰减到该阈值以下转入软归档
     # 中期记忆笔记板硬性容量限制（低开销常驻注入醒来上下文，满额需先删再写）

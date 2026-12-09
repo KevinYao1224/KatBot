@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS chats (
     chat_type TEXT NOT NULL,
     name TEXT NOT NULL,
     last_active_at REAL NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active'
+    status TEXT NOT NULL DEFAULT 'active',
+    last_interaction_summary TEXT NOT NULL DEFAULT '',
+    last_interaction_at REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -175,6 +177,8 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     affinity REAL NOT NULL DEFAULT 0.0,
     at_attempt_ts_json TEXT NOT NULL DEFAULT '[]',
     at_success_ts_json TEXT NOT NULL DEFAULT '[]',
+    last_interaction_summary TEXT NOT NULL DEFAULT '',
+    last_interaction_at REAL NOT NULL DEFAULT 0.0,
     updated_at REAL NOT NULL
 );
 
@@ -284,6 +288,14 @@ class KatBotDB:
         }
         if "status" not in chat_cols:
             self._conn.execute("ALTER TABLE chats ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+        if "last_interaction_summary" not in chat_cols:
+            self._conn.execute(
+                "ALTER TABLE chats ADD COLUMN last_interaction_summary TEXT NOT NULL DEFAULT ''"
+            )
+        if "last_interaction_at" not in chat_cols:
+            self._conn.execute(
+                "ALTER TABLE chats ADD COLUMN last_interaction_at REAL NOT NULL DEFAULT 0.0"
+            )
 
         prof_cols = {
             str(r["name"])
@@ -292,6 +304,14 @@ class KatBotDB:
         if "canonical_name" not in prof_cols:
             self._conn.execute(
                 "ALTER TABLE user_profiles ADD COLUMN canonical_name TEXT NOT NULL DEFAULT ''"
+            )
+        if "last_interaction_summary" not in prof_cols:
+            self._conn.execute(
+                "ALTER TABLE user_profiles ADD COLUMN last_interaction_summary TEXT NOT NULL DEFAULT ''"
+            )
+        if "last_interaction_at" not in prof_cols:
+            self._conn.execute(
+                "ALTER TABLE user_profiles ADD COLUMN last_interaction_at REAL NOT NULL DEFAULT 0.0"
             )
 
         # 为历史尚未分配 canonical_name 的已有档案回填全局唯一称呼
@@ -438,16 +458,22 @@ class KatBotDB:
         now: float | None = None,
         *,
         status: str = "active",
+        preserve_left: bool = False,
     ) -> None:
         ts = now if now is not None else time.time()
+        status_expr = (
+            "CASE WHEN chats.status = 'left' THEN 'left' ELSE excluded.status END"
+            if preserve_left
+            else "excluded.status"
+        )
         self._conn.execute(
-            """
+            f"""
             INSERT INTO chats(chat_id, chat_type, name, last_active_at, status)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
                 name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
                 last_active_at = MAX(chats.last_active_at, excluded.last_active_at),
-                status = excluded.status
+                status = {status_expr}
             """,
             (chat_id, chat_type, name or chat_id, ts, status),
         )
@@ -455,7 +481,11 @@ class KatBotDB:
 
     def get_chat(self, chat_id: str) -> ChatInfo | None:
         row = self._conn.execute(
-            "SELECT chat_id, chat_type, name, last_active_at, status FROM chats WHERE chat_id = ?",
+            """
+            SELECT chat_id, chat_type, name, last_active_at, status,
+                   last_interaction_summary, last_interaction_at
+            FROM chats WHERE chat_id = ?
+            """,
             (chat_id,),
         ).fetchone()
         if not row:
@@ -466,7 +496,29 @@ class KatBotDB:
             name=row["name"],
             last_active_at=row["last_active_at"],
             status=row["status"],
+            last_interaction_summary=str(row["last_interaction_summary"] or ""),
+            last_interaction_at=float(row["last_interaction_at"] or 0.0),
         )
+
+    def update_chat_last_interaction(
+        self, chat_id: str, summary: str, at: float | None = None
+    ) -> None:
+        """记录某群/私聊最近一次真实互动一句话锚点（v1.8.2，0-Token O(1) 更新）。"""
+        cleaned = " ".join((summary or "").strip().split())
+        if not chat_id or not cleaned:
+            return
+        if len(cleaned) > 64:
+            cleaned = cleaned[:63].rstrip() + "…"
+        ts = float(at) if at is not None else time.time()
+        self._conn.execute(
+            """
+            UPDATE chats
+            SET last_interaction_summary = ?, last_interaction_at = ?
+            WHERE chat_id = ?
+            """,
+            (cleaned, ts, chat_id),
+        )
+        self._maybe_commit()
 
     def mark_chat_left(self, chat_id: str) -> None:
         """将已退出或被移出的群标记为 left，并清零未读游标以免残留红点。"""
@@ -515,7 +567,10 @@ class KatBotDB:
 
     def list_chats(self, *, include_left: bool = False, limit: int = 30) -> list[ChatInfo]:
         """列出当前活跃的群聊与私聊会话（按最近活跃时间倒序）。"""
-        sql = "SELECT chat_id, chat_type, name, last_active_at, status FROM chats"
+        sql = (
+            "SELECT chat_id, chat_type, name, last_active_at, status, "
+            "last_interaction_summary, last_interaction_at FROM chats"
+        )
         if not include_left:
             sql += " WHERE status = 'active'"
         sql += " ORDER BY last_active_at DESC LIMIT ?"
@@ -527,6 +582,8 @@ class KatBotDB:
                 name=r["name"],
                 last_active_at=float(r["last_active_at"]),
                 status=r["status"],
+                last_interaction_summary=str(r["last_interaction_summary"] or ""),
+                last_interaction_at=float(r["last_interaction_at"] or 0.0),
             )
             for r in rows
         ]
@@ -552,8 +609,14 @@ class KatBotDB:
         return str(row["chat_id"]) if row else None
 
     def append_message(self, msg: Message, chat_name: str = "") -> Message:
-        """无条件将消息写入本地消息流并返回带自增 seq 的 Message。"""
-        self.upsert_chat(msg.chat_id, msg.chat_type, chat_name or msg.chat_id, msg.created_at)
+        """无条件将消息写入本地消息流并返回带自增 seq 的 Message（is_self 不覆盖 left 且不越过未读群消息推游标）。"""
+        self.upsert_chat(
+            msg.chat_id,
+            msg.chat_type,
+            chat_name or msg.chat_id,
+            msg.created_at,
+            preserve_left=bool(msg.is_self),
+        )
         meta_obj = msg.raw.get("_katbot_meta") if isinstance(msg.raw, dict) else None
         if msg.reply_to_seq is None and isinstance(meta_obj, dict) and meta_obj.get("reply_to_pid"):
             ref_msg = self.get_message_by_platform_id(msg.chat_id, str(meta_obj["reply_to_pid"]))
@@ -582,9 +645,7 @@ class KatBotDB:
             ),
         )
         msg.seq = int(cur.lastrowid)
-        # 机器人自己发出的消息自动推进已读游标，避免把自己说的话算成未读
-        if msg.is_self:
-            self._advance_cursor_no_commit(msg.chat_id, msg.seq, msg.created_at)
+        # 所有未读查询均已过滤 m.is_self = 0，自身消息绝不盲目推进 last_read_seq（防止 Outbox 延时发信吞掉等待期内的群友未读）
         self._maybe_commit()
         return msg
 
@@ -835,6 +896,7 @@ class KatBotDB:
                 COUNT(m.seq) AS unread_count,
                 MAX(m.is_at_bot) AS has_at_bot,
                 MAX(m.created_at) AS latest_at,
+                MIN(m.created_at) AS oldest_at,
                 MAX(m.seq) AS latest_seq
             FROM chats c
             JOIN messages m ON m.chat_id = c.chat_id
@@ -854,6 +916,7 @@ class KatBotDB:
                 has_at_bot=bool(r["has_at_bot"]),
                 latest_at=float(r["latest_at"]),
                 latest_seq=int(r["latest_seq"]),
+                oldest_at=float(r["oldest_at"] or r["latest_at"]),
             )
             for r in rows
         ]
@@ -914,6 +977,8 @@ class KatBotDB:
                 c.name,
                 c.status,
                 c.last_active_at,
+                c.last_interaction_summary,
+                c.last_interaction_at,
                 COALESCE(cur.last_read_seq, 0) AS last_read_seq,
                 COALESCE(cur.updated_at, 0.0) AS cursor_updated_at,
                 COALESCE(ms.latest_seq, 0) AS latest_seq,
@@ -949,6 +1014,8 @@ class KatBotDB:
                 "name": str(r["name"]),
                 "status": str(r["status"]),
                 "last_active_at": float(r["last_active_at"]),
+                "last_interaction_summary": str(r["last_interaction_summary"] or ""),
+                "last_interaction_at": float(r["last_interaction_at"] or 0.0),
                 "last_read_seq": int(r["last_read_seq"]),
                 "cursor_updated_at": float(r["cursor_updated_at"]),
                 "latest_seq": int(r["latest_seq"]),
@@ -1521,6 +1588,8 @@ class KatBotDB:
             affinity=float(row["affinity"] or 0.0),
             at_attempt_ts=[float(x) for x in json.loads(row["at_attempt_ts_json"] or "[]")],
             at_success_ts=[float(x) for x in json.loads(row["at_success_ts_json"] or "[]")],
+            last_interaction_summary=str(row["last_interaction_summary"] or ""),
+            last_interaction_at=float(row["last_interaction_at"] or 0.0),
             updated_at=float(row["updated_at"] or 0.0),
         )
 
@@ -1588,8 +1657,9 @@ class KatBotDB:
             """
             INSERT INTO user_profiles(
                 user_id, canonical_name, last_nickname, aliases_json, impression, familiarity,
-                affinity, at_attempt_ts_json, at_success_ts_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                affinity, at_attempt_ts_json, at_success_ts_json,
+                last_interaction_summary, last_interaction_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 canonical_name = excluded.canonical_name,
                 last_nickname = excluded.last_nickname,
@@ -1599,6 +1669,8 @@ class KatBotDB:
                 affinity = excluded.affinity,
                 at_attempt_ts_json = excluded.at_attempt_ts_json,
                 at_success_ts_json = excluded.at_success_ts_json,
+                last_interaction_summary = excluded.last_interaction_summary,
+                last_interaction_at = excluded.last_interaction_at,
                 updated_at = excluded.updated_at
             """,
             (
@@ -1611,11 +1683,34 @@ class KatBotDB:
                 profile.affinity,
                 json.dumps(profile.at_attempt_ts[-60:]),
                 json.dumps(profile.at_success_ts[-60:]),
+                profile.last_interaction_summary,
+                profile.last_interaction_at,
                 profile.updated_at,
             ),
         )
         self._maybe_commit()
         return profile
+
+    def update_user_last_interaction(
+        self, user_id: str, summary: str, at: float | None = None
+    ) -> None:
+        """记录某群友最近一次真实互动一句话锚点（v1.8.2，0-Token O(1) 更新）。"""
+        uid = str(user_id or "").strip()
+        cleaned = " ".join((summary or "").strip().split())
+        if not uid or not cleaned:
+            return
+        if len(cleaned) > 64:
+            cleaned = cleaned[:63].rstrip() + "…"
+        ts = float(at) if at is not None else time.time()
+        self._conn.execute(
+            """
+            UPDATE user_profiles
+            SET last_interaction_summary = ?, last_interaction_at = ?, updated_at = MAX(updated_at, ?)
+            WHERE user_id = ?
+            """,
+            (cleaned, ts, ts, uid),
+        )
+        self._maybe_commit()
 
     def find_user_profile(self, name_or_id: str) -> UserProfile | None:
         """支持通过精确 user_id、精确唯一称呼、当前昵称或历史别名/外号查找人物档案。"""

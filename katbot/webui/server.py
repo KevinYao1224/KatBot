@@ -1042,6 +1042,7 @@ class WebUIServer:
                 },
                 "session_cfg": {
                     "max_messages_sent": app.cfg.session.max_messages_sent,
+                    "rest_batch_max_messages": app.cfg.session.rest_batch_max_messages,
                     "max_steps": app.cfg.session.max_steps,
                     "max_duration_sec": app.cfg.session.max_duration_sec,
                     "active_max_messages_sent": app.cfg.session.active_max_messages_sent,
@@ -1049,9 +1050,18 @@ class WebUIServer:
                     "active_max_duration_sec": app.cfg.session.active_max_duration_sec,
                     "default_listen_wait_sec": app.cfg.session.default_listen_wait_sec,
                     "max_listen_wait_sec": app.cfg.session.max_listen_wait_sec,
+                    "max_listen_calls_group": app.cfg.session.max_listen_calls_group,
+                    "max_listen_calls_private": app.cfg.session.max_listen_calls_private,
                 },
                 "horizon_cfg": {
                     "open_chat_latest_count": app.cfg.horizon.open_chat_latest_count,
+                    "wake_preview_enabled": app.cfg.horizon.wake_preview_enabled,
+                    "wake_preview_messages": app.cfg.horizon.wake_preview_messages,
+                    "wake_preview_max_chars": app.cfg.horizon.wake_preview_max_chars,
+                    "wake_preview_active_messages": app.cfg.horizon.wake_preview_active_messages,
+                    "wake_preview_active_max_chars": app.cfg.horizon.wake_preview_active_max_chars,
+                    "wake_preview_max_chats": app.cfg.horizon.wake_preview_max_chats,
+                    "wake_preview_total_max_chars": app.cfg.horizon.wake_preview_total_max_chars,
                     "scroll_page_size": app.cfg.horizon.scroll_page_size,
                     "near_max_messages": app.cfg.horizon.near_max_messages,
                     "near_max_age_sec": app.cfg.horizon.near_max_age_sec,
@@ -1076,10 +1086,14 @@ class WebUIServer:
             "counts": app.db.get_table_counts(),
             "runtime": {
                 "session_active": app.scheduler.is_session_active,
+                "scheduler": app.scheduler.health_snapshot(),
                 "last_at_wake_at": app.scheduler._last_at_wake_at,
                 "current_at_cooldown_sec": round(state.compute_at_cooldown(now), 1),
                 "catchup_bonus": state.compute_catchup_bonus(now),
             },
+            "outbox": (
+                app.outbox.snapshot() if getattr(app, "outbox", None) is not None else {}
+            ),
             "psyche": {
                 "rhythm": {
                     "state": rhythm.state.value,

@@ -30,6 +30,8 @@ class ChatInfo:
     name: str
     last_active_at: float = field(default_factory=time.time)
     status: str = "active"  # "active" | "left"
+    last_interaction_summary: str = ""  # v1.8.2 最近一次在该会话内的真实互动一句话锚点
+    last_interaction_at: float = 0.0
 
 
 @dataclass(slots=True)
@@ -61,6 +63,7 @@ class UnreadSummary:
     has_at_bot: bool
     latest_at: float
     latest_seq: int
+    oldest_at: float = 0.0  # 最早一条未读消息时间（供休息期超时兜底精准计时）
 
 
 @dataclass(slots=True)
@@ -107,6 +110,8 @@ class UserProfile:
     affinity: float = 0.0  # [-1.0, +1.0] Bot 对此人的喜欢/好感修正系数
     at_attempt_ts: list[float] = field(default_factory=list)  # 近期所有 @ 时间戳（含被忽略的）
     at_success_ts: list[float] = field(default_factory=list)  # 近期成功把 Bot @ 醒的时间戳
+    last_interaction_summary: str = ""  # v1.8.2 最近一次与该群友真实互动一句话锚点
+    last_interaction_at: float = 0.0
     updated_at: float = field(default_factory=time.time)
 
 

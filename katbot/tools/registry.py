@@ -33,6 +33,8 @@ class ChatViewport:
     earlier_unread_start_seq: int = 0  # 进群时跳过的更早未读起点
     earlier_unread_end_seq: int = 0  # 进群时跳过的更早未读终点
     initial_unread_count: int = 0  # 本次进群瞬间累计的未读条数（供动态翻阅上限计算）
+    wake_previewed: bool = False  # v1.8.1 是否由醒来快照自动内联预览建立（便于显式 open_chat 无损保留旧游标）
+    prev_read_cursor: int = 0  # 醒来自动预览推进游标前的原始已读游标
 
 
 @dataclass(slots=True)
@@ -48,6 +50,11 @@ class ToolExecutionContext:
     observed_spans: list[ObservedSpan] = field(default_factory=list)
     active_dynamic_tools: set[str] = field(default_factory=set)
     messages_sent_count: int = 0
+    sent_count_by_chat: dict[str, int] = field(default_factory=dict)  # v1.9.0 按群统计本轮发言条数（含已入 Outbox）
+    outbox_scheduled_count: int = 0  # v1.9.0 本轮交由 PacedOutbox 异步发射的条数
+    listen_calls_count: int = 0  # v1.9.0 本轮调用 listen_chat 总次数（防副轨退化）
+    listen_calls_group: int = 0  # v1.9.0 群聊 listen_chat 次数（独立计数）
+    listen_calls_private: int = 0  # v1.9.0 私聊 listen_chat 次数（独立计数）
     max_messages_override: int | None = None  # 由 BotState 动态裁定的本轮发言配额（切入 ACTIVE 时可实时升级）
     max_steps_override: int | None = None  # 由 BotState 动态裁定的本轮最大步数
     max_duration_override: float | None = None  # 由 BotState 动态裁定的本轮最长持续秒数
@@ -57,6 +64,8 @@ class ToolExecutionContext:
     last_send_ts: float = 0.0
     should_close: bool = False
     close_payload: dict[str, Any] = field(default_factory=dict)
+    rolling_memo: str = ""  # 当前最新滚动工作记忆（供 send_message(and_close=True) 自动复用）
+    light_interactions: list[dict[str, Any]] = field(default_factory=list)  # v1.8.2 本轮贴表情/戳一戳轻互动记录
     ref_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
     _ref_lookup: dict[tuple[str, str], str] = field(default_factory=dict)
 
@@ -66,7 +75,7 @@ class ToolExecutionContext:
         existing = self._ref_lookup.get(key)
         if existing is not None:
             return existing
-        prefix = "r" if kind == "reply" else "f"
+        prefix = "r" if kind == "reply" else ("m" if kind == "msg" else "f")
         idx = sum(1 for k in self.ref_handles if k.startswith(prefix)) + 1
         handle = f"{prefix}{idx}"
         self.ref_handles[handle] = {"kind": kind, **payload}

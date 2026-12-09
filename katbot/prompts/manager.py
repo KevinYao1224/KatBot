@@ -68,9 +68,11 @@ DEFAULT_PROMPTS: dict[str, str] = {
         "{{serendipity_section}}\n\n"
         "{{extra_blocks_section}}\n\n"
         "{{unread_section}}\n\n"
+        "{{preview_section}}\n\n"
         "{{skills_section}}\n\n"
-        "现在请决定你要做什么：可以点开某个会话看看、顺便翻翻别的群或回忆一下、"
-        "聊几句甚至调用 listen_chat 盯着连聊，或者觉得没意思直接 close_session。"
+        "请决定下一步（展开多个群与印象不代表都要回复）：没啥想说直接 close_session 潜水（可带 react 贴表情或 poke）；"
+        "单群或跨群/跨支线回复直接 send_message（多条用 messages 批量打包并填 reply_to='mN'，带 and_close=true）；"
+        "需要翻前文、深查记忆或私聊 1v1 连聊再调其他工具。"
     ),
     "skim_subagent": (
         "你是一个刚快速划过一段 QQ 聊天记录的普通群友。\n"

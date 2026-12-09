@@ -40,12 +40,26 @@ async def _run_production(config_path: str | None) -> None:
             pass
 
     logging.getLogger("katbot").info("KatBot 运行中，按 Ctrl+C 优雅退出...")
+    fatal_exit = False
+    stop_waiter = asyncio.create_task(stop_event.wait(), name="katbot-stop-wait")
+    fatal_waiter = asyncio.create_task(app.scheduler.fatal_event.wait(), name="katbot-fatal-wait")
     try:
-        await stop_event.wait()
+        done, pending = await asyncio.wait(
+            {stop_waiter, fatal_waiter},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for t in pending:
+            t.cancel()
+        if fatal_waiter in done and not stop_event.is_set():
+            fatal_exit = True
+            logging.getLogger("katbot").critical("检测到认知调度器意外停止，主进程将以非零码退出以便 systemd 重启。")
     except (KeyboardInterrupt, asyncio.CancelledError):
-        pass
+        stop_waiter.cancel()
+        fatal_waiter.cancel()
     finally:
         await app.stop()
+    if fatal_exit:
+        raise SystemExit(1)
 
 
 def _build_parser() -> argparse.ArgumentParser:

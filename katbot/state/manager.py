@@ -215,8 +215,22 @@ class BotState:
     def get_canonical_name(self, user_id: str, fallback_name: str = "") -> str:
         return self.people.get_canonical_name(user_id, fallback_name)
 
-    def format_speaker_briefs(self, sender_ids: list[str]) -> str:
-        return self.people.format_briefs_for_speakers(sender_ids)
+    def format_speaker_briefs(
+        self,
+        sender_ids: list[str],
+        *,
+        trigger_user_id: str | None = None,
+        preview_earliest_ts: float = 0.0,
+        preview_earliest_ts_by_uid: dict[str, float] | None = None,
+        now: float | None = None,
+    ) -> str:
+        return self.people.format_briefs_for_speakers(
+            sender_ids,
+            trigger_user_id=trigger_user_id,
+            preview_earliest_ts=preview_earliest_ts,
+            preview_earliest_ts_by_uid=preview_earliest_ts_by_uid,
+            now=now,
+        )
 
     def evaluate_at_gate(
         self,
@@ -435,25 +449,49 @@ class BotState:
             )
             return False, tag, top_u
 
-        if has_at:
-            return True, "has_at", top_u
+        has_special_dm = any(
+            u.chat_type == "private"
+            and u.chat_id.split(":", 1)[-1] in self._cfg.bot.special_private_ids
+            for u in unreads
+        )
+        if has_at or has_special_dm:
+            return True, ("has_at" if has_at else "special_dm"), top_u
 
         total_unread = sum(u.unread_count for u in unreads)
+        base_rest_min = max(1, int(self._cfg.rhythm.rest_min_unread or 1))
+        max_unread_age = max(0.0, float(self._cfg.rhythm.rest_max_unread_age_sec or 0.0))
+        oldest_unread_ts = min(
+            float(u.oldest_at or u.latest_at or ts) for u in unreads
+        )
+        oldest_unread_age = max(0.0, ts - oldest_unread_ts)
+        unread_timed_out = max_unread_age > 0.0 and oldest_unread_age >= max_unread_age
 
-        # 充沛或活跃态：正常放行
-        if is_active or e_snap.tier == "abundant":
+        # 活跃态：立刻放行；充沛休息态：过滤单条零碎消息空转（已验证高 ROI 群与超时兜底一致放行，避免冷启动探索加成绕过 rest_min_unread）
+        is_proven_high_roi = top_roi.samples >= 3.0 and top_roi.roi >= 0.65
+        if is_active:
+            return True, "abundant_or_active", top_u
+        if e_snap.tier == "abundant":
+            abundant_min = max(1, base_rest_min // 2) if is_proven_high_roi else base_rest_min
+            if total_unread < abundant_min and not unread_timed_out:
+                return (
+                    False,
+                    f"rest_min_unread({total_unread}<{abundant_min})",
+                    top_u,
+                )
             return True, "abundant_or_active", top_u
 
         # 平稳/疲惫态：综合未读门槛与最佳未读群 ROI 预判
-        # 高性价比好玩群（priority_score >= 0.65）可放宽未读门槛；低性价比水群在精力不足时直接跳过
-        eff_min_unread = e_snap.min_unread_to_wake
-        if top_roi.priority_score >= 0.65:
+        # 已验证高性价比好玩群可放宽未读门槛；低性价比水群在精力不足时直接跳过
+        eff_min_unread = max(base_rest_min, e_snap.min_unread_to_wake)
+        if is_proven_high_roi:
             eff_min_unread = max(1, eff_min_unread // 2)
         elif top_roi.roi < 0.35 and e_snap.energy < 0.50:
             # 精力已过半且只有低 ROI 水群未读 -> 抬高门槛防止白烧 Token
             eff_min_unread = max(eff_min_unread, 8)
 
         if total_unread < eff_min_unread:
+            if e_snap.tier == "normal" and unread_timed_out and top_roi.roi >= 0.35:
+                return True, f"rest_age_timeout({int(oldest_unread_age)}s)", top_u
             return (
                 False,
                 f"energy_{e_snap.tier}_unread({total_unread}<{eff_min_unread}, roi={top_roi.roi:.2f})",
@@ -713,6 +751,10 @@ class BotState:
         close_payload: dict[str, Any],
         visited_chat_ids: list[str] | None = None,
         session_effective_tokens: float = 0.0,
+        light_interactions: list[dict[str, Any]] | None = None,
+        rolling_memo: str = "",
+        outbox_scheduled_count: int = 0,
+        reported_messages_sent: int | None = None,
     ) -> tuple[HandoffState, LastWakeRecord]:
         """Session 结束时同步原子落盘：防刷屏计数 + 心情条 + ROI 预期性价比 + 短期交接 + 上次唤醒行为。"""
         # 1. 登记近 15 分钟发言时间戳（极简防刷屏刹车）
@@ -756,11 +798,35 @@ class BotState:
                 )
 
         # 4. 保存短期记忆截断（交接备忘 + 最后 5-10 句原文尾巴）
+        # v1.8.2：允许纯潜水时省略 short_term_memo，不覆盖上一轮有效交接；有真实互动时 0-Token 更新每群/每人最近互动锚点
         prev_handoff = self.short_term.load_handoff()
         resolved_focus = focus_chat_id or prev_handoff.last_focus_chat_id
-        memo = close_payload.get("short_term_memo") or (
-            f"本轮因 {close_reason} 结束，共互动 {len(sent_messages)} 条消息。"
-        )
+        explicit_memo = str(close_payload.get("short_term_memo") or "").strip()
+        light_list = list(light_interactions or [])
+        had_real_interaction = bool(sent_messages or light_list or outbox_scheduled_count > 0)
+        if explicit_memo:
+            memo = explicit_memo
+        elif not had_real_interaction:
+            memo = prev_handoff.short_term_memo or "顺手瞄了一眼群，暂时潜水。"
+        elif (rolling_memo or "").strip():
+            memo = rolling_memo.strip()
+        elif sent_messages:
+            last_txt = " ".join((sent_messages[-1].content or "").split())[:36]
+            memo = f"回了一句「{last_txt}」后自然收尾。"
+        elif outbox_scheduled_count > 0:
+            memo = f"批量排程了 {outbox_scheduled_count} 条回复/轻互动后自然收尾。"
+        else:
+            memo = str(light_list[-1].get("summary") or "顺手做了个轻互动后退场。")
+
+        if sent_messages or light_list:
+            self._record_last_interactions(
+                signal=signal,
+                sent_messages=sent_messages,
+                light_interactions=light_list,
+                memo=explicit_memo or rolling_memo,
+                ended_at=ended_at,
+            )
+
         mood_word = close_payload.get("mood") or prev_handoff.mood or "平静"
         resolved_mode = self.psyche.rhythm.resolve_next_mode(
             next_mode=str(close_payload.get("next_mode") or ""),
@@ -781,10 +847,89 @@ class BotState:
             wake_summary=signal.summary,
             close_reason=close_reason,
             steps=steps,
-            messages_sent=len(sent_messages),
+            messages_sent=(
+                reported_messages_sent
+                if reported_messages_sent is not None
+                else len(sent_messages)
+            ),
             focus_chat_id=resolved_focus,
             next_wake_hint=resolved_mode,
             started_at=started_at,
             ended_at=ended_at,
         )
         return handoff, last_wake
+
+    def _record_last_interactions(
+        self,
+        *,
+        signal: WakeSignal,
+        sent_messages: list[Message],
+        light_interactions: list[dict[str, Any]],
+        memo: str,
+        ended_at: float,
+    ) -> None:
+        """v1.8.2 0-Token 实时更新每群与每人最近一次真实互动锚点（纯潜水绝不覆盖）。"""
+        clean_memo = " ".join((memo or "").strip().split())
+        if len(clean_memo) > 48:
+            clean_memo = clean_memo[:47].rstrip() + "…"
+
+        # 1. 按发过消息的会话更新群/私聊锚点与对应互动人锚点
+        by_chat: dict[str, list[Message]] = {}
+        for m in sent_messages:
+            by_chat.setdefault(m.chat_id, []).append(m)
+
+        trigger_uid = str((signal.meta or {}).get("sender_id") or "").strip()
+        for cid, msgs in by_chat.items():
+            chat_info = self._db.get_chat(cid)
+            chat_name = chat_info.name if chat_info else cid
+            last_reply = " ".join((msgs[-1].content or "").split())
+            last_reply_snip = last_reply[:24] + ("…" if len(last_reply) > 24 else "")
+            chat_summary = (
+                clean_memo
+                if (clean_memo and len(by_chat) == 1)
+                else f"回复了「{last_reply_snip}」"
+            )
+            self._db.update_chat_last_interaction(cid, chat_summary, ended_at)
+
+            # 定位本会话中直接互动的群友（私聊对方 / 触发 @ 的人 / 发信前最近一位发言人）
+            engaged_uids: list[tuple[str, str]] = []
+            if cid.startswith("private:"):
+                peer_uid = cid.split(":", 1)[-1]
+                if peer_uid and peer_uid != self._cfg.bot.self_id:
+                    engaged_uids.append((peer_uid, ""))
+            else:
+                recent_non_self = [
+                    rm for rm in self._db.get_latest_messages(cid, 8) if not rm.is_self
+                ]
+                if trigger_uid and (signal.chat_id == cid or not signal.chat_id):
+                    trig_msg = next(
+                        (rm for rm in reversed(recent_non_self) if rm.sender_id == trigger_uid),
+                        None,
+                    )
+                    engaged_uids.append(
+                        (trigger_uid, (trig_msg.content if trig_msg else ""))
+                    )
+                elif recent_non_self:
+                    last_peer = recent_non_self[-1]
+                    if last_peer.sender_id and last_peer.sender_id != self._cfg.bot.self_id:
+                        engaged_uids.append((last_peer.sender_id, last_peer.content))
+
+            for uid, peer_text in engaged_uids:
+                p_clean = " ".join((peer_text or "").split())
+                p_snip = p_clean[:14] + ("…" if len(p_clean) > 14 else "")
+                loc = "私聊" if cid.startswith("private:") else f"在{chat_name}"
+                if p_snip:
+                    u_sum = f"{loc}聊「{p_snip}」→回「{last_reply_snip[:16]}」"
+                else:
+                    u_sum = f"{loc}聊了「{last_reply_snip}」"
+                self._db.update_user_last_interaction(uid, u_sum, ended_at)
+
+        # 2. 轻量互动（贴表情 / 戳一戳）同样刷新群与目标人锚点
+        for item in light_interactions:
+            cid = str(item.get("chat_id") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            target_uid = str(item.get("target_user_id") or "").strip()
+            if cid and cid not in by_chat and summary:
+                self._db.update_chat_last_interaction(cid, summary, ended_at)
+            if target_uid and summary:
+                self._db.update_user_last_interaction(target_uid, summary, ended_at)

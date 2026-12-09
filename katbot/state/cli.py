@@ -111,6 +111,7 @@ def export_state_bundle_dict(
             "mood": conn.get_state("mood"),
             "energy_reservoirs": conn.get_state("energy_reservoirs"),
             "energy_adaptive": conn.get_state("energy_adaptive"),
+            "energy_recharging": conn.get_state("energy_recharging"),
             "chatter_brake": conn.get_state("chatter_brake"),
             "proactive_state": conn.get_state("proactive_state"),
         }
@@ -157,6 +158,8 @@ def export_state_bundle_dict(
                     "status": c["status"],
                     "last_read_seq": c["last_read_seq"],
                     "latest_seq": c["latest_seq"],
+                    "last_interaction_summary": c.get("last_interaction_summary", ""),
+                    "last_interaction_at": c.get("last_interaction_at", 0.0),
                 }
                 for c in chat_cursors
             ],
@@ -181,6 +184,8 @@ def export_state_bundle_dict(
                     "affinity": pr.affinity,
                     "at_attempt_ts": list(pr.at_attempt_ts),
                     "at_success_ts": list(pr.at_success_ts),
+                    "last_interaction_summary": pr.last_interaction_summary,
+                    "last_interaction_at": pr.last_interaction_at,
                     "updated_at": pr.updated_at,
                 }
                 for pr in profiles
@@ -468,6 +473,8 @@ async def import_state_bundle_dict(
                 "affinity": float(pr.get("affinity", 0.0)),
                 "at_attempt_ts": [float(x) for x in (pr.get("at_attempt_ts") or [])],
                 "at_success_ts": [float(x) for x in (pr.get("at_success_ts") or [])],
+                "last_interaction_summary": str(pr.get("last_interaction_summary") or ""),
+                "last_interaction_at": float(pr.get("last_interaction_at", 0.0) or 0.0),
                 "updated_at": float(pr.get("updated_at", now)),
             }
         )
@@ -479,12 +486,32 @@ async def import_state_bundle_dict(
             "mood",
             "energy_reservoirs",
             "energy_adaptive",
+            "energy_recharging",
             "chatter_brake",
             "proactive_state",
         ):
             val = psy.get(state_key)
             if isinstance(val, dict):
                 parsed_psyche.append((state_key, val))
+
+    parsed_chat_interactions: list[dict[str, Any]] = []
+    if isinstance(data.get("chat_cursors"), list):
+        for cc in data["chat_cursors"]:
+            if not isinstance(cc, dict) or not cc.get("chat_id"):
+                continue
+            summary = str(cc.get("last_interaction_summary") or "").strip()
+            at_ts = float(cc.get("last_interaction_at") or 0.0)
+            if summary or at_ts > 0:
+                parsed_chat_interactions.append(
+                    {
+                        "chat_id": str(cc["chat_id"]),
+                        "chat_type": str(cc.get("chat_type") or "group"),
+                        "name": str(cc.get("name") or cc["chat_id"]),
+                        "status": str(cc.get("status") or "active"),
+                        "summary": summary,
+                        "at": at_ts,
+                    }
+                )
 
     parsed_roi: list[dict[str, Any]] = []
     if include_roi and isinstance(data.get("roi_stats"), list):
@@ -582,6 +609,7 @@ async def import_state_bundle_dict(
                         "mood",
                         "energy_reservoirs",
                         "energy_adaptive",
+                        "energy_recharging",
                         "chatter_brake",
                         "proactive_state",
                     ):
@@ -631,6 +659,8 @@ async def import_state_bundle_dict(
                         affinity=pr["affinity"],
                         at_attempt_ts=pr["at_attempt_ts"],
                         at_success_ts=pr["at_success_ts"],
+                        last_interaction_summary=pr["last_interaction_summary"],
+                        last_interaction_at=pr["last_interaction_at"],
                         updated_at=pr["updated_at"],
                     )
                 )
@@ -640,6 +670,19 @@ async def import_state_bundle_dict(
             for state_key, val in parsed_psyche:
                 conn.set_state(state_key, val)
                 imported_psyche += 1
+
+            for ci in parsed_chat_interactions:
+                conn.upsert_chat(
+                    ci["chat_id"],
+                    ci["chat_type"],
+                    ci["name"],
+                    ci["at"] or now,
+                    preserve_left=True,
+                )
+                if ci["status"] == "left":
+                    conn.mark_chat_left(ci["chat_id"])
+                if ci["summary"]:
+                    conn.update_chat_last_interaction(ci["chat_id"], ci["summary"], ci["at"] or now)
 
             imported_roi = 0
             for rs in parsed_roi:

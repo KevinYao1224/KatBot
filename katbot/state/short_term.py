@@ -27,6 +27,7 @@ _WAKE_REASON_BRIEF = {
     WakeReason.SPECIAL_PRIVATE.value: "特别关注私聊",
     WakeReason.PLAN_DUE.value: "计划到点醒来",
     WakeReason.PROACTIVE_TOPIC.value: "主动挑起话题",
+    WakeReason.ACTIVE_CYCLE.value: "自然上线水群",
     WakeReason.CUSTOM_HOOK.value: "外部动态唤醒",
 }
 
@@ -34,6 +35,7 @@ _CLOSE_REASON_BRIEF = {
     "model_closed": "主动收尾",
     "max_steps_reached": "步数用尽收尾",
     "max_duration_reached": "超时收尾",
+    "active_budget_reached": "活跃预算封顶收尾",
     "no_tool_auto_close": "静默自动收尾",
     "cancelled": "中断取消收尾",
     "error": "异常兜底收尾",
@@ -158,6 +160,8 @@ class ShortTermStateManager:
         handoff: HandoffState | None = None,
         last_wake: LastWakeRecord | None = None,
         now: float | None = None,
+        *,
+        skip_tail_chat_ids: set[str] | None = None,
     ) -> str:
         """将短期交接备忘、上次唤醒行为与最后 5-10 句原话格式化为自然上下文段落。"""
         current = now if now is not None else time.time()
@@ -181,12 +185,15 @@ class ShortTermStateManager:
 
         if h.verbatim_tail:
             chat_tag = h.last_focus_chat_name or h.last_focus_chat_id or "上次会话"
-            lines.append(f"当时最后几句原话（{chat_tag}）：")
-            for item in h.verbatim_tail:
-                clock = format_clock_time(float(item.get("created_at", current)))
-                lines.append(
-                    f"  [{clock}] {item.get('sender', '?')}: {item.get('content', '')}"
-                )
+            if skip_tail_chat_ids and h.last_focus_chat_id and h.last_focus_chat_id in skip_tail_chat_ids:
+                lines.append(f"（{chat_tag}最新原话已直接展开在下方预览中，此处不重复）")
+            else:
+                lines.append(f"当时最后几句原话（{chat_tag}）：")
+                for item in h.verbatim_tail:
+                    clock = format_clock_time(float(item.get("created_at", current)))
+                    lines.append(
+                        f"  [{clock}] {item.get('sender', '?')}: {item.get('content', '')}"
+                    )
 
         if not lines:
             return ""

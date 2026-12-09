@@ -32,6 +32,7 @@ from .tools.registry import ToolBroker
 from .transport.base import BaseTransport
 from .transport.mock import MockTransport
 from .transport.onebot_ws import OneBotReverseWSTransport
+from .transport.outbox import PacedOutbox
 from .webui.server import WebUIServer, WebUITraceBuffer
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,14 @@ class KatBotApp:
             prompts=self.prompts,
         )
 
+        # v1.9.0 Plane 1 拟人异步发射队列（跨群/跨支线批处理错峰发射 + 温和刷屏保护）
+        self.outbox = PacedOutbox(
+            cfg=self.cfg,
+            db=self.db,
+            transport=self.transport,
+            state=self.state,
+        )
+
         # 注册工具：聊天视野工具 + 状态模块工具 + Skill 按需加载工具
         register_chat_tools(
             self.broker,
@@ -87,6 +96,7 @@ class KatBotApp:
             bus=self.bus,
             prompts=self.prompts,
             state=self.state,
+            outbox=self.outbox,
         )
         self.state.register_tools(self.broker)
         register_skill_tool(self.broker, skills=self.skills)
@@ -103,6 +113,8 @@ class KatBotApp:
             self.trace_buffer.append(kind, text)
             if on_trace is not None:
                 on_trace(kind, text)
+
+        self.outbox.set_on_trace(_combined_trace)
 
         self.webui: WebUIServer | None = (
             WebUIServer(
@@ -131,6 +143,7 @@ class KatBotApp:
             state=self.state,
             bus=self.bus,
             prompts=self.prompts,
+            outbox=self.outbox,
             on_trace=_combined_trace,
         )
         self.scheduler = CognitiveScheduler(
@@ -245,6 +258,30 @@ class KatBotApp:
 
         # 统一权限准则：同一用户的「私聊」与「群内 @Bot」完全等价（群内普通未 @ 发言一律静默落入未读池）
         if not is_direct_call:
+            # v1.9.0 ACTIVE 活跃态下若单群未满心跳即攒够 active_batch_unread_trigger 条未读，提前触发下一波批处理
+            batch_trig = int(self.cfg.rhythm.active_batch_unread_trigger or 0)
+            if batch_trig > 0 and not self.scheduler.is_session_active:
+                wall_now = time.time()
+                self.state.maybe_decay_rhythm(wall_now)
+                rhythm = self.state.psyche.rhythm
+                if rhythm.state.value == "active" and not rhythm.is_sleep_hour(wall_now):
+                    e_snap = self.state.psyche.energy_engine.evaluate(wall_now, is_active=True)
+                    if e_snap.tier != "critical" and not e_snap.recharging:
+                        unread_now = self.db.count_messages_after(
+                            saved.chat_id, self.db.get_read_cursor(saved.chat_id), exclude_self=True
+                        )
+                        if unread_now >= batch_trig and (
+                            unread_now == batch_trig or unread_now % batch_trig == 0
+                        ):
+                            self.scheduler.submit_signal(
+                                WakeSignal(
+                                    reason=WakeReason.HEARTBEAT,
+                                    priority=20,
+                                    chat_id=saved.chat_id,
+                                    summary=f"活跃期【{chat_name}】短时攒满 {unread_now} 条未读，提前触发批处理",
+                                    interrupt_active=False,
+                                )
+                            )
             return
 
         if is_admin:
@@ -395,6 +432,7 @@ class KatBotApp:
         elif event_type == "left":
             chat_info = self.db.get_chat(chat_id)
             label = chat_info.name if chat_info else chat_name
+            self.outbox.cancel_chat(chat_id, reason="left")
             self.db.mark_chat_left(chat_id)
             logger.info("感知到已离开/被移出群: %s (%s, %s)", label, chat_id, detail)
             if self.scheduler.is_session_active:
@@ -432,6 +470,7 @@ class KatBotApp:
 
     async def stop(self) -> None:
         await self.scheduler.stop()
+        await self.outbox.stop()
         if self.webui is not None:
             await self.webui.stop()
         await self.transport.stop()

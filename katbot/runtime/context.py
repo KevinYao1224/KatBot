@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import time
 
@@ -19,8 +20,19 @@ from ..prompts.manager import PromptManager
 from ..skills.manager import SkillManager
 from ..state.manager import BotState
 from ..store.db import KatBotDB
-from ..store.models import WakeReason, WakeSignal
+from ..store.models import MemoryItem, Message, UnreadSummary, WakeReason, WakeSignal
+from ..tools.builtin_chat import format_messages_verbatim
+from ..tools.registry import ChatViewport, ToolExecutionContext
 from ..utils import format_relative_time
+
+_HIGH_INTENT_WAKE_REASONS = {
+    WakeReason.AT_BOT,
+    WakeReason.ADMIN_MESSAGE,
+    WakeReason.SPECIAL_PRIVATE,
+    WakeReason.ACTIVE_CYCLE,
+    WakeReason.PLAN_DUE,
+    WakeReason.PROACTIVE_TOPIC,
+}
 
 _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -58,9 +70,73 @@ class WakeContextBuilder:
         signal: WakeSignal,
         *,
         extra_blocks: list[str] | None = None,
+        ctx: ToolExecutionContext | None = None,
+        preloaded_rag_items: list[MemoryItem] | None = None,
     ) -> str:
-        """组装本次醒来时的脑内初始状态快照，并交由 `wake_observation` 模板渲染。"""
+        """同步组装本次醒来时的脑内初始状态快照，并交由 `wake_observation` 模板渲染。"""
         now = time.time()
+        rendered, _ = self._prepare_and_render_wake(
+            signal=signal,
+            now=now,
+            extra_blocks=extra_blocks,
+            ctx=ctx,
+            preloaded_rag_items=preloaded_rag_items,
+            collect_rag_query_only=False,
+        )
+        return rendered
+
+    async def build_wake_observation_async(
+        self,
+        signal: WakeSignal,
+        *,
+        extra_blocks: list[str] | None = None,
+        ctx: ToolExecutionContext | None = None,
+        on_chats_selected: Any | None = None,
+    ) -> str:
+        """v1.9.0 异步构建多群并发醒来快照：先通知清理选中群旧 Outbox，再单次批量混合 RAG 融合为统一印象。"""
+        now = time.time()
+        # 1. 按并发上限与字符预算打包 1~G 个优先会话（先对全部选中会话触发旧 Outbox 取消，再读快照）
+        unreads = self._db.get_unread_summaries()
+        ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
+        preview_section, rag_queries = self._build_wake_preview(
+            signal=signal,
+            ranked_unreads=[u for u, _ in ranked_unreads],
+            now=now,
+            ctx=ctx,
+            on_chats_selected=on_chats_selected,
+        )
+        # 2. 单次批量 embed + 单次内存余弦扫描，轮询合并去重为单一自然印象区块
+        rag_items: list[MemoryItem] = []
+        if rag_queries and self._cfg.memory.wake_rag_enabled:
+            rag_items = await self._state.long_term.recall_for_wake_preload_batch(
+                rag_queries, now=now
+            )
+
+        rendered, _ = self._prepare_and_render_wake(
+            signal=signal,
+            now=now,
+            extra_blocks=extra_blocks,
+            ctx=ctx,
+            preloaded_rag_items=rag_items,
+            prebuilt_unreads=ranked_unreads,
+            prebuilt_preview=preview_section,
+            collect_rag_query_only=False,
+        )
+        return rendered
+
+    def _prepare_and_render_wake(
+        self,
+        *,
+        signal: WakeSignal,
+        now: float,
+        extra_blocks: list[str] | None,
+        ctx: ToolExecutionContext | None,
+        preloaded_rag_items: list[MemoryItem] | None = None,
+        prebuilt_unreads: list[tuple[UnreadSummary, object]] | None = None,
+        prebuilt_preview: str | None = None,
+        collect_rag_query_only: bool = False,
+    ) -> tuple[str, str]:
+        _ = collect_rag_query_only
         dt = datetime.datetime.fromtimestamp(now)
         weekday = _WEEKDAYS_CN[dt.weekday()]
         time_str = f"{dt.strftime('%Y-%m-%d %H:%M')} ({weekday})"
@@ -123,9 +199,13 @@ class WakeContextBuilder:
         extra_blocks_section = "\n\n".join(cleaned_extras)
 
         # 极简未读红点栏（按开发者私聊 > @了你 > 预期心情/精力 ROI 排序，不含正文）
-        unreads = self._db.get_unread_summaries()
-        if unreads:
-            ranked_unreads = self._state.rank_unreads_for_wake(unreads, now)
+        if prebuilt_unreads is not None:
+            ranked_unreads = prebuilt_unreads
+        else:
+            unreads = self._db.get_unread_summaries()
+            ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
+
+        if ranked_unreads:
             unread_lines = []
             for u, roi_ev in ranked_unreads[:12]:
                 tags = []
@@ -139,7 +219,7 @@ class WakeContextBuilder:
                         tags.append("特别私聊!")
                     else:
                         tags.append("私聊找你!")
-                elif roi_ev.vibe_tag:
+                elif getattr(roi_ev, "vibe_tag", ""):
                     tags.append(roi_ev.vibe_tag)
                 tag_str = f" [{' | '.join(tags)}]" if tags else ""
                 rel = format_relative_time(u.latest_at, now)
@@ -150,6 +230,28 @@ class WakeContextBuilder:
         else:
             unread_section = "【QQ 消息列表红点】\n目前没有未读红点。"
 
+        # v1.9.0 多群并发分档字符预算预览（自动展开 1~G 个优先会话 + #m 精确句柄 + 统一在场人物印象）
+        rag_queries: list[str] = []
+        if prebuilt_preview is not None:
+            preview_section = prebuilt_preview
+        else:
+            preview_section, rag_queries = self._build_wake_preview(
+                signal=signal,
+                ranked_unreads=[u for u, _ in ranked_unreads],
+                now=now,
+                ctx=ctx,
+            )
+
+        # v1.8.2 融合预检索长期记忆与随机联想为单一自然印象区块（无强命中时保持原随机联想或留空）
+        if preloaded_rag_items:
+            impressions_section = self._state.long_term.format_wake_impressions_section(
+                preloaded_rag_items,
+                snap.serendipity_sparks,
+                now=now,
+            )
+        else:
+            impressions_section = snap.serendipity_section
+
         # Skill 极简一行目录（渐进式披露）
         skill_index = self._skills.format_index()
         skills_section = (
@@ -158,18 +260,297 @@ class WakeContextBuilder:
             else ""
         )
 
-        return self._prompts.render(
+        # v1.9.0 若上次聚焦会话已直接展开在下方醒来预览中，省略重复的 verbatim_tail（省 ~250~400 动态 Token）
+        previewed_cids = set(ctx.viewports.keys()) if ctx is not None else set()
+        if previewed_cids and snap.handoff.last_focus_chat_id in previewed_cids:
+            handoff_section = self._state.short_term.format_wake_section(
+                snap.handoff,
+                snap.last_wake,
+                now,
+                skip_tail_chat_ids=previewed_cids,
+            )
+        else:
+            handoff_section = snap.handoff_section
+
+        rendered = self._prompts.render(
             "wake_observation",
             {
                 "bot_name": self._cfg.bot.name,
                 "time_str": time_str,
                 "rhythm_state": snap.rhythm_line,
                 "wake_reason": reason_desc,
-                "handoff_section": snap.handoff_section,
+                "handoff_section": handoff_section,
                 "plans_section": snap.plans_section,
-                "serendipity_section": snap.serendipity_section,
+                "serendipity_section": impressions_section,
                 "extra_blocks_section": extra_blocks_section,
                 "unread_section": unread_section,
+                "preview_section": preview_section,
                 "skills_section": skills_section,
             },
         )
+        # 兼容未包含 {{preview_section}} 占位符的自定义醒来模板
+        if preview_section and preview_section not in rendered:
+            if unread_section and unread_section in rendered:
+                rendered = rendered.replace(unread_section, f"{unread_section}\n\n{preview_section}", 1)
+            else:
+                rendered = f"{rendered}\n\n{preview_section}"
+        return rendered, (" | ".join(rag_queries) if rag_queries else "")
+
+    @staticmethod
+    def _pack_preview_messages_by_budget(msgs: list[Message], max_chars: int) -> list[Message]:
+        """从最新消息倒序按字符软预算装箱（至少保留最新 1-2 条，防止长文刷屏吹爆醒来快照）。"""
+        if not msgs or max_chars <= 0:
+            return msgs
+        picked_rev: list[Message] = []
+        used = 0
+        for idx, m in enumerate(reversed(msgs)):
+            est = len(m.content or "") + len(m.sender_name or "") + 16
+            if idx >= 2 and (used + est) > max_chars:
+                break
+            picked_rev.append(m)
+            used += est
+        picked_rev.reverse()
+        return picked_rev
+
+    def _build_wake_rag_query(self, preview_msgs: list[Message], chat_name: str) -> str:
+        """从预览窗口末尾 3-5 条非自身有效消息拼接干净的语义检索 Query（≤250字，过滤纯短噪声）。"""
+        non_self = [m for m in preview_msgs if not m.is_self]
+        if not non_self:
+            return ""
+        pieces: list[str] = []
+        total_len = 0
+        for m in reversed(non_self[-5:]):
+            txt = " ".join((m.content or "").strip().split())
+            if len(txt) < 4:
+                continue
+            speaker = self._state.get_canonical_name(m.sender_id, m.sender_name)
+            seg = f"{speaker}:{txt}"
+            if total_len + len(seg) > 240:
+                if not pieces:
+                    pieces.append(seg[:240])
+                break
+            pieces.append(seg)
+            total_len += len(seg) + 1
+        if not pieces:
+            return ""
+        pieces.reverse()
+        return f"{chat_name} " + " ".join(pieces)
+
+    def _build_wake_preview(
+        self,
+        *,
+        signal: WakeSignal,
+        ranked_unreads: list[UnreadSummary],
+        now: float,
+        ctx: ToolExecutionContext | None,
+        on_chats_selected: Any | None = None,
+    ) -> tuple[str, list[str]]:
+        """v1.9.0 多群并发醒来预览：展开 1~G 个高优会话，消息带 [mN] 精确句柄，末尾合并统一发言人印象。"""
+        h_cfg = self._cfg.horizon
+        if not h_cfg.wake_preview_enabled:
+            return "", []
+
+        high_intent = signal.reason in _HIGH_INTENT_WAKE_REASONS
+        raw_limit = (
+            int(h_cfg.wake_preview_active_messages or 0)
+            if high_intent
+            else int(h_cfg.wake_preview_messages or 0)
+        )
+        if raw_limit <= 0:
+            return "", []
+        single_char_budget = (
+            int(h_cfg.wake_preview_active_max_chars or 900)
+            if high_intent
+            else int(h_cfg.wake_preview_max_chars or 450)
+        )
+        max_chats = max(1, int(h_cfg.wake_preview_max_chats or 1))
+        total_char_budget = max(
+            single_char_budget,
+            int(h_cfg.wake_preview_total_max_chars or 1600),
+        )
+        max_fetch = max(1, raw_limit)
+
+        # 选出最多 max_chats 个待展开会话（主触发会话优先，其余按未读注意力优先级补齐）
+        selected_ids: list[str] = []
+        if signal.chat_id:
+            cand = self._db.get_chat(signal.chat_id)
+            if cand is not None and cand.status != "left":
+                selected_ids.append(cand.chat_id)
+        for u in ranked_unreads:
+            if len(selected_ids) >= max_chats:
+                break
+            if u.chat_id in selected_ids:
+                continue
+            cand = self._db.get_chat(u.chat_id)
+            if cand is None or cand.status != "left":
+                selected_ids.append(u.chat_id)
+
+        if not selected_ids:
+            return "", []
+
+        # 先通知清理所有被选中群的旧 Outbox 草稿，彻底关闭 await RAG 窗口期竞态
+        if on_chats_selected is not None:
+            on_chats_selected(list(selected_ids))
+
+        # 过滤掉没有历史消息的空会话
+        valid_chats: list[tuple[str, list[Message]]] = []
+        for cid in selected_ids:
+            fetched = self._db.get_latest_messages(cid, max_fetch)
+            if fetched:
+                valid_chats.append((cid, fetched))
+        if not valid_chats:
+            return "", []
+
+        n_chats = len(valid_chats)
+        chat_blocks: list[str] = []
+        rag_queries: list[str] = []
+        per_chat_speakers: list[list[str]] = []
+        earliest_ts_by_uid: dict[str, float] = {}
+        remaining_total_chars = total_char_budget
+
+        for idx, (preview_chat_id, fetched_msgs) in enumerate(valid_chats):
+            if idx > 0 and remaining_total_chars <= 0:
+                break
+            if n_chats == 1:
+                per_budget = single_char_budget
+            elif idx == 0:
+                per_budget = min(single_char_budget, int(total_char_budget * 0.55))
+            else:
+                chats_left = max(1, n_chats - idx)
+                per_budget = min(single_char_budget, max(160, remaining_total_chars // chats_left))
+
+            latest_msgs = self._pack_preview_messages_by_budget(fetched_msgs, per_budget)
+            used_est = sum(len(m.content or "") + len(m.sender_name or "") + 16 for m in latest_msgs)
+            remaining_total_chars -= used_est
+
+            chat_info = self._db.get_chat(preview_chat_id)
+            chat_name = chat_info.name if chat_info else preview_chat_id
+            chat_type = (
+                chat_info.chat_type
+                if chat_info
+                else ("group" if preview_chat_id.startswith("group:") else "private")
+            )
+
+            prev_cursor = self._db.get_read_cursor(preview_chat_id)
+            top_seq = latest_msgs[0].seq
+            bottom_seq = latest_msgs[-1].seq
+            earliest_ts = float(latest_msgs[0].created_at or 0.0)
+
+            earlier_start = 0
+            earlier_end = 0
+            earlier_unread_cnt = 0
+            if prev_cursor < top_seq - 1:
+                skipped = self._db.get_messages_range(
+                    preview_chat_id, prev_cursor + 1, top_seq - 1, limit=500, newest=True
+                )
+                skipped_non_self = [m for m in skipped if not m.is_self]
+                earlier_unread_cnt = len(skipped_non_self)
+                if skipped:
+                    earlier_start = skipped[0].seq
+                    earlier_end = skipped[-1].seq
+
+            total_unread_at_open = self._db.count_messages_after(
+                preview_chat_id, prev_cursor, exclude_self=True
+            )
+
+            if ctx is not None:
+                ctx.viewports[preview_chat_id] = ChatViewport(
+                    chat_id=preview_chat_id,
+                    chat_type=chat_type,
+                    top_seq=top_seq,
+                    bottom_seq=bottom_seq,
+                    earlier_unread_start_seq=earlier_start,
+                    earlier_unread_end_seq=earlier_end,
+                    initial_unread_count=total_unread_at_open,
+                    wake_previewed=True,
+                    prev_read_cursor=prev_cursor,
+                )
+                # 注意：此处先登记视口元数据，不提前写入 observed_spans / 推游标；
+                # 必须等到 SessionRunner 首次 LLM 请求真正成功返回后再提交（严格遵守“所见即所记”）。
+                if idx == 0:
+                    ctx.focus_chat_id = preview_chat_id
+                    ctx.focus_chat_type = chat_type
+                    # 仅主聚焦群计入默认 visited_chat_ids，避免第 2/3 群纯潜水时被无辜分摊 ROI mood_delta
+                    if preview_chat_id not in ctx.visited_chat_ids:
+                        ctx.visited_chat_ids.append(preview_chat_id)
+
+            if n_chats == 1:
+                header = f"【醒来自动预览：{chat_name} ({preview_chat_id}) · 最新 {len(latest_msgs)} 条】"
+            else:
+                header = (
+                    f"【醒来自动预览 ({idx + 1}/{n_chats})：{chat_name} ({preview_chat_id}) · 最新 {len(latest_msgs)} 条】"
+                )
+
+            if chat_info is not None and chat_info.last_interaction_summary:
+                c_last_at = float(chat_info.last_interaction_at or 0.0)
+                not_in_preview = (
+                    earliest_ts <= 0.0
+                    or c_last_at <= 0.0
+                    or c_last_at < (earliest_ts - 60.0)
+                    or (now - c_last_at) >= 600.0
+                )
+                if not_in_preview:
+                    rel = format_relative_time(c_last_at, now) if c_last_at > 0 else "之前"
+                    header += f"\n(上次在这聊过 · {rel}：{chat_info.last_interaction_summary})"
+
+            if earlier_unread_cnt > 0:
+                header += (
+                    f"\n(上面还有约 {earlier_unread_cnt} 条更早未读；"
+                    "若想看前情可直接 read_chat(action='up') 或 read_chat(action='skim')，无需重复 open)"
+                )
+            elif idx == 0:
+                header += (
+                    "\n(已自动展开最新消息：可直接用 send_message 单条或批量回复[支持 reply_to='mN']、"
+                    "close_session 潜水/贴表情，或 read_chat 切换其他会话)"
+                )
+
+            body = format_messages_verbatim(
+                latest_msgs,
+                bot_cfg=self._cfg.bot,
+                state=self._state,
+                profiles=self._state.people,
+                db=self._db,
+                ctx=ctx,
+                now=now,
+                include_msg_handles=True,
+            )
+            chat_blocks.append(f"{header}\n{body}")
+
+            c_speakers: list[str] = []
+            for m in reversed(latest_msgs):
+                if not m.is_self:
+                    c_speakers.append(m.sender_id)
+                    if earliest_ts > 0:
+                        prev_e = earliest_ts_by_uid.get(m.sender_id)
+                        if prev_e is None or earliest_ts > prev_e:
+                            earliest_ts_by_uid[m.sender_id] = earliest_ts
+            if c_speakers:
+                per_chat_speakers.append(c_speakers)
+            q = self._build_wake_rag_query(latest_msgs, chat_name)
+            if q:
+                rag_queries.append(q)
+
+        # 跨群轮询交替收集发言人，避免第 1 群独占全部 4 个发言人印象位（同一个人仍全局去重只出一次）
+        interleaved_speakers: list[str] = []
+        depth = 0
+        while per_chat_speakers:
+            progressed = False
+            for sp_list in per_chat_speakers:
+                if depth < len(sp_list):
+                    progressed = True
+                    interleaved_speakers.append(sp_list[depth])
+            if not progressed:
+                break
+            depth += 1
+
+        trigger_uid = str((signal.meta or {}).get("sender_id") or "").strip() or None
+        brief_txt = self._state.format_speaker_briefs(
+            interleaved_speakers,
+            trigger_user_id=trigger_uid,
+            preview_earliest_ts_by_uid=earliest_ts_by_uid,
+            now=now,
+        )
+        joined = "\n\n".join(chat_blocks)
+        if brief_txt:
+            joined = f"{joined}\n\n{brief_txt}"
+        return joined, rag_queries

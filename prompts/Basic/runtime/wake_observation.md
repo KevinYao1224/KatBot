@@ -13,6 +13,11 @@
 
 {{unread_section}}
 
+{{preview_section}}
+
 {{skills_section}}
 
-请决定下一步：用 `read_chat` 挑个会话看，聊几句或 `listen_chat` 等回复，或直接 `close_session` 潜水。
+请决定下一步（展开了多个群与印象不代表都要回复）：
+- 没啥想说或话题已冷：直接 `close_session` 潜水（备忘可留空，想顺手贴表情/回戳带 `react="赞"/"笑哭"/"poke"`）；
+- 单群或跨群/跨支线回复后即撤：直接 `send_message`（多条用 `messages=[{chat_id,text,reply_to}]` 打包错峰发，跨支线填 `reply_to="mN"`，带 `and_close=true`）；
+- 想翻前文、深查记忆、切其他群或私聊 1v1 连聊：再按需调 `read_chat` / `memory` / `listen_chat`。

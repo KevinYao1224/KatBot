@@ -213,7 +213,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         [
             ToolSpec(
                 name="memory",
-                description="记忆与中期笔记板: recall搜长期/list看笔记/add写笔记/remove删(可选promote转长期)。",
+                description="深查记忆或管笔记板(高相关记忆已自动浮现,不够再recall): recall/list/add/remove。",
                 parameters={
                     "type": "object",
                     "properties": {

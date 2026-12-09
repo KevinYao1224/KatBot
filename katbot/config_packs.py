@@ -44,6 +44,15 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "soft_limit_hint",
         "no_tool_reminder",
     ),
+    "transport": (
+        "send_interval_min_sec",
+        "send_interval_max_sec",
+        "outbox_same_chat_min_sec",
+        "outbox_same_chat_max_sec",
+        "outbox_cross_chat_min_sec",
+        "outbox_cross_chat_max_sec",
+        "outbox_extreme_stale_msgs",
+    ),
     "energy": (
         "enabled",
         "prompt_weight",
@@ -91,6 +100,8 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "active_brief_rest_max_sec",
         "rest_tick_min_sec",
         "rest_tick_max_sec",
+        "rest_min_unread",
+        "rest_max_unread_age_sec",
         "sleep_tick_min_sec",
         "sleep_tick_max_sec",
         "active_idle_decay_sec",
@@ -108,18 +119,22 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "active_cycle_hot_unread",
         "active_cycle_hot_window_min",
         "active_idle_heartbeats_exit",
+        "active_batch_unread_trigger",
     ),
     "session": (
         "max_duration_sec",
         "max_steps",
         "soft_limit_ratio",
         "max_messages_sent",
+        "rest_batch_max_messages",
         "active_max_duration_sec",
         "active_max_steps",
         "active_max_messages_sent",
         "default_listen_wait_sec",
         "max_listen_wait_sec",
         "listen_debounce_sec",
+        "max_listen_calls_group",
+        "max_listen_calls_private",
         "stale_check_threshold",
         "rolling_compact_enabled",
         "compact_max_chars",
@@ -130,6 +145,13 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     "horizon": (
         "handoff_tail_count",
         "open_chat_latest_count",
+        "wake_preview_enabled",
+        "wake_preview_messages",
+        "wake_preview_max_chars",
+        "wake_preview_active_messages",
+        "wake_preview_active_max_chars",
+        "wake_preview_max_chats",
+        "wake_preview_total_max_chars",
         "scroll_page_size",
         "near_max_messages",
         "near_max_age_sec",
@@ -157,6 +179,12 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "consolidation_two_stage",
         "serendipity_count",
         "recall_default_top_k",
+        "wake_rag_enabled",
+        "wake_rag_top_k",
+        "wake_rag_min_vec_sim",
+        "wake_rag_min_fts_rel",
+        "wake_rag_max_chars",
+        "wake_rag_timeout_sec",
         "default_half_life_days",
         "archive_score_threshold",
         "board_max_items",
@@ -297,13 +325,29 @@ def sanitize_config_payload(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(r_in, dict):
                 r_out: dict[str, Any] = {}
                 for f in SAFE_LLM_ROUTE_FIELDS:
-                    if f in r_in and r_in[f] is not None:
+                    if f not in r_in:
+                        continue
+                    val = r_in[f]
+                    if f == "enable_thinking":
+                        if val is None or val == "" or str(val).strip().lower() == "auto":
+                            r_out[f] = "auto"
+                        elif isinstance(val, bool):
+                            r_out[f] = val
+                        else:
+                            r_out[f] = str(val).strip().lower() in ("1", "true", "yes", "on")
+                    elif val is not None:
                         if f in ("source", "model"):
-                            r_out[f] = str(r_in[f]).strip()
+                            r_out[f] = str(val).strip()
                         elif f == "temperature":
-                            r_out[f] = max(0.0, min(2.0, float(r_in[f])))
+                            r_out[f] = max(0.0, min(2.0, float(val)))
                         elif f == "max_tokens":
-                            r_out[f] = max(64, min(32768, int(round(float(r_in[f])))))
+                            r_out[f] = max(64, min(32768, int(round(float(val)))))
+                        elif f == "thinking_budget":
+                            r_out[f] = max(0, min(16384, int(round(float(val)))))
+                        elif f == "thinking_param_mode":
+                            mode_s = str(val).strip().lower()
+                            if mode_s in ("auto", "qwen", "openai", "none"):
+                                r_out[f] = mode_s
                 if r_out:
                     llm_clean[role] = r_out
         emb_in = llm_in.get("embedding")
@@ -459,14 +503,31 @@ def apply_sanitized_payload_to_config(
             cur_val = getattr(target_obj, f)
             coerced = _coerce_field_value(cur_val, sec_in[f])
             # 基础安全边界钳制，防止填入负数/非法值破坏调度循环
-            if sec == "rhythm" and f in ("sleep_start_hour", "sleep_end_hour"):
+            if sec == "transport" and f in ("send_interval_min_sec", "send_interval_max_sec"):
+                coerced = max(0.0, min(30.0, float(coerced)))
+            elif sec == "transport" and f in ("outbox_same_chat_min_sec", "outbox_same_chat_max_sec"):
+                coerced = max(0.0, min(60.0, float(coerced)))
+            elif sec == "transport" and f in ("outbox_cross_chat_min_sec", "outbox_cross_chat_max_sec"):
+                coerced = max(0.0, min(30.0, float(coerced)))
+            elif sec == "transport" and f == "outbox_extreme_stale_msgs":
+                coerced = max(0, min(200, int(coerced)))
+            elif sec == "rhythm" and f in ("sleep_start_hour", "sleep_end_hour"):
                 coerced = int(coerced) % 24
+            elif sec == "rhythm" and f == "rest_max_unread_age_sec":
+                # 0.0 表示禁用超时兜底，不能错误钳制到 1.0
+                coerced = max(0.0, min(86400.0, float(coerced)))
+            elif sec == "rhythm" and f == "rest_min_unread":
+                coerced = max(1, min(50, int(coerced)))
+            elif sec == "rhythm" and f == "active_batch_unread_trigger":
+                coerced = max(0, min(200, int(coerced)))
             elif sec == "rhythm" and f.endswith("_sec"):
                 coerced = max(1.0, float(coerced))
             elif sec == "session" and f in ("max_steps", "active_max_steps"):
                 coerced = max(2, min(60, int(coerced)))
-            elif sec == "session" and f in ("max_messages_sent", "active_max_messages_sent"):
+            elif sec == "session" and f in ("max_messages_sent", "active_max_messages_sent", "rest_batch_max_messages"):
                 coerced = max(1, min(30, int(coerced)))
+            elif sec == "session" and f in ("max_listen_calls_group", "max_listen_calls_private"):
+                coerced = max(-1, min(30, int(coerced)))
             elif sec == "session" and f in ("max_duration_sec", "active_max_duration_sec"):
                 coerced = max(10.0, min(1800.0, float(coerced)))
             elif sec == "session" and f in ("default_listen_wait_sec", "max_listen_wait_sec"):
@@ -497,8 +558,20 @@ def apply_sanitized_payload_to_config(
                 coerced = max(1.0, min(120.0, float(coerced)))
             elif sec == "rhythm" and f == "active_idle_heartbeats_exit":
                 coerced = max(1, min(20, int(coerced)))
-            elif sec == "horizon" and f in ("handoff_tail_count", "open_chat_latest_count", "scroll_page_size"):
+            elif sec == "horizon" and f in (
+                "handoff_tail_count",
+                "open_chat_latest_count",
+                "scroll_page_size",
+                "wake_preview_messages",
+                "wake_preview_active_messages",
+            ):
                 coerced = max(1, min(50, int(coerced)))
+            elif sec == "horizon" and f == "wake_preview_max_chats":
+                coerced = max(1, min(10, int(coerced)))
+            elif sec == "horizon" and f in ("wake_preview_max_chars", "wake_preview_active_max_chars"):
+                coerced = max(100, min(8000, int(coerced)))
+            elif sec == "horizon" and f == "wake_preview_total_max_chars":
+                coerced = max(200, min(16000, int(coerced)))
             elif sec == "horizon" and f == "near_max_messages":
                 coerced = max(5, min(2000, int(coerced)))
             elif sec == "horizon" and f == "mid_max_messages":
@@ -515,6 +588,14 @@ def apply_sanitized_payload_to_config(
                 coerced = max(0, min(10, int(coerced)))
             elif sec == "memory" and f == "recall_default_top_k":
                 coerced = max(1, min(30, int(coerced)))
+            elif sec == "memory" and f == "wake_rag_top_k":
+                coerced = max(1, min(15, int(coerced)))
+            elif sec == "memory" and f in ("wake_rag_min_vec_sim", "wake_rag_min_fts_rel"):
+                coerced = max(0.0, min(1.0, float(coerced)))
+            elif sec == "memory" and f == "wake_rag_max_chars":
+                coerced = max(80, min(4000, int(coerced)))
+            elif sec == "memory" and f == "wake_rag_timeout_sec":
+                coerced = max(0.2, min(15.0, float(coerced)))
             elif sec == "memory" and f == "default_half_life_days":
                 coerced = max(1.0, min(3650.0, float(coerced)))
             elif sec == "memory" and f == "archive_score_threshold":
@@ -552,6 +633,13 @@ def apply_sanitized_payload_to_config(
             setattr(target_obj, f, coerced)
             changed = True
         if changed:
+            if sec == "transport":
+                if cfg.transport.send_interval_max_sec < cfg.transport.send_interval_min_sec:
+                    cfg.transport.send_interval_max_sec = cfg.transport.send_interval_min_sec
+                if cfg.transport.outbox_same_chat_max_sec < cfg.transport.outbox_same_chat_min_sec:
+                    cfg.transport.outbox_same_chat_max_sec = cfg.transport.outbox_same_chat_min_sec
+                if cfg.transport.outbox_cross_chat_max_sec < cfg.transport.outbox_cross_chat_min_sec:
+                    cfg.transport.outbox_cross_chat_max_sec = cfg.transport.outbox_cross_chat_min_sec
             applied_sections.append(sec)
 
     # 3. 提示词切换热清缓存
@@ -598,18 +686,27 @@ def snapshot_config_dict(
                 "model": cfg.llm.main.model,
                 "temperature": cfg.llm.main.temperature,
                 "max_tokens": cfg.llm.main.max_tokens,
+                "enable_thinking": cfg.llm.main.enable_thinking,
+                "thinking_budget": cfg.llm.main.thinking_budget,
+                "thinking_param_mode": cfg.llm.main.thinking_param_mode,
             },
             "skim": {
                 "source": skim_r.source,
                 "model": skim_r.model,
                 "temperature": skim_r.temperature,
                 "max_tokens": skim_r.max_tokens,
+                "enable_thinking": skim_r.enable_thinking,
+                "thinking_budget": skim_r.thinking_budget,
+                "thinking_param_mode": skim_r.thinking_param_mode,
             },
             "memory": {
                 "source": mem_r.source,
                 "model": mem_r.model,
                 "temperature": mem_r.temperature,
                 "max_tokens": mem_r.max_tokens,
+                "enable_thinking": mem_r.enable_thinking,
+                "thinking_budget": mem_r.thinking_budget,
+                "thinking_param_mode": mem_r.thinking_param_mode,
             },
             "embedding": {
                 "enabled": bool(emb_raw.enabled) if emb_raw is not None else False,

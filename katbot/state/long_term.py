@@ -272,12 +272,14 @@ class LongTermMemoryState:
         q_vec = await self._safe_embed_one(cleaned_query) if use_embedding else None
         embedding_used = q_vec is not None
         emb_ids: set[int] = set()
+        all_vec_sims: dict[int, float] = {}
         if q_vec is not None:
             raw_embs = self._db.list_active_memory_embeddings(limit=2000)
             scored_vecs: list[tuple[float, MemoryItem]] = []
             for item, blob in raw_embs:
                 emb_ids.add(item.id)
                 sim = _cosine_similarity(q_vec, unpack_embedding(blob))
+                all_vec_sims[item.id] = sim
                 if sim > 0.15:
                     scored_vecs.append((sim, item))
             scored_vecs.sort(key=lambda pair: pair[0], reverse=True)
@@ -318,6 +320,8 @@ class LongTermMemoryState:
                 final_score = 0.68 * norm_rel + 0.32 * retention
                 f_rank, f_rel = fts_meta.get(mid, (None, None))
                 v_rank, v_sim = vec_meta.get(mid, (None, None))
+                if v_sim is None and mid in all_vec_sims:
+                    v_sim = all_vec_sims[mid]
                 detailed_hits.append(
                     RecallHit(
                         item=item,
@@ -336,6 +340,7 @@ class LongTermMemoryState:
             for rank, (item, rel) in enumerate(fts_hits, start=1):
                 retention = self.compute_retention(item, now)
                 final_score = 0.65 * rel + 0.35 * retention
+                v_sim = all_vec_sims.get(item.id)
                 detailed_hits.append(
                     RecallHit(
                         item=item,
@@ -345,7 +350,7 @@ class LongTermMemoryState:
                         fts_rank=rank,
                         fts_rel=round(rel, 4),
                         vec_rank=None,
-                        vec_sim=None,
+                        vec_sim=round(v_sim, 4) if v_sim is not None else None,
                         has_embedding=(item.id in emb_ids),
                     )
                 )
@@ -371,6 +376,210 @@ class LongTermMemoryState:
         """混合检索长期记忆：FTS5 + 内存余弦向量 RRF 融合 + 艾宾浩斯衰减。"""
         res = await self.recall_detailed(query, top_k=top_k, touch=True)
         return [h.item for h in res.hits]
+
+    async def recall_for_wake_preload(
+        self,
+        query: str,
+        *,
+        now: float | None = None,
+    ) -> list[MemoryItem]:
+        """v1.8.2 醒来混合 Embedding RAG 高阈值预检索（touch=False、短超时降级 FTS5、宁缺毋滥）。"""
+        _ = now
+        if not self._cfg.wake_rag_enabled:
+            return []
+        cleaned = (query or "").strip()
+        top_k = max(0, int(self._cfg.wake_rag_top_k or 0))
+        if not cleaned or top_k <= 0:
+            return []
+
+        timeout = max(0.2, float(self._cfg.wake_rag_timeout_sec or 1.5))
+        min_vec = float(self._cfg.wake_rag_min_vec_sim)
+        min_fts = float(self._cfg.wake_rag_min_fts_rel)
+
+        try:
+            res = await asyncio.wait_for(
+                self.recall_detailed(cleaned, top_k=top_k + 3, touch=False, use_embedding=True),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.debug("醒来混合 RAG 预检索超时或异常，降级为纯 FTS5: %s", exc)
+            try:
+                res = await self.recall_detailed(
+                    cleaned, top_k=top_k + 2, touch=False, use_embedding=False
+                )
+            except Exception:
+                return []
+
+        accepted: list[MemoryItem] = []
+        for h in res.hits:
+            if h.vec_sim is not None:
+                strong_vec = h.vec_sim >= min_vec
+                hybrid_pass = (
+                    (h.fts_rel or 0.0) >= min_fts
+                    and h.vec_sim >= max(0.35, min_vec - 0.12)
+                )
+                if not (strong_vec or hybrid_pass):
+                    continue
+            else:
+                if (h.fts_rel or 0.0) < min_fts:
+                    continue
+            accepted.append(h.item)
+            if len(accepted) >= top_k:
+                break
+        return accepted
+
+    async def recall_for_wake_preload_batch(
+        self,
+        queries: list[str],
+        *,
+        now: float | None = None,
+    ) -> list[MemoryItem]:
+        """v1.9.0 多群并发高阈值混合 RAG 预检索：单次批量 embed + 单次内存余弦扫描，轮询合并去重。"""
+        if not self._cfg.wake_rag_enabled:
+            return []
+        cleaned = [q.strip() for q in queries if q and q.strip()]
+        top_k = max(0, int(self._cfg.wake_rag_top_k or 0))
+        if not cleaned or top_k <= 0:
+            return []
+        if len(cleaned) == 1:
+            return await self.recall_for_wake_preload(cleaned[0], now=now)
+
+        timeout = max(0.2, float(self._cfg.wake_rag_timeout_sec or 1.5))
+        min_vec = float(self._cfg.wake_rag_min_vec_sim)
+        min_fts = float(self._cfg.wake_rag_min_fts_rel)
+        current = now if now is not None else time.time()
+
+        q_vecs: list[list[float]] | None = None
+        try:
+            vecs = await asyncio.wait_for(self._llm.embed(cleaned), timeout=timeout)
+            if vecs and len(vecs) == len(cleaned) and all(bool(v) for v in vecs):
+                q_vecs = vecs
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.debug("多群批量 RAG embed 超时或异常，降级为纯 FTS5: %s", exc)
+
+        raw_embs = (
+            self._db.list_active_memory_embeddings(limit=2000)
+            if q_vecs is not None
+            else []
+        )
+        unpacked_embs = [(item, unpack_embedding(blob)) for item, blob in raw_embs]
+
+        per_buckets: list[list[MemoryItem]] = []
+        pool_k = max((top_k + 2) * 3, 16)
+        for idx, q in enumerate(cleaned):
+            fts_hits = self._db.search_memories_fts(q, limit=pool_k)
+            fts_map = {it.id: (rank, rel, it) for rank, (it, rel) in enumerate(fts_hits, start=1)}
+
+            all_sims: dict[int, float] = {}
+            scored_vecs: list[tuple[float, MemoryItem]] = []
+            if q_vecs is not None and unpacked_embs:
+                qv = q_vecs[idx]
+                for item, vec in unpacked_embs:
+                    sim = _cosine_similarity(qv, vec)
+                    all_sims[item.id] = sim
+                    if sim > 0.15:
+                        scored_vecs.append((sim, item))
+                scored_vecs.sort(key=lambda pair: pair[0], reverse=True)
+
+            cand_scores: list[tuple[float, MemoryItem]] = []
+            cand_ids: set[int] = set(fts_map.keys()) | {it.id for _, it in scored_vecs[:pool_k]}
+            vec_rank_map = {it.id: (rk, sim, it) for rk, (sim, it) in enumerate(scored_vecs[:pool_k], start=1)}
+            for mid in cand_ids:
+                f_info = fts_map.get(mid)
+                v_info = vec_rank_map.get(mid)
+                item = f_info[2] if f_info is not None else v_info[2]
+                f_rel = f_info[1] if f_info is not None else 0.0
+                v_sim = all_sims.get(mid)
+                if v_sim is not None:
+                    strong_vec = v_sim >= min_vec
+                    hybrid_pass = f_rel >= min_fts and v_sim >= max(0.35, min_vec - 0.12)
+                    if not (strong_vec or hybrid_pass):
+                        continue
+                    rel_score = max(v_sim, 0.5 * v_sim + 0.5 * f_rel)
+                else:
+                    if f_rel < min_fts:
+                        continue
+                    rel_score = f_rel
+                score = 0.72 * rel_score + 0.28 * self.compute_retention(item, current)
+                cand_scores.append((score, item))
+            cand_scores.sort(key=lambda pair: pair[0], reverse=True)
+            if cand_scores:
+                per_buckets.append([it for _, it in cand_scores[: top_k + 1]])
+
+        # 轮询交替合并，避免首群独占全部预注入配额
+        merged: list[MemoryItem] = []
+        seen_ids: set[int] = set()
+        depth = 0
+        while len(merged) < top_k and per_buckets:
+            progressed = False
+            for b in per_buckets:
+                if depth < len(b):
+                    progressed = True
+                    it = b[depth]
+                    if it.id not in seen_ids:
+                        seen_ids.add(it.id)
+                        merged.append(it)
+                        if len(merged) >= top_k:
+                            break
+            if not progressed:
+                break
+            depth += 1
+        return merged
+
+    def record_outbox_span(self, span: ObservedSpan) -> None:
+        """v1.9.0 PacedOutbox 真实送达后补记观察区间，确保后台 Mem0 巩固能看到机器人批量说出的内容。"""
+        if span.start_seq <= 0 or span.end_seq < span.start_seq:
+            return
+        self._deferred_spans.append(span)
+        if len(self._deferred_spans) > 96:
+            self._deferred_spans = self._deferred_spans[-64:]
+
+    def format_wake_impressions_section(
+        self,
+        rag_items: list[MemoryItem],
+        serendipity_items: list[MemoryItem],
+        now: float | None = None,
+    ) -> str:
+        """v1.8.2 将高阈值预检索记忆与随机联想去重合并为去数据库味的自然印象区块。"""
+        current = now if now is not None else time.time()
+        merged: list[MemoryItem] = []
+        seen_ids: set[int] = set()
+        for item in (*rag_items, *serendipity_items):
+            if item.id in seen_ids:
+                continue
+            seen_ids.add(item.id)
+            merged.append(item)
+        if not merged:
+            return ""
+
+        max_chars = max(80, int(self._cfg.wake_rag_max_chars or 200))
+        lines: list[str] = []
+        used_chars = 0
+        for item in merged:
+            rel = format_relative_time(item.created_at, current)
+            prefix = "隐约记得" if item.confidence < 0.65 else "记得"
+            text = " ".join((item.content or "").strip().split())
+            if not text:
+                continue
+            remain = max_chars - used_chars
+            if lines and remain < 20:
+                break
+            if len(text) > remain:
+                text = text[: max(16, remain - 1)].rstrip() + "…"
+            lines.append(f"- {prefix}{text}（约 {rel}）")
+            used_chars += len(text)
+        if not lines:
+            return ""
+        if serendipity_items and not rag_items:
+            return self.format_serendipity_section(serendipity_items, current)
+        if serendipity_items:
+            header = (
+                "【脑海里顺带浮现的相关印象（含随机飘过的零星联想，仅供参考，"
+                "相关才顺口带过，不相关直接忽略）】"
+            )
+        else:
+            header = "【脑海里顺带浮现的相关印象（仅供参考，相关才顺口带过，不相关直接忽略）】"
+        return f"{header}\n" + "\n".join(lines)
 
     def format_memories_as_impressions(
         self, items: list[MemoryItem], now: float | None = None
@@ -769,6 +978,9 @@ class LongTermMemoryState:
                     )
                     if updated is not None:
                         prof_applied += 1
+                    last_inter = str(pu.get("last_interaction") or "").strip()
+                    if last_inter:
+                        self._db.update_user_last_interaction(uid, last_inter)
                 except Exception as exc:
                     logger.warning("跳过格式异常的人物档案更新 %r: %s", pu, exc)
         if prof_applied:

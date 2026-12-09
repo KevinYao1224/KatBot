@@ -25,6 +25,7 @@ from ..prompts.manager import PromptManager
 from ..state.manager import BotState
 from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
 from ..tools.registry import ToolBroker, ToolExecutionContext
+from ..transport.outbox import PacedOutbox
 from .context import WakeContextBuilder
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class AgentSessionRunner:
         state: BotState,
         bus: AsyncEventBus,
         prompts: PromptManager | None = None,
+        outbox: PacedOutbox | None = None,
         on_trace: TraceCallback | None = None,
     ) -> None:
         self._cfg = cfg
@@ -66,6 +68,7 @@ class AgentSessionRunner:
         self._state = state
         self._bus = bus
         self._prompts = prompts
+        self._outbox = outbox
         self._on_trace = on_trace
 
     def _trace(self, kind: str, text: str) -> None:
@@ -84,9 +87,24 @@ class AgentSessionRunner:
 
         self._bus.pop_notices()
 
+        # 1. 先由 BotState 裁定本轮预算并完成节律切换（ACTIVE_CYCLE 在构建醒来快照前即生效，避免自相矛盾；且未读游标尚未推进）
+        budget = self._state.begin_session(signal, started_at)
+
+        def _cancel_selected_outboxes(cids: list[str]) -> None:
+            if self._outbox is None:
+                return
+            for cid in cids:
+                self._outbox.cancel_chat(cid, reason="superseded")
+
+        if self._outbox is not None and signal.chat_id:
+            self._outbox.cancel_chat(signal.chat_id, reason="superseded")
+
         system_prompt = self._context_builder.build_system_prompt()
-        wake_obs = self._context_builder.build_wake_observation(
-            signal, extra_blocks=extra_wake_blocks
+        wake_obs = await self._context_builder.build_wake_observation_async(
+            signal,
+            extra_blocks=extra_wake_blocks,
+            ctx=ctx,
+            on_chats_selected=_cancel_selected_outboxes,
         )
         static_prefix: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -94,8 +112,8 @@ class AgentSessionRunner:
         ]
         messages: list[dict[str, Any]] = list(static_prefix)
 
-        # 由 BotState（Token 四池精力 + 补课补偿）统一裁定本轮预算
-        budget = self._state.begin_session(signal, started_at)
+        # 2. 醒来预览的已读游标、访问记录与 observed_spans 均延迟至首次 LLM 成功返回后再提交，
+        #    避免首次网络/API 失败时把未看过的消息标为已读或错误送入后台记忆巩固。
         ctx.is_admin_wake = signal.reason == WakeReason.ADMIN_MESSAGE
         ctx.session_active_mode = budget.is_active
         ctx.max_messages_override = budget.max_messages
@@ -121,6 +139,8 @@ class AgentSessionRunner:
         next_wake_hint = "rest"
         turn_eff_tokens = 0.0
         cancelled = False
+        any_llm_succeeded = False
+        preview_committed = False
 
         # v1.8.0 滚动 Compact 工作记忆 + 单步按需 Thinking 状态
         rolling_compact = ""
@@ -200,6 +220,17 @@ class AgentSessionRunner:
                     enable_thinking=step_thinking,
                     usage_meta=usage_meta,
                 )
+                any_llm_succeeded = True
+                if not preview_committed:
+                    preview_committed = True
+                    for vp in ctx.viewports.values():
+                        if vp.wake_previewed and vp.bottom_seq > 0:
+                            self._state._db.advance_read_cursor(vp.chat_id, vp.bottom_seq)
+                            ctx.record_observed(
+                                vp.chat_id, vp.chat_type, vp.top_seq, vp.bottom_seq, mode="verbatim"
+                            )
+                            if vp.chat_type == "group":
+                                self._state.record_chat_visit(vp.chat_id)
                 if resp.usage:
                     turn_eff_tokens += self._state.psyche.energy_engine.compute_effective_tokens(
                         prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
@@ -225,6 +256,7 @@ class AgentSessionRunner:
                     extracted_memo = resp.content.strip()
                 if extracted_memo:
                     rolling_compact = _clip_compact(extracted_memo)
+                ctx.rolling_memo = rolling_compact
 
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content or ""}
                 if resp.tool_calls:
@@ -367,12 +399,16 @@ class AgentSessionRunner:
                 close_payload=ctx.close_payload,
                 visited_chat_ids=list(ctx.visited_chat_ids),
                 session_effective_tokens=session_eff_tokens,
+                light_interactions=list(ctx.light_interactions),
+                rolling_memo=rolling_compact,
+                outbox_scheduled_count=ctx.outbox_scheduled_count,
+                reported_messages_sent=ctx.messages_sent_count,
             )
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint
 
-            # 2. 异步抛出 SessionClosedEvent（取消中断时跳过后台巩固，避免停服残留异步任务）
-            if not cancelled:
+            # 2. 异步抛出 SessionClosedEvent（取消中断或首次 LLM 未成功返回时跳过后台巩固，严格保证所见即所记）
+            if not cancelled and any_llm_succeeded:
                 self._bus.emit_session_closed(
                     SessionClosedEvent(
                         session_id=session_id,
