@@ -30,6 +30,7 @@ from katbot.config import (
 from katbot.config_packs import apply_sanitized_payload_to_config, snapshot_config_dict
 from katbot.llm.base import LLMResponse, ToolCall
 from katbot.llm.mock_llm import MockLLMClient
+from katbot.llm.openai_client import OpenAICompatibleLLMClient
 from katbot.state.cli import export_state_bundle_dict, import_state_bundle_dict
 from katbot.store.models import Message, WakeReason
 from katbot.tools.registry import ToolExecutionContext
@@ -367,6 +368,17 @@ class V190FeaturesTests(unittest.IsolatedAsyncioTestCase):
             overview = webui._build_overview()
             self.assertIn("outbox", overview)
             self.assertEqual(overview["outbox"]["pending"], 0)
+
+            # 校验默认低档位思考限制 + 新模型列表与思考模式映射
+            self.assertEqual(cfg.llm.main.thinking_budget, 512)
+            self.assertEqual(cfg.llm.main.thinking_effort, "low")
+            self.assertEqual(OpenAICompatibleLLMClient._resolve_thinking_mode("qwen3.8-omni-flash", "auto"), "qwen")
+            self.assertEqual(OpenAICompatibleLLMClient._resolve_thinking_mode("gpt-6-luna", "auto"), "openai")
+            self.assertEqual(OpenAICompatibleLLMClient._resolve_thinking_mode("claude-haiku-5-5", "auto"), "openai")
+            self.assertEqual(OpenAICompatibleLLMClient._resolve_thinking_mode("deepseek-v4.1-flash", "auto"), "openai")
+            cfg_ov = webui._build_config_state()
+            catalog_models = {m["model"] for m in cfg_ov["pricing_catalog"]}
+            self.assertTrue({"qwen3.8-omni-flash", "gpt-6-luna", "claude-haiku-5-5"}.issubset(catalog_models))
 
             cfg.horizon.wake_preview_max_chats = 2
             cfg.horizon.wake_preview_total_max_chars = 1400

@@ -39,7 +39,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         low = str(model or "").strip().lower()
         if any(k in low for k in ("qwen3", "qwq", "glm-4.5", "deepseek-v3.1")):
             return "qwen"
-        if any(k in low for k in ("o1", "o3", "o4", "gpt-5")):
+        if any(k in low for k in ("o1", "o3", "o4", "gpt-5", "gpt-6", "claude", "deepseek-v4")):
             return "openai"
         return "none"
 
@@ -92,7 +92,10 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             if think_flag and int(route.thinking_budget or 0) > 0:
                 payload["thinking_budget"] = int(route.thinking_budget)
         elif think_flag is not None and think_mode == "openai":
-            payload["reasoning_effort"] = "medium" if think_flag else "none"
+            effort = str(route.thinking_effort or "low").strip().lower()
+            if effort not in ("minimal", "low", "medium", "high"):
+                effort = "low"
+            payload["reasoning_effort"] = effort if think_flag else "none"
 
         client = self._ensure_client()
         resp = await client.post(

@@ -173,7 +173,8 @@ class LLMRouteConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     # 可选思考/推理控制（enable_thinking=None 表示遵循角色默认：main 由动态开关控制，memory/skim 默认关闭）
     enable_thinking: bool | None = None
-    thinking_budget: int = 1024  # 开启思考时的单步思考 Token 上限（0 表示不限，视供应商支持生效）
+    thinking_budget: int = 512  # 开启思考时的单步低档思考 Token 上限（0 表示不限，适用于 Qwen/DeepSeek 等）
+    thinking_effort: str = "low"  # 开启思考时的推理档位："minimal" | "low" | "medium" | "high"（默认低档，适用于 GPT-5/6/o1/o3/Claude）
     thinking_param_mode: str = "auto"  # "auto" | "qwen" | "openai" | "none"
     # 可选内联定价覆盖（每百万 Token）；未填写时自动从 models.toml 的 [pricing."<model>"] 查找
     currency: str = ""
@@ -263,6 +264,7 @@ class LLMConfig:
             extra_headers=headers,
             enable_thinking=raw.enable_thinking,
             thinking_budget=raw.thinking_budget,
+            thinking_effort=raw.thinking_effort,
             thinking_param_mode=raw.thinking_param_mode,
             currency=raw.currency,
             input_per_1m=raw.input_per_1m,

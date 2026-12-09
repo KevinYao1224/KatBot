@@ -25,12 +25,33 @@ input_per_1m = 0.15
 cached_input_per_1m = 0.016
 output_per_1m = 0.47
 
+[pricing."qwen3.8-omni-flash"]
+# OpenCode Zen / Qwen3.8-Omni-Flash 官方定价（USD / 1M Tokens）
+currency = "USD"
+input_per_1m = 0.15
+cached_input_per_1m = 0.016
+output_per_1m = 0.47
+
 [pricing."deepseek-v4.1-flash"]
 # OpenCode Zen / DeepSeek-V4.1-Flash 官方定价（USD / 1M Tokens）
 currency = "USD"
 input_per_1m = 0.30
 cached_input_per_1m = 0.006
 output_per_1m = 1.20
+
+[pricing."gpt-6-luna"]
+# OpenCode Zen / GPT-6-Luna 官方定价（USD / 1M Tokens）
+currency = "USD"
+input_per_1m = 0.10
+cached_input_per_1m = 0.01
+output_per_1m = 0.50
+
+[pricing."claude-haiku-5-5"]
+# OpenCode Zen / Claude Haiku 5.5 官方定价（<=100k 上下文档，USD / 1M Tokens）
+currency = "USD"
+input_per_1m = 0.10
+cached_input_per_1m = 0.01
+output_per_1m = 0.50
 
 [pricing."BAAI/bge-m3"]
 # 硅基流动基础版 BAAI/bge-m3 Embedding 免费

@@ -1556,7 +1556,7 @@ class WebUIServer:
                 }
             )
 
-        # 已知定价目录（合并 models.toml [pricing] 与当前各角色在用模型）
+        # 已知定价目录（合并 models.toml [pricing]、内置常用候选模型与当前各角色在用模型）
         catalog_map: dict[str, dict[str, Any]] = {}
         for mname, mp in sorted(cfg.llm.pricing.items()):
             catalog_map[mname] = {
@@ -1568,6 +1568,26 @@ class WebUIServer:
                 "cached_input_per_1m": mp.effective_cached_rate(),
                 "output_per_1m": mp.effective_output_rate(),
             }
+        # 内置推荐模型下拉可选项（不覆盖 models.toml 中用户自定义定价）
+        builtin_catalog = (
+            ("qwen3.8-flash", "USD", "$", 0.15, 0.016, 0.47),
+            ("qwen3.8-omni-flash", "USD", "$", 0.15, 0.016, 0.47),
+            ("deepseek-v4.1-flash", "USD", "$", 0.30, 0.006, 1.20),
+            ("gpt-6-luna", "USD", "$", 0.10, 0.010, 0.50),
+            ("claude-haiku-5-5", "USD", "$", 0.10, 0.010, 0.50),
+            ("BAAI/bge-m3", "USD", "$", 0.0, 0.0, 0.0),
+        )
+        for mname, cur, sym, inp, cached, outp in builtin_catalog:
+            if mname not in catalog_map:
+                catalog_map[mname] = {
+                    "model": mname,
+                    "has_pricing": True,
+                    "currency": cur,
+                    "symbol": sym,
+                    "input_per_1m": inp,
+                    "cached_input_per_1m": cached,
+                    "output_per_1m": outp,
+                }
         for role_name, mname in (
             ("main", cfg.llm.route("main").model),
             ("skim", cfg.llm.route("skim").model),

@@ -200,6 +200,7 @@ SAFE_LLM_ROUTE_FIELDS = (
     "max_tokens",
     "enable_thinking",
     "thinking_budget",
+    "thinking_effort",
     "thinking_param_mode",
 )
 SAFE_EMBEDDING_FIELDS = ("enabled", "source", "model", "dimensions")
@@ -344,6 +345,10 @@ def sanitize_config_payload(raw: dict[str, Any]) -> dict[str, Any]:
                             r_out[f] = max(64, min(32768, int(round(float(val)))))
                         elif f == "thinking_budget":
                             r_out[f] = max(0, min(16384, int(round(float(val)))))
+                        elif f == "thinking_effort":
+                            eff_s = str(val).strip().lower()
+                            if eff_s in ("minimal", "low", "medium", "high"):
+                                r_out[f] = eff_s
                         elif f == "thinking_param_mode":
                             mode_s = str(val).strip().lower()
                             if mode_s in ("auto", "qwen", "openai", "none"):
@@ -460,6 +465,10 @@ def apply_sanitized_payload_to_config(
                     target.enable_thinking = str(val).strip().lower() in ("1", "true", "yes", "on")
             if "thinking_budget" in r_in and r_in["thinking_budget"] is not None:
                 target.thinking_budget = max(0, min(16384, int(r_in["thinking_budget"])))
+            if "thinking_effort" in r_in and r_in["thinking_effort"]:
+                eff_s = str(r_in["thinking_effort"]).strip().lower()
+                if eff_s in ("minimal", "low", "medium", "high"):
+                    target.thinking_effort = eff_s
             if "thinking_param_mode" in r_in and r_in["thinking_param_mode"]:
                 mode_s = str(r_in["thinking_param_mode"]).strip().lower()
                 if mode_s in ("auto", "qwen", "openai", "none"):
@@ -688,6 +697,7 @@ def snapshot_config_dict(
                 "max_tokens": cfg.llm.main.max_tokens,
                 "enable_thinking": cfg.llm.main.enable_thinking,
                 "thinking_budget": cfg.llm.main.thinking_budget,
+                "thinking_effort": cfg.llm.main.thinking_effort,
                 "thinking_param_mode": cfg.llm.main.thinking_param_mode,
             },
             "skim": {
@@ -697,6 +707,7 @@ def snapshot_config_dict(
                 "max_tokens": skim_r.max_tokens,
                 "enable_thinking": skim_r.enable_thinking,
                 "thinking_budget": skim_r.thinking_budget,
+                "thinking_effort": skim_r.thinking_effort,
                 "thinking_param_mode": skim_r.thinking_param_mode,
             },
             "memory": {
@@ -706,6 +717,7 @@ def snapshot_config_dict(
                 "max_tokens": mem_r.max_tokens,
                 "enable_thinking": mem_r.enable_thinking,
                 "thinking_budget": mem_r.thinking_budget,
+                "thinking_effort": mem_r.thinking_effort,
                 "thinking_param_mode": mem_r.thinking_param_mode,
             },
             "embedding": {

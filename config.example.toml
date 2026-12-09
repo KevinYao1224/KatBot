@@ -72,6 +72,9 @@ source = "opencode_zen"
 model = "qwen3.8-flash"
 temperature = 0.75
 max_tokens = 1024
+# 开启按需思考时默认限制在低档位（Qwen/DeepSeek 用 thinking_budget，GPT-5/6/Claude 用 thinking_effort="low"）
+thinking_budget = 512
+thinking_effort = "low"
 
 [llm.skim]
 # 独立的 Skim Subagent 速览模型（未配置该段时自动复用 main）
