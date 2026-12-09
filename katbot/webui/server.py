@@ -1228,6 +1228,7 @@ class WebUIServer:
                 ),
             },
             "plans": {
+                "board_usage": state.plans.get_usage(pending_plans),
                 "pending": [
                     {
                         "id": p.id,

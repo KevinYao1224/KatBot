@@ -99,7 +99,7 @@ class BotState:
         self.short_term = ShortTermStateManager(
             db, cfg.horizon, bot_cfg=cfg.bot, people=self.people
         )
-        self.plans = PlanStateManager(db)
+        self.plans = PlanStateManager(db, cfg.memory)
         self.long_term = LongTermMemoryState(
             db,
             llm,

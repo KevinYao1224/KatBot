@@ -617,7 +617,7 @@
 
         <div class="card">
           <div class="card-title">
-            <span>自主计划栈（Plans）</span>
+            <span>中期记忆笔记板（Mid-Term Board · 模型自主维护）</span>
             <span id="ov-plans-count" class="badge b-blue">0</span>
           </div>
           <div id="ov-plans"></div>
@@ -1482,14 +1482,20 @@
         <div class="tail-list">${tailHtml}</div>
       `;
 
-      // Plans
+      // Mid-Term Note Board (Plans)
       const pend = data.plans.pending || [];
       const hist = data.plans.history || [];
-      $('ov-plans-count').textContent = `${pend.length} 待办`;
-      let plansHtml = '';
+      const bu = data.plans.board_usage || { count: pend.length, max_items: 6, chars: 0, max_total_chars: 180 };
+      const charPct = Math.min(100, Math.round((bu.chars / Math.max(1, bu.max_total_chars)) * 100));
+      $('ov-plans-count').textContent = `${bu.count}/${bu.max_items} 条 · ${bu.chars}/${bu.max_total_chars} 字`;
+      let plansHtml = `
+        <div style="margin-bottom:10px">
+          <div class="bar-track" style="height:6px;margin:0"><div class="bar-fill" style="width:${charPct}%;background:${charPct >= 85 ? 'var(--amber)' : 'var(--accent)'}"></div></div>
+        </div>
+      `;
       if (pend.length) {
         plansHtml += pend.map((p) => {
-          let dueTxt = '无定时';
+          let dueTxt = `${(p.content || '').length}字 · 无定时`;
           if (p.due_at) {
             dueTxt = p.due_at <= now ? '已到点' : `${Math.ceil((p.due_at - now) / 60)} 分钟后 (${fmtTime(p.due_at)})`;
           }
@@ -1497,19 +1503,19 @@
             <div class="mem-card">
               <div class="row">
                 <strong>#${p.id} ${esc(p.content)}</strong>
-                <span class="badge ${p.due_at && p.due_at <= now ? 'b-red' : 'b-amber'}">${esc(dueTxt)}</span>
+                <span class="badge ${p.due_at && p.due_at <= now ? 'b-red' : (p.due_at ? 'b-amber' : 'b-muted')}">${esc(dueTxt)}</span>
               </div>
               <div class="muted" style="font-size:12px;margin-top:4px">关联会话: ${esc(p.chat_id || '-')} · 创建于 ${fmtRel(p.created_at, now)}</div>
             </div>
           `;
         }).join('');
       } else {
-        plansHtml += '<div class="empty" style="padding:12px">当前无待办小计划</div>';
+        plansHtml += '<div class="empty" style="padding:12px">中期笔记板目前空着（模型可自主写入，满额需先删或转存长期记忆）</div>';
       }
       if (hist.length) {
-        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期已完成/取消</div>` + hist.slice(0, 6).map((p) => `
+        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期移除 / 已转存长期记忆</div>` + hist.slice(0, 6).map((p) => `
           <div class="tail-item">
-            <span class="badge b-muted">${esc(p.status)}</span> #${p.id} ${esc(p.content)}
+            <span class="badge ${p.status === 'promoted' ? 'b-green' : 'b-muted'}">${p.status === 'promoted' ? '已转长期' : esc(p.status)}</span> #${p.id} ${esc(p.content)}
           </div>
         `).join('');
       }
@@ -2118,9 +2124,13 @@
 
     const MEMORY_FIELDS = [
       { k: 'enable_background_consolidation', label: '启用后台长期记忆巩固', type: 'bool' },
+      { k: 'consolidation_two_stage', label: '启用两阶段 Mem0 精确巩固', type: 'bool' },
       { k: 'serendipity_count', label: '唤醒随机联想条数', type: 'int', step: 1 },
       { k: 'recall_default_top_k', label: '默认 RAG 召回 Top-K', type: 'int', step: 1 },
       { k: 'default_half_life_days', label: '艾宾浩斯默认半衰期(天)', type: 'float', step: 1 },
+      { k: 'board_max_items', label: '中期笔记板最大条数', type: 'int', step: 1 },
+      { k: 'board_max_total_chars', label: '中期笔记板最大总字数', type: 'int', step: 20 },
+      { k: 'board_max_item_chars', label: '中期笔记板单条上限字数', type: 'int', step: 10 },
     ];
 
     function updateCostLivePreview() {

@@ -583,7 +583,7 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             )
             wakes_admin = app.bus.drain_wakes()
             self.assertEqual(len(wakes_admin), 1)
-            self.assertEqual(wakes_admin[0].reason, WakeReason.AT_BOT)
+            self.assertEqual(wakes_admin[0].reason, WakeReason.ADMIN_MESSAGE)
 
             # 3. P1-2: Normal user private DM during sleep also does NOT pollute at_attempt_ts
             await transport.inject_message(
@@ -758,6 +758,11 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             scripted_responses=[
                 LLMResponse(
                     tool_calls=[
+                        ToolCall("sk1", "load_skill", {"skill_name": "chat_extras"})
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
                         ToolCall("g1", "glance_keyword", {"chat_id": "group:quiet", "keyword": "秘密暗号"})
                     ]
                 ),
@@ -800,9 +805,10 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             await app.trigger_manual_wake()
             last_msgs = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"]
             tool_outputs = [m["content"] for m in last_msgs if m["role"] == "tool"]
-            self.assertIn("秘密暗号123", tool_outputs[0])
+            self.assertIn("chat_extras", tool_outputs[0])
+            self.assertIn("秘密暗号123", tool_outputs[1])
             # And in busy group (520 msgs, latest 5 shown, 515 skipped), earlier_unread_cnt capped at newest 500
-            self.assertIn("约 500 条更早的未读消息", tool_outputs[1])
+            self.assertIn("约 500 条更早的未读消息", tool_outputs[2])
         finally:
             await app.stop()
 

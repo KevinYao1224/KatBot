@@ -223,10 +223,16 @@ stale_check_threshold = 12
 
 [memory]
 enable_background_consolidation = true
+# 两阶段 Mem0 精确巩固（先抽候选原子事实 -> 逐条混合检索 Top-3 旧记忆 -> 精细 ADD/UPDATE/INVALIDATE）
+consolidation_two_stage = true
 serendipity_count = 1
 recall_default_top_k = 6
 default_half_life_days = 14.0
 archive_score_threshold = 0.12
+# 中期记忆笔记板硬性容量限制（常驻注入醒来上下文，满额需先删再写）
+board_max_items = 6
+board_max_total_chars = 180
+board_max_item_chars = 60
 
 [webui]
 # 独立状态观测 WebUI（默认仅监听 127.0.0.1:3090，可通过 SSH 隧道拉回本地查看）

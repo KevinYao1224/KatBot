@@ -546,7 +546,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
         # 3. 验证 memory_consolidate.md 中的 JSON 花括号不被 {file.md} 解析器破坏
         consolidate_prompt = pm_sleepy.render("memory_consolidate")
-        self.assertIn('"operations": []', consolidate_prompt)
+        self.assertIn('"candidates": []', consolidate_prompt)
 
         # 4. 验证扩展包同名文件 super() 模式（Child/rules/behavior_guidelines.md 引用 {Basic/rules/behavior_guidelines.md}）
         #    以及多级 pack.toml 继承链 (GrandChild -> Child -> Basic)
@@ -1056,8 +1056,13 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
         llm = MockLLMClient(
             scripted_responses=[
-                # 1. 打开群聊看到眼熟发言人提示 -> 主动调低无聊刷@群友的好感 -> 查档案 -> 结束
+                # 1. 打开群聊看到眼熟发言人提示 -> 按需加载 person_profile 技能 -> 调低无聊刷@群友的好感 -> 查档案 -> 结束
                 LLMResponse(tool_calls=[ToolCall("p1", "open_chat", {"chat_id": "group:9200"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("p1_sk", "load_skill", {"skill_name": "person_profile"})
+                    ]
+                ),
                 LLMResponse(
                     tool_calls=[
                         ToolCall(
@@ -1157,13 +1162,14 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             # 等待后台巩固完成并写回 profile_updates
             await app.bus.wait_background_tasks(timeout=3.0)
 
-            final_msgs = llm.call_history[3]["messages"]
+            final_msgs = llm.call_history[4]["messages"]
             tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
             self.assertIn("【眼熟的发言人】", tool_outputs[0])
             self.assertIn("段子手", tool_outputs[0])
-            self.assertIn("已更新对 原名小张（现名：刷屏哥） 的印象", tool_outputs[1])
-            self.assertIn("原名小张", tool_outputs[2])
-            self.assertIn("老爱无聊刷@没啥干货", tool_outputs[2])
+            self.assertIn("person_profile", tool_outputs[1])
+            self.assertIn("已更新对 原名小张（现名：刷屏哥） 的印象", tool_outputs[2])
+            self.assertIn("原名小张", tool_outputs[3])
+            self.assertIn("老爱无聊刷@没啥干货", tool_outputs[3])
 
             # 调低好感后，刷屏哥的接受概率比降好感前更低，好感为 -0.30
             prof_spammer = app.db.get_user_profile("20001")
@@ -2329,7 +2335,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(app.bus.drain_wakes(), [])
 
-            # 2. 开发者在群里 @Bot -> 电量告急时同样拦截，不再反复刷屏说话
+            # 2. 开发者在群里 @Bot -> 与开发者私聊完全等价，即使在 critical 电量下也立即以 ADMIN_MESSAGE 唤醒！
             await transport.inject_message(
                 chat_id="group:9900",
                 chat_name="测试群",
@@ -2338,7 +2344,10 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 content="@Kat 出来聊两句",
                 is_at_bot=True,
             )
-            self.assertEqual(app.bus.drain_wakes(), [])
+            at_wakes = app.bus.drain_wakes()
+            self.assertEqual(len(at_wakes), 1)
+            self.assertEqual(at_wakes[0].reason, WakeReason.ADMIN_MESSAGE)
+            self.assertEqual(at_wakes[0].priority, 80)
 
             # 3. 特别私聊在 critical 档也被暂缓，避免 0 配额空烧 Token
             await transport.inject_message(

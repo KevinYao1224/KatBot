@@ -85,12 +85,14 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     reply_to_seq INTEGER,
     is_at_bot INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT,
     created_at REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_pid ON messages(chat_id, platform_msg_id);
 
 CREATE TABLE IF NOT EXISTS chat_cursors (
     chat_id TEXT PRIMARY KEY,
@@ -300,6 +302,17 @@ class KatBotDB:
             ON user_profiles(canonical_name COLLATE NOCASE)
             WHERE canonical_name != ''
             """
+        )
+
+        # 兼容旧库：自动补充 messages.meta_json 列与平台消息 ID 索引（用于引用关系与合并转发缓存）
+        msg_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "meta_json" not in msg_cols:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN meta_json TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_pid ON messages(chat_id, platform_msg_id)"
         )
 
         # 升级旧版 memories_au 触发器，仅在 search_tokens 变更时维护 FTS5（避免 touch/归档写放大）
@@ -522,12 +535,18 @@ class KatBotDB:
     def append_message(self, msg: Message, chat_name: str = "") -> Message:
         """无条件将消息写入本地消息流并返回带自增 seq 的 Message。"""
         self.upsert_chat(msg.chat_id, msg.chat_type, chat_name or msg.chat_id, msg.created_at)
+        meta_obj = msg.raw.get("_katbot_meta") if isinstance(msg.raw, dict) else None
+        if msg.reply_to_seq is None and isinstance(meta_obj, dict) and meta_obj.get("reply_to_pid"):
+            ref_msg = self.get_message_by_platform_id(msg.chat_id, str(meta_obj["reply_to_pid"]))
+            if ref_msg is not None:
+                msg.reply_to_seq = ref_msg.seq
+        meta_json = json.dumps(meta_obj, ensure_ascii=False) if isinstance(meta_obj, dict) and meta_obj else None
         cur = self._conn.execute(
             """
             INSERT INTO messages(
                 chat_id, chat_type, platform_msg_id, sender_id, sender_name,
-                is_self, content, reply_to_seq, is_at_bot, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_self, content, reply_to_seq, is_at_bot, meta_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg.chat_id,
@@ -539,6 +558,7 @@ class KatBotDB:
                 msg.content,
                 msg.reply_to_seq,
                 1 if msg.is_at_bot else 0,
+                meta_json,
                 msg.created_at,
             ),
         )
@@ -550,6 +570,15 @@ class KatBotDB:
         return msg
 
     def _row_to_message(self, row: sqlite3.Row) -> Message:
+        raw_dict: dict[str, Any] = {}
+        try:
+            mj = row["meta_json"]
+            if mj:
+                parsed = json.loads(mj)
+                if isinstance(parsed, dict):
+                    raw_dict["_katbot_meta"] = parsed
+        except (IndexError, KeyError, json.JSONDecodeError):
+            pass
         return Message(
             seq=int(row["seq"]),
             chat_id=row["chat_id"],
@@ -562,7 +591,59 @@ class KatBotDB:
             reply_to_seq=row["reply_to_seq"],
             is_at_bot=bool(row["is_at_bot"]),
             created_at=float(row["created_at"]),
+            raw=raw_dict,
         )
+
+    def get_message_by_seq(self, chat_id: str, seq: int) -> Message | None:
+        row = self._conn.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND seq = ? LIMIT 1",
+            (chat_id, int(seq)),
+        ).fetchone()
+        return self._row_to_message(row) if row is not None else None
+
+    def get_message_by_platform_id(self, chat_id: str, platform_msg_id: str) -> Message | None:
+        pid = str(platform_msg_id or "").strip()
+        if not pid:
+            return None
+        row = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND platform_msg_id = ?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (chat_id, pid),
+        ).fetchone()
+        return self._row_to_message(row) if row is not None else None
+
+    def get_messages_around_seq(
+        self, chat_id: str, center_seq: int, *, before: int = 5, after: int = 5
+    ) -> list[Message]:
+        """读取指定 seq 前后若干条连续消息（供引用跳转查看上下文或交由 Skim Subagent 概括）。"""
+        b_rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND seq < ?
+            ORDER BY seq DESC LIMIT ?
+            """,
+            (chat_id, int(center_seq), max(0, int(before))),
+        ).fetchall()
+        c_row = self._conn.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND seq = ? LIMIT 1",
+            (chat_id, int(center_seq)),
+        ).fetchone()
+        a_rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND seq > ?
+            ORDER BY seq ASC LIMIT ?
+            """,
+            (chat_id, int(center_seq), max(0, int(after))),
+        ).fetchall()
+        out = [self._row_to_message(r) for r in reversed(b_rows)]
+        if c_row is not None:
+            out.append(self._row_to_message(c_row))
+        out.extend(self._row_to_message(r) for r in a_rows)
+        return out
 
     def get_read_cursor(self, chat_id: str) -> int:
         row = self._conn.execute(
@@ -1182,8 +1263,18 @@ class KatBotDB:
         seen_ids: set[int] = set()
 
         if raw_tokens:
-            # 过滤双引号防止 FTS 语法错误，用 OR 提升召回率，bm25 负责词频重合度排序
-            safe_terms = [f'"{t.replace(chr(34), "")}"' for t in raw_tokens[:24]]
+            # 去重并优先保留多字词（中文 bigram 与英文/数字词），再补单字，上限提升至 48 以消除长查询前 12 字盲区
+            deduped = list(dict.fromkeys(raw_tokens))
+            multi_tokens = [t for t in deduped if len(t) >= 2]
+            single_tokens = [t for t in deduped if len(t) == 1]
+            selected = multi_tokens[:40]
+            if len(selected) < 48:
+                selected.extend(single_tokens[: 48 - len(selected)])
+            safe_terms = [
+                f'"{cleaned}"'
+                for t in selected
+                if (cleaned := t.replace('"', "").strip())
+            ]
             fts_expr = " OR ".join(safe_terms)
             sql = """
                 SELECT m.*, bm25(memories_fts) AS rank_score
@@ -1228,6 +1319,19 @@ class KatBotDB:
     # ------------------------------------------------------------------
     # 计划栈（Plans）
     # ------------------------------------------------------------------
+
+    def get_plan(self, plan_id: int) -> PlanItem | None:
+        r = self._conn.execute("SELECT * FROM plans WHERE id = ?", (int(plan_id),)).fetchone()
+        if r is None:
+            return None
+        return PlanItem(
+            id=int(r["id"]),
+            content=r["content"],
+            due_at=float(r["due_at"]) if r["due_at"] is not None else None,
+            chat_id=r["chat_id"],
+            status=r["status"],
+            created_at=float(r["created_at"]),
+        )
 
     def add_plan(
         self, content: str, due_at: float | None = None, chat_id: str | None = None

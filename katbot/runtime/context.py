@@ -90,8 +90,16 @@ class WakeContextBuilder:
                 if (signal.meta or {}).get("is_private_dm")
                 else "有人在群里直接 @ 了你"
             ),
-            WakeReason.ADMIN_MESSAGE: "收到管理员发来的消息",
-            WakeReason.SPECIAL_PRIVATE: "收到特别关注对象的私聊消息",
+            WakeReason.ADMIN_MESSAGE: (
+                "收到管理员发来的私聊消息"
+                if (signal.meta or {}).get("is_private_dm")
+                else "管理员在群里 @ 了你"
+            ),
+            WakeReason.SPECIAL_PRIVATE: (
+                "收到特别关注对象的私聊消息"
+                if (signal.meta or {}).get("is_private_dm", True)
+                else "特别关注对象在群里 @ 了你"
+            ),
             WakeReason.PLAN_DUE: "自己之前定下的一个小计划到点了",
             WakeReason.PROACTIVE_TOPIC: (
                 "难得有点闲且精力心情不错，突然想主动去群里冒个泡、随口挑个有意思的话头"

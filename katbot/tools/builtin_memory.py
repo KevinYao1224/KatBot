@@ -38,12 +38,10 @@ def register_skill_tool(broker: ToolBroker, *, skills: SkillManager) -> None:
     broker.register(
         ToolSpec(
             name="load_skill",
-            description="按需加载醒来目录中列出的某个 Skill 的详细说明，并解锁该技能附带的专属工具。",
+            description="加载Skill说明并解锁其工具。",
             parameters={
                 "type": "object",
-                "properties": {
-                    "skill_name": {"type": "string", "description": "技能名称"}
-                },
+                "properties": {"skill_name": {"type": "string"}},
                 "required": ["skill_name"],
             },
             handler=handle_load_skill,

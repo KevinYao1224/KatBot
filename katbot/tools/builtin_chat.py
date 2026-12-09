@@ -47,28 +47,102 @@ def _format_messages_verbatim(
     bot_cfg: Any | None = None,
     state: BotState | None = None,
     profiles: PeopleStateManager | None = None,
+    db: KatBotDB | None = None,
+    ctx: ToolExecutionContext | None = None,
+    highlight_seq: int | None = None,
     now: float | None = None,
 ) -> str:
-    """将消息格式化为贴近真实 QQ 屏幕阅读感的原文行（不暴露内部 ID，使用全局唯一固定称呼，并对开发者自动加注身份）。"""
+    """将消息格式化为贴近真实 QQ 屏幕阅读感的原文行（不暴露内部 ID，支持引用预览与合并转发句柄）。"""
     current = now if now is not None else time.time()
+
+    def _speaker_label(m: Message) -> str:
+        if m.is_self:
+            return "你"
+        if state is not None:
+            return state.format_speaker_label(m.sender_id, m.sender_name)
+        if profiles is not None:
+            return profiles.format_speaker_label(m.sender_id, m.sender_name)
+        if bot_cfg is not None:
+            return bot_cfg.format_sender_label(m.sender_id, m.sender_name)
+        return m.sender_name
+
     lines: list[str] = []
     for m in messages:
-        if m.is_self:
-            speaker = "你"
-        elif state is not None:
-            speaker = state.format_speaker_label(m.sender_id, m.sender_name)
-        elif profiles is not None:
-            speaker = profiles.format_speaker_label(m.sender_id, m.sender_name)
-        elif bot_cfg is not None:
-            speaker = bot_cfg.format_sender_label(m.sender_id, m.sender_name)
-        else:
-            speaker = m.sender_name
+        speaker = _speaker_label(m)
         clock = format_clock_time(m.created_at)
         age_hint = ""
         if current - m.created_at > 3600:
             age_hint = f"/{format_relative_time(m.created_at, current)}"
         at_tag = " [提及了你]" if m.is_at_bot else ""
-        lines.append(f"[{clock}{age_hint}] {speaker}{at_tag}: {m.content}")
+        meta = m.raw.get("_katbot_meta") if isinstance(m.raw, dict) else None
+        meta = meta if isinstance(meta, dict) else {}
+
+        # 1. 回复引用标注（非贴表情通知时展示 [回复 某人:"..." | #r1]）
+        reply_prefix = ""
+        is_emoji_like = meta.get("notice_kind") == "emoji_like"
+        reply_pid = str(meta.get("reply_to_pid") or "").strip()
+        if not is_emoji_like and (m.reply_to_seq is not None or reply_pid):
+            quoted: Message | None = None
+            if db is not None:
+                if m.reply_to_seq is not None:
+                    quoted = db.get_message_by_seq(m.chat_id, m.reply_to_seq)
+                elif reply_pid:
+                    quoted = db.get_message_by_platform_id(m.chat_id, reply_pid)
+            handle_part = ""
+            if ctx is not None:
+                dedup = f"{m.chat_id}:{m.reply_to_seq or reply_pid}"
+                h = ctx.register_ref(
+                    "reply",
+                    dedup,
+                    {
+                        "chat_id": m.chat_id,
+                        "chat_type": m.chat_type,
+                        "target_seq": quoted.seq if quoted is not None else m.reply_to_seq,
+                        "target_pid": reply_pid or (quoted.platform_msg_id if quoted else ""),
+                    },
+                )
+                handle_part = f" | #{h}"
+            if quoted is not None:
+                q_speaker = _speaker_label(quoted)
+                q_snip = quoted.content.replace("\n", " ").strip()
+                if len(q_snip) > 22:
+                    q_snip = q_snip[:22] + "…"
+                reply_prefix = f'[回复 {q_speaker}:"{q_snip}"{handle_part}] '
+            else:
+                reply_prefix = f"[回复更早消息{handle_part}] "
+
+        # 2. 合并转发句柄（保留 [合并转发(N条)] 展示并附加可查看句柄 #f1）
+        content_txt = m.content
+        forwards = meta.get("forwards")
+        if isinstance(forwards, list) and forwards and ctx is not None:
+            for idx, f_entry in enumerate(forwards):
+                if not isinstance(f_entry, dict):
+                    continue
+                fid = str(f_entry.get("forward_id") or "")
+                items = f_entry.get("items") if isinstance(f_entry.get("items"), list) else []
+                cnt = int(f_entry.get("count") or len(items) or 0)
+                h = ctx.register_ref(
+                    "forward",
+                    f"{m.chat_id}:{m.seq}:{idx}:{fid}",
+                    {
+                        "chat_id": m.chat_id,
+                        "chat_type": m.chat_type,
+                        "msg_seq": m.seq,
+                        "forward_id": fid,
+                        "items": items,
+                    },
+                )
+                target_tag = f"[合并转发({cnt}条)]" if cnt > 0 else "[合并转发]"
+                tagged = f"[合并转发({cnt}条) | #{h}]" if cnt > 0 else f"[合并转发 | #{h}]"
+                if target_tag in content_txt:
+                    content_txt = content_txt.replace(target_tag, tagged, 1)
+                elif "[合并转发]" in content_txt:
+                    content_txt = content_txt.replace("[合并转发]", tagged, 1)
+                else:
+                    content_txt = f"{content_txt} {tagged}".strip()
+
+        mark = ">>> " if (highlight_seq is not None and m.seq == highlight_seq) else ""
+        lines.append(f"{mark}[{clock}{age_hint}] {speaker}{at_tag}: {reply_prefix}{content_txt}")
     return "\n".join(lines)
 
 
@@ -262,7 +336,9 @@ def register_chat_tools(
                 f"\n(上面还有约 {earlier_unread_cnt} 条更早的未读消息未展开。"
                 "若好奇前情，可用 scroll_up 往上翻一屏，或用 skim_chat 扫一眼大概印象)"
             )
-        body = _format_messages_verbatim(latest_msgs, bot_cfg=cfg.bot, state=state, profiles=people_mgr)
+        body = _format_messages_verbatim(
+            latest_msgs, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx
+        )
         briefs = ""
         if people_mgr is not None:
             speaker_ids = [m.sender_id for m in reversed(latest_msgs) if not m.is_self]
@@ -314,7 +390,7 @@ def register_chat_tools(
         # 近景层：返回清晰原文，向上推进视口指针
         vp.top_seq = older[0].seq
         ctx.record_observed(chat_id, vp.chat_type, older[0].seq, older[-1].seq, mode="verbatim")
-        return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, state=state, profiles=people_mgr, now=now)}"
+        return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, now=now)}"
 
     # ------------------------------------------------------------------
     # Tool 3: skim_chat —— Skim Subagent 模糊速览（积压未读 或 相对时间锚点）
@@ -580,7 +656,7 @@ def register_chat_tools(
             if vp is not None:
                 vp.bottom_seq = max(vp.bottom_seq, new_bottom)
             ctx.record_observed(chat_id, chat_type, already_new[0].seq, new_bottom, mode="verbatim")
-            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：{elevated_note}\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot, state=state, profiles=people_mgr)}"
+            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：{elevated_note}\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx)}"
 
         # 挂起等待新消息或高优先级旁路打断
         outcome = await bus.wait_for_chat_or_interrupt(chat_id, timeout=wait_sec)
@@ -611,7 +687,7 @@ def register_chat_tools(
         ctx.record_observed(chat_id, chat_type, fresh[0].seq, new_bottom, mode="verbatim")
         ctx.focus_chat_id = chat_id
         ctx.focus_chat_type = chat_type
-        return f"【{chat_name}】收到 {len(fresh)} 条新消息：{elevated_note}\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr)}"
+        return f"【{chat_name}】收到 {len(fresh)} 条新消息：{elevated_note}\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx)}"
 
     # ------------------------------------------------------------------
     # Tool 8: close_session —— 主动退出本次清醒周期并自主决定是否进入/保留 ACTIVE
@@ -647,22 +723,141 @@ def register_chat_tools(
             )
         return "当前所在的活跃会话列表：\n" + "\n".join(lines)
 
+    # ------------------------------------------------------------------
+    # Tool 10: inspect_ref —— 按需查看合并转发记录（翻页/速览）或跳转引用原话上下文（查看/速览）
+    # ------------------------------------------------------------------
+    async def handle_inspect_ref(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
+        raw_ref = str(args.get("ref") or "").strip().lstrip("#")
+        if not raw_ref:
+            return "请提供要查看的引用/合并转发编号（例如 f1 或 r1）。"
+        entry = ctx.ref_handles.get(raw_ref)
+        if entry is None:
+            avail = ", ".join(f"#{k}" for k in list(ctx.ref_handles.keys())[-8:]) or "(当前屏幕暂无可点开的引用/转发)"
+            return f"未找到编号 #{raw_ref}。当前可用：{avail}"
+
+        mode = str(args.get("mode") or "browse").strip().lower()
+        if mode not in ("browse", "skim"):
+            mode = "browse"
+        kind = entry.get("kind")
+        chat_id = str(entry.get("chat_id") or ctx.focus_chat_id or "")
+        chat_info = db.get_chat(chat_id) if chat_id else None
+        chat_name = chat_info.name if chat_info else (chat_id or "当前会话")
+        now = time.time()
+
+        if kind == "forward":
+            items: list[dict[str, Any]] = list(entry.get("items") or [])
+            fid = str(entry.get("forward_id") or "")
+            if not items and fid:
+                items = await transport.get_forward_messages(fid)
+                if items:
+                    entry["items"] = items
+            if not items:
+                return f"点开了合并转发 #{raw_ref}，但暂时没拉取到里面的内容（可能已过期或平台不支持）。"
+
+            total = len(items)
+            if mode == "skim":
+                if state is not None and not state.allow_skim_llm():
+                    return f"现在精力不太够，懒得让子模型概括这份 {total} 条的合并转发了，可以直接用 mode='browse' 翻几条看看。"
+                lines_for_skim = [
+                    f"[{format_clock_time(float(it.get('time') or now))}] {it.get('sender_name', '某人')}: {it.get('content', '')}"
+                    for it in items[:80]
+                ]
+                skim_system = (
+                    prompts.render("skim_subagent", {"bot_name": cfg.bot.name})
+                    if prompts is not None
+                    else _SKIM_SUBAGENT_PROMPT
+                )
+                resp = await llm.chat(
+                    [
+                        {"role": "system", "content": skim_system},
+                        {
+                            "role": "user",
+                            "content": f"以下是【{chat_name}】里的一份合并转发记录（共 {total} 条，以下截取前 {len(lines_for_skim)} 条）：\n\n"
+                            + "\n".join(lines_for_skim),
+                        },
+                    ],
+                    role="skim",
+                    temperature=0.4,
+                    max_tokens=300,
+                )
+                summary = (resp.content or "").strip() or "扫了一眼合并转发，大概就是些日常聊天。"
+                return f"【合并转发 #{raw_ref}（共 {total} 条）速览印象】\n{summary}"
+
+            page_size = 8
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            page = max(1, min(total_pages, int(args.get("page") or 1)))
+            start_i = (page - 1) * page_size
+            chunk = items[start_i : start_i + page_size]
+            body_lines = []
+            for idx_in_all, it in enumerate(chunk, start=start_i + 1):
+                t_val = float(it.get("time") or 0.0)
+                t_tag = f"[{format_clock_time(t_val)}] " if t_val > 0 else ""
+                body_lines.append(f"{idx_in_all}. {t_tag}{it.get('sender_name', '某人')}: {it.get('content', '')}")
+            nav_hint = (
+                f"\n（还有更多，可传 page={page + 1} 继续翻，或传 mode='skim' 让子模型快速概括）"
+                if page < total_pages
+                else ""
+            )
+            return f"【合并转发 #{raw_ref} · 第 {page}/{total_pages} 页（共 {total} 条）】\n" + "\n".join(body_lines) + nav_hint
+
+        if kind == "reply":
+            target_seq = entry.get("target_seq")
+            target_pid = str(entry.get("target_pid") or "")
+            quoted_msg: Message | None = None
+            if target_seq is not None:
+                quoted_msg = db.get_message_by_seq(chat_id, int(target_seq))
+            if quoted_msg is None and target_pid:
+                quoted_msg = db.get_message_by_platform_id(chat_id, target_pid)
+
+            if quoted_msg is None and target_pid:
+                remote = await transport.get_message_by_id(target_pid)
+                if remote is not None:
+                    return (
+                        f"【被引用原话 #{raw_ref}（来自平台更早记录，不在本地最近消息流）】\n"
+                        f"{remote.get('sender_name', '某人')}: {remote.get('content', '')}"
+                    )
+                return f"这条被引用的原话（#{raw_ref}）太早了，本地和平台都翻不到了。"
+
+            if quoted_msg is None:
+                return f"没能定位到被引用的原话（#{raw_ref}）。"
+
+            _nm, _na, eff_mid_msgs, eff_mid_age = _compute_effective_horizon(chat_id, ctx, now)
+            dist = db.count_messages_after(chat_id, quoted_msg.seq)
+            if dist > eff_mid_msgs or (now - quoted_msg.created_at) > eff_mid_age:
+                return _FAR_HORIZON_REPLY
+
+            if mode == "skim":
+                around = db.get_messages_around_seq(chat_id, quoted_msg.seq, before=12, after=12)
+                impression = await _skim_messages_with_subagent(chat_id, chat_name, around)
+                if around:
+                    ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="skim")
+                return f"【引用原话 #{raw_ref} 前后文速览（{format_relative_time(quoted_msg.created_at, now)}，共 {len(around)} 条）】\n{impression}"
+
+            around = db.get_messages_around_seq(chat_id, quoted_msg.seq, before=5, after=5)
+            if around:
+                ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="verbatim")
+            rendered = _format_messages_verbatim(
+                around,
+                bot_cfg=cfg.bot,
+                state=state,
+                profiles=people_mgr,
+                db=db,
+                ctx=ctx,
+                highlight_seq=quoted_msg.seq,
+                now=now,
+            )
+            return f"【跳转查看引用原话 #{raw_ref} 前后文（>>> 为被引用句）】\n{rendered}"
+
+        return f"不支持的引用类型: {kind}"
+
     broker.register_many(
         [
             ToolSpec(
                 name="open_chat",
-                description=(
-                    "点开一个群聊或私聊，查看最底部的最新几条消息原话（不会一口气展开所有积压未读）。"
-                    "点开后该会话的未读红点会清零。"
-                ),
+                description="看会话底部最新原话并清红点。",
                 parameters={
                     "type": "object",
-                    "properties": {
-                        "chat_id": {
-                            "type": "string",
-                            "description": "会话标识（如 group:1001、private:2002，或会话名称）",
-                        }
-                    },
+                    "properties": {"chat_id": {"type": "string", "description": "会话ID/名称"}},
                     "required": ["chat_id"],
                 },
                 handler=handle_open_chat,
@@ -670,18 +865,12 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="scroll_up",
-                description=(
-                    "相对当前已经看到的屏幕位置，继续往上翻一两屏查看更早的原文。"
-                    "不需要提供消息编号；太远的历史会自动受限于人类记忆边界。"
-                ),
+                description="往上翻屏看更早原文。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "会话标识，默认当前会话"},
-                        "steps": {
-                            "type": "integer",
-                            "description": "向上翻的屏数（1~5，默认 1）",
-                        },
+                        "chat_id": {"type": "string", "description": "默认当前"},
+                        "steps": {"type": "integer", "description": "屏数1~5"},
                     },
                 },
                 handler=handle_scroll_up,
@@ -689,60 +878,57 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="skim_chat",
-                description=(
-                    "快速扫一眼较早积压的未读消息，或按相对时间（如 '30分钟前'、'昨晚'）查看某段历史的大致模糊印象。"
-                    "适合未读太多懒得逐条看时使用；过于久远的记录会返回翻不到。"
-                ),
+                description="子模型速览积压未读或某时间段印象。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "会话标识，默认当前会话"},
-                        "target": {
-                            "type": "string",
-                            "description": "'earlier_unread'（前面跳过的未读）或相对时间如 '半小时前'、'昨晚'",
-                        },
+                        "chat_id": {"type": "string", "description": "默认当前"},
+                        "target": {"type": "string", "description": "'earlier_unread'或'30分钟前'/'昨晚'"},
                     },
                 },
                 handler=handle_skim_chat,
                 core=True,
             ),
             ToolSpec(
-                name="glance_keyword",
-                description="在某个会话最近这阵子的消息里粗略找一下带某关键词的片段（太久远的找不到）。",
+                name="inspect_ref",
+                description="看合并转发(#f1)或引用原话前后文(#r1)。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "会话标识，默认当前会话"},
-                        "keyword": {"type": "string", "description": "要查找的简短关键词"},
+                        "ref": {"type": "string", "description": "如f1/r1"},
+                        "mode": {"type": "string", "enum": ["browse", "skim"], "description": "browse原文/skim概括"},
+                        "page": {"type": "integer", "description": "转发页码"},
+                    },
+                    "required": ["ref"],
+                },
+                handler=handle_inspect_ref,
+                core=True,
+            ),
+            ToolSpec(
+                name="glance_keyword",
+                description="在会话最近消息里搜带关键词的片段。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "chat_id": {"type": "string", "description": "默认当前会话"},
+                        "keyword": {"type": "string", "description": "关键词"},
                     },
                     "required": ["keyword"],
                 },
                 handler=handle_glance_keyword,
-                core=True,
+                core=False,  # 下沉至 chat_extras 按需加载
             ),
             ToolSpec(
                 name="send_message",
-                description=(
-                    "向指定群聊或私聊发送一条真实消息。普通文本思考不会发出去，只有调用此工具才会发言。"
-                    "回复消息本身不会自动进入 ACTIVE；若想进入 ACTIVE 活跃连聊（解锁本轮 7-8 条连续发言上限），可设 enter_active=true。"
-                ),
+                description="发口语短消息(不自动进ACTIVE)。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "目标会话标识"},
-                        "text": {"type": "string", "description": "要发送的口语化简短文本"},
-                        "reply_to_latest": {
-                            "type": "boolean",
-                            "description": "是否引用回复对方最新一条消息（默认 false）",
-                        },
-                        "force": {
-                            "type": "boolean",
-                            "description": "遇到群聊刷屏过时提醒后仍确认发送时设为 true",
-                        },
-                        "enter_active": {
-                            "type": "boolean",
-                            "description": "是否顺便主动进入 ACTIVE 活跃连聊模式（默认 false）",
-                        },
+                        "chat_id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "reply_to_latest": {"type": "boolean", "description": "引用最新句"},
+                        "force": {"type": "boolean", "description": "过时仍发"},
+                        "enter_active": {"type": "boolean", "description": "切入ACTIVE连聊"},
                     },
                     "required": ["chat_id", "text"],
                 },
@@ -751,42 +937,29 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="react_or_poke",
-                description="不想打字时，给最新消息贴个表情回应，或者戳一戳刚才发言的某人。",
+                description="给最新消息贴表情或戳一戳某人。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "目标会话标识"},
-                        "action": {
-                            "type": "string",
-                            "enum": ["poke", "react"],
-                            "description": "poke=戳一戳, react=贴表情",
-                        },
-                        "target_name": {"type": "string", "description": "poke 时可选指定对方昵称"},
-                        "emoji_id": {"type": "string", "description": "react 时的表情 ID"},
+                        "chat_id": {"type": "string", "description": "目标会话"},
+                        "action": {"type": "string", "enum": ["poke", "react"]},
+                        "target_name": {"type": "string", "description": "poke 目标昵称"},
+                        "emoji_id": {"type": "string", "description": "react 表情ID"},
                     },
                     "required": ["action"],
                 },
                 handler=handle_react_or_poke,
-                core=True,
+                core=False,  # 下沉至 chat_extras 按需加载
             ),
             ToolSpec(
                 name="listen_chat",
-                description=(
-                    "进入连续专注对话模式：先不结束本次清醒周期，停留在当前群聊/私聊等待对方接下来的回复。"
-                    "若当前在休息期且打算进入 ACTIVE 活跃连聊（本轮允许连续发言 7-8 条），可传 enter_active=true。"
-                ),
+                description="停在当前会话等回复。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "要盯着等待回复的会话标识"},
-                        "max_wait_sec": {
-                            "type": "number",
-                            "description": "最多等多少秒（默认 18，上限由配置决定）",
-                        },
-                        "enter_active": {
-                            "type": "boolean",
-                            "description": "是否主动切入 ACTIVE 活跃连聊模式以解锁连续多轮发言上限（默认 false）",
-                        },
+                        "chat_id": {"type": "string"},
+                        "max_wait_sec": {"type": "number", "description": "等待秒数"},
+                        "enter_active": {"type": "boolean", "description": "切入ACTIVE"},
                     },
                 },
                 handler=handle_listen_chat,
@@ -794,49 +967,30 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="list_chats",
-                description="翻看自己目前所在的活跃群聊与最近私聊列表（已退出的群不会出现在这里），适合想主动串群看看时调用。",
+                description="看当前活跃群聊与私聊列表。",
                 parameters={
                     "type": "object",
-                    "properties": {
-                        "limit": {"type": "integer", "description": "最多列出多少个会话（默认 20）"}
-                    },
+                    "properties": {"limit": {"type": "integer"}},
                 },
                 handler=handle_list_chats,
                 core=True,
             ),
             ToolSpec(
                 name="close_session",
-                description=(
-                    "结束本次刷手机/清醒周期，留下简短交接备忘并自主决定下一步是否进入/保留 ACTIVE 活跃状态。"
-                    "回复消息与是否进 ACTIVE 相互独立：可回完一句直接选 next_mode='rest' 保持休息；"
-                    "在 ACTIVE 聊完一轮后，可选 'rest' 退出活跃、'active_soon' 歇十几秒再来一轮、或 'active' 按约 30 秒心跳继续留意。"
-                ),
+                description="结束本轮并交接(定next_mode与session_vibe)。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "short_term_memo": {
-                            "type": "string",
-                            "description": "50~100字第一人称简短备忘：刚做了什么、还在意什么（最后几句原文系统会自动附带，无需复述原话）",
-                        },
-                        "mood": {"type": "string", "description": "此刻的一两个字心情标签"},
+                        "short_term_memo": {"type": "string", "description": "50~100字交接备忘"},
+                        "mood": {"type": "string", "description": "心情词"},
                         "session_vibe": {
                             "type": "string",
                             "enum": ["great", "good", "neutral", "boring", "annoying"],
-                            "description": (
-                                "本轮互动整体感受（用于更新心情条与后续群/人优先级）："
-                                "great=聊得超开心或群友很捧场/产出有趣梗, good=愉快满意, "
-                                "neutral=平淡逛一圈(默认), boring=纯水群或无聊浪费精力, annoying=刷@烦人"
-                            ),
                         },
                         "next_mode": {
                             "type": "string",
                             "enum": ["rest", "active_soon", "active", "sleep"],
-                            "description": (
-                                "rest=不进/退出ACTIVE回休息(默认), "
-                                "active_soon=保持/进入ACTIVE并歇十几秒后再聊一轮, "
-                                "active=保持/进入ACTIVE按约30s心跳继续巡检, "
-                                "sleep=明确撤退休息/睡眠"
-                            ),
+                            "description": "rest歇/active_soon歇十几秒/active30s心跳/sleep睡",
                         },
                     },
                     "required": ["short_term_memo"],

@@ -208,6 +208,19 @@ class KatBotApp:
 
     async def _handle_incoming_message(self, msg: Message, chat_name: str) -> None:
         """Plane 1 入站主路径：毫秒级落盘 + 非阻塞派发，绝不等待大模型。"""
+        # 群消息贴表情通知：仅在被贴表情的是机器人自己发出的消息时落盘，避免群友互贴表情刷屏
+        emoji_like = msg.raw.get("_katbot_emoji_like") if isinstance(msg.raw, dict) else None
+        if isinstance(emoji_like, dict):
+            target_pid = str(emoji_like.get("target_pid") or "")
+            target_msg = self.db.get_message_by_platform_id(msg.chat_id, target_pid)
+            if target_msg is None or not target_msg.is_self:
+                return
+            snippet = target_msg.content.replace("\n", " ").strip()
+            if len(snippet) > 20:
+                snippet = snippet[:20] + "…"
+            msg.content = f"[给你的消息「{snippet}」贴了表情 {emoji_like.get('emojis', '')}]"
+            msg.reply_to_seq = target_msg.seq
+
         saved = self.db.append_message(msg, chat_name=chat_name)
         self.bus.notify_chat_message(saved)
 
@@ -215,10 +228,8 @@ class KatBotApp:
             asyncio.create_task(self._safe_cap_on_message(cap, saved))
 
         is_admin = self.cfg.bot.is_admin(saved.sender_id)
-        is_special_private = (
-            saved.chat_type == "private"
-            and saved.sender_id in self.cfg.bot.special_private_ids
-        )
+        is_special = saved.sender_id in self.cfg.bot.special_private_ids
+        is_direct_call = (saved.chat_type == "private") or saved.is_at_bot
         # 经由统一状态模块：0-Token 首次见面硬编码唯一命名 + 刷新群名片/昵称别名
         raw_sender = saved.raw.get("sender") if isinstance(saved.raw, dict) else None
         raw_card = str(raw_sender.get("card") or "") if isinstance(raw_sender, dict) else ""
@@ -232,159 +243,117 @@ class KatBotApp:
         )
         speaker_label = self.state.format_speaker_label(saved.sender_id, saved.sender_name)
 
-        if is_admin and saved.chat_type == "private":
-            self.scheduler.submit_signal(
+        # 统一权限准则：同一用户的「私聊」与「群内 @Bot」完全等价（群内普通未 @ 发言一律静默落入未读池）
+        if not is_direct_call:
+            return
+
+        if is_admin:
+            # 一等权限（开发者）：私聊与群内 @ 完全等价 —— 豁免概率门控、豁免冷却、豁免深夜睡眠、豁免 critical 低电冻结
+            if saved.chat_type == "private":
+                summary = f"{speaker_label} 发来私聊消息（开发者私聊，请必然回应）"
+            else:
+                summary = f"{speaker_label} 在 {chat_name} @ 了你（开发者直接呼叫，请必然回应）"
+            submitted = self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.ADMIN_MESSAGE,
                     priority=80,
                     chat_id=saved.chat_id,
-                    summary=f"{speaker_label} 发来私聊消息（开发者私聊，请必然回应）",
+                    summary=summary,
                     interrupt_active=True,
-                    meta={"sender_id": saved.sender_id},
+                    meta={"sender_id": saved.sender_id, "is_private_dm": saved.chat_type == "private"},
                 )
             )
-        elif is_special_private:
+            if submitted and saved.chat_type == "group":
+                self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
+            return
+
+        if is_special:
+            # 二等权限（特别关注对象）：私聊与群内 @ 完全等价 —— 豁免概率门控/冷却/睡眠，仅电量告急(critical)时暂缓保电
             e_snap = self.state.psyche.energy_engine.evaluate(saved.created_at)
             if e_snap.tier == "critical":
                 logger.info(
-                    "电量告急(critical, %.0f%%)，暂缓特别私聊强唤醒（已留存未读池）: user=%s(%s)",
+                    "电量告急(critical, %.0f%%)，暂缓特别关注对象强唤醒（已留存未读池）: user=%s(%s)",
                     e_snap.energy_pct,
                     speaker_label,
                     saved.sender_id,
                 )
                 return
-            self.scheduler.submit_signal(
+            summary = (
+                f"{speaker_label} 发来私聊消息"
+                if saved.chat_type == "private"
+                else f"{speaker_label} 在 {chat_name} @ 了你"
+            )
+            submitted = self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.SPECIAL_PRIVATE,
                     priority=70,
                     chat_id=saved.chat_id,
-                    summary=f"{speaker_label} 发来私聊消息",
+                    summary=summary,
                     interrupt_active=True,
-                    meta={"sender_id": saved.sender_id},
+                    meta={"sender_id": saved.sender_id, "is_private_dm": saved.chat_type == "private"},
                 )
             )
-        elif saved.chat_type == "private":
-            wall_now = time.time()
-            if self.state.should_ignore_at_during_sleep(wall_now):
-                logger.info(
-                    "深夜休眠期，暂缓普通私聊强唤醒（未消耗概率尝试，已留存未读池）: user=%s(%s)",
-                    speaker_label,
-                    saved.sender_id,
-                )
-                return
-            if self.scheduler.is_at_in_cooldown(wall_now):
-                logger.info(
-                    "普通私聊强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s)",
-                    speaker_label,
-                    saved.sender_id,
-                )
-                return
+            if submitted and saved.chat_type == "group":
+                self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
+            return
 
-            accepted, ev = self.state.roll_at_acceptance(
-                saved.sender_id, now=saved.created_at, is_private=True
+        # 三等权限（普通用户）：私聊与群内 @ 完全等价 —— 统一走睡眠守卫 -> 冷却守卫 -> 6因子个体概率门控 -> 留存未读池
+        is_priv = saved.chat_type == "private"
+        kind_label = "普通私聊" if is_priv else "普通群友 @"
+        wall_now = time.time()
+        if self.state.should_ignore_at_during_sleep(wall_now):
+            logger.info(
+                "深夜休眠期，暂缓%s强唤醒（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                kind_label,
+                speaker_label,
+                saved.sender_id,
             )
-            if not accepted:
-                logger.info(
-                    "个体私聊概率门控暂缓普通私聊强唤醒（留存未读池）: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f, mult=%.2f)",
-                    speaker_label,
-                    saved.sender_id,
-                    ev.accept_prob * 100,
-                    ev.success_60m,
-                    ev.target_per_hour,
-                    ev.attempts_15m,
-                    ev.affinity,
-                    ev.prob_mult,
-                )
-                return
-
-            submitted = self.scheduler.submit_signal(
-                WakeSignal(
-                    reason=WakeReason.AT_BOT,
-                    priority=50,
-                    chat_id=saved.chat_id,
-                    summary=(
-                        f"{speaker_label} 发来私聊找你"
-                        f"（此人近1小时已成功找你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
-                    ),
-                    interrupt_active=True,
-                    meta={"sender_id": saved.sender_id, "is_private_dm": True},
-                )
+            return
+        if self.scheduler.is_at_in_cooldown(wall_now):
+            logger.info(
+                "%s强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                kind_label,
+                speaker_label,
+                saved.sender_id,
             )
-            if submitted:
-                self.state.record_at_success(saved.sender_id, now=saved.created_at)
-        elif saved.is_at_bot:
-            if is_admin:
-                e_snap = self.state.psyche.energy_engine.evaluate(saved.created_at)
-                if e_snap.tier == "critical":
-                    logger.info(
-                        "电量告急(critical, %.0f%%)，暂缓群内开发者 @ 强唤醒（请私聊或投喂 Token）: user=%s(%s)",
-                        e_snap.energy_pct,
-                        speaker_label,
-                        saved.sender_id,
-                    )
-                    return
-                submitted = self.scheduler.submit_signal(
-                    WakeSignal(
-                        reason=WakeReason.AT_BOT,
-                        priority=60,
-                        chat_id=saved.chat_id,
-                        summary=f"{speaker_label} 在 {chat_name} @ 了你",
-                        interrupt_active=True,
-                        meta={"sender_id": saved.sender_id},
-                    )
-                )
-                if submitted:
-                    self.state.record_at_success(saved.sender_id, now=saved.created_at)
-                    self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
-                return
+            return
 
-            wall_now = time.time()
-            if self.state.should_ignore_at_during_sleep(wall_now):
-                logger.info(
-                    "深夜休眠期，忽略普通群友 @ 强唤醒（未消耗概率尝试，已留存未读池）: user=%s(%s)",
-                    speaker_label,
-                    saved.sender_id,
-                )
-                return
-            if self.scheduler.is_at_in_cooldown(wall_now):
-                logger.info(
-                    "普通群友 @ 强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s)",
-                    speaker_label,
-                    saved.sender_id,
-                )
-                return
-
-            accepted, ev = self.state.roll_at_acceptance(
-                saved.sender_id, now=saved.created_at
+        accepted, ev = self.state.roll_at_acceptance(
+            saved.sender_id, now=saved.created_at, is_private=is_priv
+        )
+        if not accepted:
+            logger.info(
+                "个体概率门控暂缓%s强唤醒（留存未读池）: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f, mult=%.2f)",
+                kind_label,
+                speaker_label,
+                saved.sender_id,
+                ev.accept_prob * 100,
+                ev.success_60m,
+                ev.target_per_hour,
+                ev.attempts_15m,
+                ev.affinity,
+                ev.prob_mult,
             )
-            if not accepted:
-                logger.info(
-                    "个体 @ 概率门控忽略普通群友 @: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f)",
-                    speaker_label,
-                    saved.sender_id,
-                    ev.accept_prob * 100,
-                    ev.success_60m,
-                    ev.target_per_hour,
-                    ev.attempts_15m,
-                    ev.affinity,
-                )
-                return
+            return
 
-            submitted = self.scheduler.submit_signal(
-                WakeSignal(
-                    reason=WakeReason.AT_BOT,
-                    priority=50,
-                    chat_id=saved.chat_id,
-                    summary=(
-                        f"{speaker_label} 在 {chat_name} @ 了你"
-                        f"（此人近1小时已成功@你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
-                    ),
-                    interrupt_active=True,
-                    meta={"sender_id": saved.sender_id},
-                )
+        summary = (
+            f"{speaker_label} 发来私聊找你（此人近1小时已成功找你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
+            if is_priv
+            else f"{speaker_label} 在 {chat_name} @ 了你（此人近1小时已成功@你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
+        )
+        submitted = self.scheduler.submit_signal(
+            WakeSignal(
+                reason=WakeReason.AT_BOT,
+                priority=50,
+                chat_id=saved.chat_id,
+                summary=summary,
+                interrupt_active=True,
+                meta={"sender_id": saved.sender_id, "is_private_dm": is_priv},
             )
-            if submitted:
-                self.state.record_at_success(saved.sender_id, now=saved.created_at)
+        )
+        if submitted:
+            self.state.record_at_success(saved.sender_id, now=saved.created_at)
+            if not is_priv:
                 self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
 
     async def _handle_groups_sync(self, groups: list[tuple[str, str]]) -> None:

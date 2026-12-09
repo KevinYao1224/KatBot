@@ -140,10 +140,14 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "memory": (
         "enable_background_consolidation",
+        "consolidation_two_stage",
         "serendipity_count",
         "recall_default_top_k",
         "default_half_life_days",
         "archive_score_threshold",
+        "board_max_items",
+        "board_max_total_chars",
+        "board_max_item_chars",
     ),
 }
 
@@ -459,6 +463,12 @@ def apply_sanitized_payload_to_config(
                 coerced = max(1.0, min(3650.0, float(coerced)))
             elif sec == "memory" and f == "archive_score_threshold":
                 coerced = max(0.0, min(1.0, float(coerced)))
+            elif sec == "memory" and f == "board_max_items":
+                coerced = max(1, min(20, int(coerced)))
+            elif sec == "memory" and f == "board_max_total_chars":
+                coerced = max(40, min(600, int(coerced)))
+            elif sec == "memory" and f == "board_max_item_chars":
+                coerced = max(15, min(200, int(coerced)))
             elif sec == "profiles" and f.endswith("_prob"):
                 coerced = max(0.0, min(1.0, float(coerced)))
             elif sec == "profiles" and f == "private_at_prob_mult":

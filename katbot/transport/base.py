@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..store.models import Message
 
@@ -75,3 +76,11 @@ class BaseTransport(ABC):
     async def send_poke(self, chat_id: str, target_user_id: str) -> bool:
         """在群聊或私聊中戳一戳指定用户（可选能力，默认不支持返回 False）。"""
         return False
+
+    async def get_forward_messages(self, forward_id: str) -> list[dict[str, Any]]:
+        """拉取合并转发消息的内部节点列表（可选能力，默认返回空列表）。"""
+        return []
+
+    async def get_message_by_id(self, platform_msg_id: str) -> dict[str, Any] | None:
+        """按平台消息 ID 拉取单条历史消息（供引用原文不在本地库时兜底）。"""
+        return None

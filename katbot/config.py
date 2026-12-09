@@ -530,13 +530,18 @@ class ProfilesConfig:
 
 @dataclass(slots=True)
 class MemoryConfig:
-    """记忆系统与随机联想配置。"""
+    """记忆系统、中期笔记板与随机联想配置。"""
 
     enable_background_consolidation: bool = True
+    consolidation_two_stage: bool = True  # 两阶段精确巩固（抽候选原子事实 -> 逐条混合检索旧记忆 -> 精细更新）
     serendipity_count: int = 1  # 非紧急唤醒时随机联想抽样条数（0 表示关闭）
     recall_default_top_k: int = 6
     default_half_life_days: float = 14.0  # 默认记忆衰减半衰期
     archive_score_threshold: float = 0.12  # 衰减到该阈值以下转入软归档
+    # 中期记忆笔记板硬性容量限制（低开销常驻注入醒来上下文，满额需先删再写）
+    board_max_items: int = 6
+    board_max_total_chars: int = 180
+    board_max_item_chars: int = 60
 
 
 @dataclass(slots=True)

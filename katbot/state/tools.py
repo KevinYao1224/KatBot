@@ -1,9 +1,13 @@
-"""由统一状态模块（BotState）直接向 ToolBroker 暴露的状态类 Tool。
+"""由统一状态模块（BotState）向 ToolBroker 暴露的状态类 Tool（v1.7.0 精简 Schema 版）。
 
-覆盖状态域：
-- [3] 计划干的事情：`manage_plan`
-- [4] 长期记忆库：`recall_memory` / `note_impression`
-- [5] 人物相关印象（含唯一称呼、交流频率与 @ 意愿）：`check_person` / `update_person_impression` / `rename_person` (`core=False`)
+Core Tools（常驻极简 Schema）：
+- `recall_memory`：检索长期记忆
+- `manage_notes`（别名 `manage_plan`）：自主中期记忆笔记板（严格字数/条数限额，删时可选沉淀进长期记忆或忘掉）
+
+On-Demand Tools（按需通过 load_skill 激活，省去日常每步输入 Token）：
+- `note_impression`（经 `chat_extras` 解锁，支持 `about_nickname` 绑定群友 `user:<uid>`）
+- `check_person` / `update_person_impression`（经 `person_profile` 解锁）
+- `rename_person`（经 `person_naming` 或 `person_profile` 解锁）
 """
 
 from __future__ import annotations
@@ -19,6 +23,35 @@ if TYPE_CHECKING:
 def register_state_tools(broker: ToolBroker, state: BotState) -> None:
     """向 ToolBroker 注册所有由 BotState 提供的状态读写工具。"""
 
+    def _resolve_memory_scope(
+        *,
+        about_nickname: str = "",
+        raw_scope_type: str = "",
+        chat_id: str | None = None,
+        chat_type: str | None = None,
+        keywords: str = "",
+    ) -> tuple[str, str, str]:
+        """解析记忆归属作用域：优先按 about_nickname 绑定群友 user:<uid>，其次按会话回退。"""
+        kw = (keywords or "").strip()
+        about = (about_nickname or "").strip()
+        if about:
+            prof = state.people.find(about)
+            if prof is not None:
+                cname = prof.canonical_name or prof.last_nickname or prof.user_id
+                if cname and cname not in kw:
+                    kw = f"{cname} {kw}".strip()
+                return "user", prof.user_id, kw
+
+        sc = (raw_scope_type or "").strip()
+        if chat_id:
+            ctype = chat_type or ("group" if chat_id.startswith("group:") else "private")
+            if ctype == "private":
+                sc = sc if sc in ("user", "self") else "user"
+                return sc, (chat_id.split(":", 1)[-1] if sc == "user" else "global"), kw
+            sc = sc if sc in ("group", "user", "self") else "group"
+            return sc, (chat_id.split(":", 1)[-1] if sc == "group" else "global"), kw
+        return "self", "global", kw
+
     async def handle_recall_memory(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
         query = str(args.get("query") or "").strip()
         if not query:
@@ -31,21 +64,16 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         if not content:
             return "要记的印象不能为空。"
         category = str(args.get("category") or "fact").strip()
-        keywords = str(args.get("keywords") or "").strip()
         importance = float(args.get("importance") or 0.65)
         ttl_days = float(args["ttl_days"]) if args.get("ttl_days") else None
 
-        scope_type = str(args.get("scope_type") or "").strip()
-        scope_id = "global"
-        if ctx.focus_chat_id:
-            if ctx.focus_chat_type == "private":
-                scope_type = scope_type if scope_type in ("user", "self") else "user"
-                scope_id = ctx.focus_chat_id.split(":", 1)[-1]
-            else:
-                scope_type = scope_type if scope_type in ("group", "user", "self") else "group"
-                scope_id = ctx.focus_chat_id.split(":", 1)[-1] if scope_type == "group" else "global"
-        else:
-            scope_type = "self"
+        scope_type, scope_id, keywords = _resolve_memory_scope(
+            about_nickname=str(args.get("about_nickname") or ""),
+            raw_scope_type=str(args.get("scope_type") or ""),
+            chat_id=ctx.focus_chat_id,
+            chat_type=ctx.focus_chat_type,
+            keywords=str(args.get("keywords") or ""),
+        )
 
         await state.long_term.anote_impression(
             content=content,
@@ -58,25 +86,63 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         )
         return "已经记在心里了（请自然继续聊天，不要向对方汇报“已记录”）。"
 
-    async def handle_manage_plan(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
+    async def handle_manage_notes(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         action = str(args.get("action") or "list").strip().lower()
         if action == "add":
             content = str(args.get("content") or "").strip()
-            if not content:
-                return "计划内容不能为空。"
             delay_min = args.get("delay_minutes")
-            plan = state.plans.add(
+            _ok, msg, _item = state.plans.add_note(
                 content,
                 delay_minutes=float(delay_min) if delay_min else None,
                 chat_id=ctx.focus_chat_id,
             )
-            return f"已放进自己的小计划里（编号 #{plan.id}）：{plan.content}"
-        if action in ("done", "cancel") and args.get("plan_id"):
-            status = "done" if action == "done" else "cancelled"
-            state.plans.mark_status(int(args["plan_id"]), status)
-            return f"已将计划 #{args['plan_id']} 标记为 {status}。"
+            return msg
 
-        return state.plans.format_list_for_tool(limit=10)
+        raw_id = args.get("note_id") if args.get("note_id") is not None else args.get("plan_id")
+        if action in ("remove", "delete", "done", "cancel") and raw_id is not None:
+            try:
+                nid = int(raw_id)
+            except (TypeError, ValueError):
+                return "请提供有效的数字编号 note_id。"
+            existing = state.plans.get_item(nid)
+            if existing is None or existing.status != "pending":
+                return f"笔记板里没有编号为 #{nid} 的活跃条目。"
+
+            promote = bool(args.get("promote_to_long_term", False))
+            if promote:
+                scope_type, scope_id, keywords = _resolve_memory_scope(
+                    about_nickname=str(args.get("about_nickname") or ""),
+                    chat_id=existing.chat_id or ctx.focus_chat_id,
+                    chat_type=ctx.focus_chat_type if not existing.chat_id else None,
+                    keywords=str(args.get("keywords") or ""),
+                )
+                category = str(args.get("category") or "episode").strip()
+                if category not in ("fact", "preference", "episode", "meme", "relation"):
+                    category = "episode"
+                mem = await state.long_term.anote_impression(
+                    content=existing.content,
+                    scope_type=scope_type,
+                    scope_id=scope_id,
+                    category=category,
+                    keywords=keywords,
+                    importance=0.72,
+                )
+                state.plans.remove_note(nid, status="promoted")
+                usage = state.plans.get_usage()
+                return (
+                    f"已将 #{nid} 从中期笔记板移除并沉淀进长期记忆（#{mem.id}，归属 {scope_type}:{scope_id}）。"
+                    f"[当前容量 {usage['count']}/{usage['max_items']} 条 · {usage['chars']}/{usage['max_total_chars']} 字]"
+                )
+
+            status = "cancelled" if action == "cancel" else "done"
+            state.plans.remove_note(nid, status=status)
+            usage = state.plans.get_usage()
+            return (
+                f"已从中期笔记板移除 #{nid}（直接忘掉，未转存长期记忆）。"
+                f"[当前容量 {usage['count']}/{usage['max_items']} 条 · {usage['chars']}/{usage['max_total_chars']} 字]"
+            )
+
+        return state.plans.format_list_for_tool(limit=20)
 
     async def handle_check_person(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
         ref = str(args.get("name_or_id") or "").strip()
@@ -133,117 +199,98 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         [
             ToolSpec(
                 name="recall_memory",
-                description=(
-                    "主动回忆长期记忆（比如以前聊过的人、梗、偏好、久远但印象深的事）。"
-                    "当翻不到更早聊天记录、或想不起某人某事时调用。"
-                ),
+                description="检索长期记忆。",
                 parameters={
                     "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "想回忆的关键词、人名或话题线索"}
-                    },
+                    "properties": {"query": {"type": "string"}},
                     "required": ["query"],
                 },
                 handler=handle_recall_memory,
                 core=True,
             ),
             ToolSpec(
-                name="note_impression",
-                description="遇到确实值得长期记住的趣事、人设细节或约定时，顺手在心里记一笔（日常闲聊无需调用）。",
+                name="manage_notes",
+                description="管理中期笔记板(满额先删再写;删时可选转长期记忆)。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "content": {"type": "string", "description": "一句自然简短的印象描述"},
+                        "action": {"type": "string", "enum": ["list", "add", "remove"]},
+                        "content": {"type": "string"},
+                        "note_id": {"type": "integer"},
+                        "delay_minutes": {"type": "number", "description": "可选提醒分钟"},
+                        "promote_to_long_term": {"type": "boolean", "description": "remove转长期"},
+                        "about_nickname": {"type": "string", "description": "关联群友名"},
+                    },
+                    "required": ["action"],
+                },
+                handler=handle_manage_notes,
+                core=True,
+            ),
+            ToolSpec(
+                name="note_impression",
+                description="手动将值得长期记住的事记入长期记忆（填 about_nickname 自动归属到该群友）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "简短印象描述"},
+                        "about_nickname": {"type": "string", "description": "可选：关联的群友称呼/QQ号"},
                         "category": {
                             "type": "string",
                             "enum": ["fact", "preference", "episode", "meme", "relation"],
                         },
                         "keywords": {"type": "string", "description": "2-4个检索词"},
-                        "importance": {"type": "number", "description": "重要度 0.1~1.0"},
-                        "ttl_days": {"type": "number", "description": "若是短期事可填有效期天数"},
+                        "importance": {"type": "number", "description": "0.1~1.0"},
+                        "ttl_days": {"type": "number", "description": "可选有效期天数"},
                     },
                     "required": ["content"],
                 },
                 handler=handle_note_impression,
-                core=True,
-            ),
-            ToolSpec(
-                name="manage_plan",
-                description="管理自己脑子里的小计划（新增/查看/划掉，例如过半小时再去问某人某事）。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "enum": ["list", "add", "done", "cancel"]},
-                        "content": {"type": "string", "description": "action=add 时的计划内容"},
-                        "delay_minutes": {
-                            "type": "number",
-                            "description": "action=add 时可选：大约多少分钟后提醒自己",
-                        },
-                        "plan_id": {"type": "integer", "description": "action=done/cancel 时的编号"},
-                    },
-                    "required": ["action"],
-                },
-                handler=handle_manage_plan,
-                core=True,
+                core=False,  # 下沉至 chat_extras 按需加载
             ),
             ToolSpec(
                 name="check_person",
-                description="查看某位群友的个人印象档案（历史外号、熟络度、好感值、近期@频率与相关记忆）。",
+                description="查看群友完整档案（外号、熟络度、好感、@频率与相关记忆）。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "name_or_id": {"type": "string", "description": "群友昵称、外号或 QQ 号"}
+                        "name_or_id": {"type": "string", "description": "群友称呼/昵称/QQ号"}
                     },
                     "required": ["name_or_id"],
                 },
                 handler=handle_check_person,
-                core=True,
+                core=False,  # 下沉至 person_profile 按需加载
             ),
             ToolSpec(
                 name="update_person_impression",
-                description=(
-                    "更新对某位群友的1-2句个人印象或微调好感修正值（affinity_delta ∈ [-0.35, +0.25]）。"
-                    "如果觉得某人老爱无聊刷@没啥意思，可以顺手调低 affinity_delta（如 -0.2），以后程序会更高概率自动无视他的@；"
-                    "觉得聊得有趣也可小幅调高。"
-                ),
+                description="更新群友印象、熟络度或微调好感（affinity_delta ∈ [-0.35,+0.25]；降好感会提高自动忽略其@的概率）。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "name_or_id": {"type": "string", "description": "群友昵称或 QQ 号"},
-                        "impression": {"type": "string", "description": "简短口语化的1-2句人物印象"},
+                        "name_or_id": {"type": "string", "description": "群友称呼或QQ号"},
+                        "impression": {"type": "string", "description": "1-2句人物印象"},
                         "familiarity": {"type": "string", "enum": ["陌生", "眼熟", "熟络"]},
-                        "affinity_delta": {
-                            "type": "number",
-                            "description": "好感变化量（负数为降好感/更易忽略其@，正数为升好感，范围 -0.35~+0.25）",
-                        },
+                        "affinity_delta": {"type": "number", "description": "-0.35~+0.25"},
                     },
                     "required": ["name_or_id"],
                 },
                 handler=handle_update_person_impression,
-                core=True,
+                core=False,  # 下沉至 person_profile 按需加载
             ),
             ToolSpec(
                 name="rename_person",
-                description=(
-                    "修改某位群友的全局唯一固定称呼/外号（当原固定称呼过时、与大家平时叫的不符或容易和别人搞混时使用）。"
-                    "新称呼必须与所有其他群友可区分，原称呼会自动保留在曾用名中。"
-                ),
+                description="修改群友的全局唯一固定称呼/外号（原称呼保留为曾用名）。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "name_or_id": {
-                            "type": "string",
-                            "description": "目标群友当前的固定称呼、当前群名片、曾用外号或 QQ 号",
-                        },
-                        "new_name": {
-                            "type": "string",
-                            "description": "要改成的新的全局唯一固定称呼或外号（建议简短自然，1~20字）",
-                        },
+                        "name_or_id": {"type": "string", "description": "当前称呼/名片/QQ号"},
+                        "new_name": {"type": "string", "description": "新的唯一称呼（1~20字）"},
                     },
                     "required": ["name_or_id", "new_name"],
                 },
                 handler=handle_rename_person,
-                core=False,  # 隐藏按需工具：仅加载 person_naming Skill 后解锁
+                core=False,  # 仅加载 person_naming / person_profile 后解锁
             ),
         ]
     )
+    # 零 Schema 成本向后兼容旧名 manage_plan
+    broker.register_alias("manage_plan", "manage_notes")

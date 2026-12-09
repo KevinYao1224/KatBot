@@ -19,13 +19,21 @@ from typing import Any
 from ..config import BotIdentityConfig, TransportConfig
 from ..store.models import Message
 from .base import BaseTransport
+from .qq_faces import (
+    format_image_segment,
+    format_mface_segment,
+    resolve_emoji_like,
+    resolve_qq_face,
+)
 
 logger = logging.getLogger(__name__)
 
 _CQ_AT_RE = re.compile(r"\[CQ:at,qq=(\d+|all)[^\]]*\]")
 _CQ_IMAGE_RE = re.compile(r"\[CQ:image[^\]]*\]")
-_CQ_FACE_RE = re.compile(r"\[CQ:face[^\]]*\]")
-_CQ_REPLY_RE = re.compile(r"\[CQ:reply,id=([^\],]+)[^\]]*\]")
+_CQ_FACE_RE = re.compile(r"\[CQ:face,[^\]]*id=(\d+)[^\]]*\]|\[CQ:face[^\]]*\]")
+_CQ_MFACE_RE = re.compile(r"\[CQ:mface[^\]]*\]")
+_CQ_REPLY_RE = re.compile(r"\[CQ:reply,[^\]]*id=([^\],]+)[^\]]*\]")
+_CQ_FORWARD_RE = re.compile(r"\[CQ:forward,[^\]]*id=([^\],]+)[^\]]*\]")
 
 
 def _parse_chat_id(chat_id: str) -> tuple[str, str]:
@@ -36,18 +44,65 @@ def _parse_chat_id(chat_id: str) -> tuple[str, str]:
     return chat_type, raw_id
 
 
-def parse_onebot_segments(
+def normalize_forward_nodes(raw_nodes: Any, self_id: str, *, max_items: int = 200) -> list[dict[str, Any]]:
+    """将 OneBot get_forward_msg 返回的节点列表归一化为紧凑文本条目列表。"""
+    if not isinstance(raw_nodes, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for node in raw_nodes[:max_items]:
+        if not isinstance(node, dict):
+            continue
+        data = node.get("data") if isinstance(node.get("data"), dict) else node
+        sender = data.get("sender") if isinstance(data.get("sender"), dict) else {}
+        sender_id = str(
+            data.get("user_id") or data.get("uin") or sender.get("user_id") or ""
+        )
+        sender_name = str(
+            data.get("nickname")
+            or data.get("name")
+            or sender.get("card")
+            or sender.get("nickname")
+            or sender_id
+            or "某群友"
+        )
+        raw_content = data.get("content") if data.get("content") is not None else data.get("message")
+        text, _ = parse_onebot_segments(raw_content, self_id)
+        text = text.strip()[:400] or "[空消息]"
+        ts_val = data.get("time") or node.get("time") or 0
+        try:
+            ts = float(ts_val)
+        except (TypeError, ValueError):
+            ts = 0.0
+        out.append(
+            {
+                "sender_id": sender_id,
+                "sender_name": sender_name[:32],
+                "content": text,
+                "time": ts,
+            }
+        )
+    return out
+
+
+def parse_onebot_message_rich(
     raw_message: Any, self_id: str
-) -> tuple[str, bool]:
-    """将 OneBot v11 消息（数组段或 CQ 码字符串）转为自然可读文本，并判断是否 @ 了机器人。"""
+) -> tuple[str, bool, dict[str, Any]]:
+    """解析 OneBot v11 消息段或 CQ 码，返回 `(可读文本, is_at_bot, 结构化元数据)`。
+
+    元数据字段（均按需出现，无额外开销）：
+    - `reply_to_pid`: 被引用消息的平台 message_id
+    - `forwards`: 合并转发信息列表 `[{"forward_id": ..., "count": N, "items": [...]}]`
+    """
     is_at_bot = False
+    meta: dict[str, Any] = {}
+    forwards: list[dict[str, Any]] = []
 
     if isinstance(raw_message, list):
         parts: list[str] = []
         for seg in raw_message:
             if not isinstance(seg, dict):
                 continue
-            seg_type = seg.get("type", "")
+            seg_type = str(seg.get("type") or "")
             data = seg.get("data") or {}
             if seg_type == "text":
                 parts.append(str(data.get("text", "")))
@@ -62,33 +117,76 @@ def parse_onebot_segments(
                     name = data.get("name") or qq
                     parts.append(f"@{name}")
             elif seg_type == "image":
-                summary = data.get("summary") or ""
-                parts.append(f"[图片{summary}]" if summary else "[图片]")
+                parts.append(format_image_segment(data))
             elif seg_type == "face":
-                parts.append("[表情]")
+                raw_obj = data.get("raw") if isinstance(data.get("raw"), dict) else {}
+                raw_txt = str(data.get("summary") or raw_obj.get("faceText") or "")
+                parts.append(resolve_qq_face(data.get("id"), raw_text=raw_txt))
+            elif seg_type in ("mface", "marketface", "superface"):
+                parts.append(format_mface_segment(data))
             elif seg_type == "record":
                 parts.append("[语音]")
             elif seg_type == "video":
                 parts.append("[视频]")
             elif seg_type == "reply":
-                parts.append("[回复某条消息] ")
+                rid = str(data.get("id") or "").strip()
+                if rid and "reply_to_pid" not in meta:
+                    meta["reply_to_pid"] = rid
+                # 不在正文中硬编码泛化占位符，由展示层动态注入精准 `[回复 某人:"..."]`
             elif seg_type == "forward":
-                parts.append("[合并转发]")
+                fid = str(data.get("id") or data.get("resid") or "").strip()
+                inline_nodes = normalize_forward_nodes(data.get("content"), self_id)
+                f_entry: dict[str, Any] = {"forward_id": fid}
+                if inline_nodes:
+                    f_entry["items"] = inline_nodes
+                    f_entry["count"] = len(inline_nodes)
+                    parts.append(f"[合并转发({len(inline_nodes)}条)]")
+                else:
+                    parts.append("[合并转发]")
+                forwards.append(f_entry)
             elif seg_type == "json":
                 parts.append("[卡片消息]")
             else:
                 parts.append(f"[{seg_type}]")
-        return "".join(parts).strip(), is_at_bot
+        if forwards:
+            meta["forwards"] = forwards
+        text = "".join(parts).strip()
+        if not text and meta.get("reply_to_pid"):
+            text = "[引用回复]"
+        return text, is_at_bot, meta
 
     text = str(raw_message or "")
     for qq in _CQ_AT_RE.findall(text):
         if qq == self_id:
             is_at_bot = True
+    m_reply = _CQ_REPLY_RE.search(text)
+    if m_reply:
+        meta["reply_to_pid"] = m_reply.group(1).strip()
+    for fid in _CQ_FORWARD_RE.findall(text):
+        forwards.append({"forward_id": fid.strip()})
+    if forwards:
+        meta["forwards"] = forwards
+
     text = _CQ_AT_RE.sub(lambda m: "@你" if m.group(1) == self_id else f"@{m.group(1)}", text)
     text = _CQ_IMAGE_RE.sub("[图片]", text)
-    text = _CQ_FACE_RE.sub("[表情]", text)
-    text = _CQ_REPLY_RE.sub("[回复] ", text)
-    return text.strip(), is_at_bot
+    text = _CQ_FACE_RE.sub(
+        lambda m: resolve_qq_face(m.group(1)) if m.group(1) else "[表情]", text
+    )
+    text = _CQ_MFACE_RE.sub("[大表情]", text)
+    text = _CQ_REPLY_RE.sub("", text)
+    text = _CQ_FORWARD_RE.sub("[合并转发]", text)
+    cleaned = text.strip()
+    if not cleaned and meta.get("reply_to_pid"):
+        cleaned = "[引用回复]"
+    return cleaned, is_at_bot, meta
+
+
+def parse_onebot_segments(
+    raw_message: Any, self_id: str
+) -> tuple[str, bool]:
+    """将 OneBot v11 消息（数组段或 CQ 码字符串）转为自然可读文本，并判断是否 @ 了机器人。"""
+    text, is_at_bot, _meta = parse_onebot_message_rich(raw_message, self_id)
+    return text, is_at_bot
 
 
 class OneBotReverseWSTransport(BaseTransport):
@@ -261,9 +359,26 @@ class OneBotReverseWSTransport(BaseTransport):
             return
 
         sender_name = str(sender.get("card") or sender.get("nickname") or sender_id)
-        content, is_at_bot = parse_onebot_segments(event.get("message"), self_id)
+        content, is_at_bot, parsed_meta = parse_onebot_message_rich(event.get("message"), self_id)
         if not content:
             return
+
+        # 合并转发零 LLM 成本拉取条数与轻量化缓存（仅本地 OneBot IPC，3s 超时失败优雅降级）
+        forwards = parsed_meta.get("forwards")
+        if isinstance(forwards, list):
+            for f_entry in forwards:
+                if not isinstance(f_entry, dict):
+                    continue
+                if "items" not in f_entry and f_entry.get("forward_id"):
+                    fetched = await self.get_forward_messages(str(f_entry["forward_id"]))
+                    if fetched:
+                        f_entry["items"] = fetched
+                        f_entry["count"] = len(fetched)
+                        content = content.replace("[合并转发]", f"[合并转发({len(fetched)}条)]", 1)
+
+        if parsed_meta:
+            event = dict(event)
+            event["_katbot_meta"] = parsed_meta
 
         platform_msg_id = str(event.get("message_id") or "")
         ts = float(event.get("time") or time.time())
@@ -307,8 +422,102 @@ class OneBotReverseWSTransport(BaseTransport):
             await self._dispatch_incoming(msg, sender_name)
 
     async def _handle_notice_event(self, event: dict[str, Any], self_id: str) -> None:
-        """处理 OneBot v11 群成员变动通知：仅关心机器人自身的进群与退群/被踢事件。"""
+        """处理 OneBot v11 通知：自身进/退群、被戳一戳（poke）、消息被贴表情（group_msg_emoji_like）。"""
         notice_type = str(event.get("notice_type") or "")
+        sub_type = str(event.get("sub_type") or "")
+        ts = float(event.get("time") or time.time())
+
+        # 1. 被戳一戳（群聊或私聊）
+        if notice_type == "notify" and sub_type == "poke":
+            target_uid = str(event.get("target_id") or "")
+            actor_uid = str(event.get("user_id") or "")
+            if not target_uid or target_uid != self_id or not actor_uid or actor_uid == self_id:
+                return
+            raw_gid = event.get("group_id")
+            action_txt = str(event.get("action") or "戳了戳").strip() or "戳了戳"
+            suffix_txt = str(event.get("suffix") or "").strip()
+            poke_text = f"[{action_txt}你{suffix_txt}]"
+            if raw_gid not in (None, "", 0, "0"):
+                gid = str(raw_gid)
+                if self._bot_cfg.allowed_groups and gid not in self._bot_cfg.allowed_groups:
+                    return
+                chat_id = f"group:{gid}"
+                chat_name = await self._resolve_group_name(gid)
+                msg = Message(
+                    chat_id=chat_id,
+                    chat_type="group",
+                    sender_id=actor_uid,
+                    sender_name=actor_uid,
+                    content=poke_text,
+                    is_self=False,
+                    is_at_bot=False,
+                    created_at=ts,
+                    raw={"_katbot_meta": {"notice_kind": "poke"}},
+                )
+                await self._dispatch_incoming(msg, chat_name)
+            else:
+                chat_id = f"private:{actor_uid}"
+                msg = Message(
+                    chat_id=chat_id,
+                    chat_type="private",
+                    sender_id=actor_uid,
+                    sender_name=actor_uid,
+                    content=poke_text,
+                    is_self=False,
+                    is_at_bot=False,
+                    created_at=ts,
+                    raw={"_katbot_meta": {"notice_kind": "poke"}},
+                )
+                await self._dispatch_incoming(msg, actor_uid)
+            return
+
+        # 2. 群消息被贴表情回应（LLBot/NapCat group_msg_emoji_like）
+        if notice_type == "group_msg_emoji_like":
+            if event.get("is_add") is False:
+                return
+            actor_uid = str(event.get("user_id") or "")
+            raw_gid = event.get("group_id")
+            target_pid = str(event.get("message_id") or "")
+            if not actor_uid or actor_uid == self_id or raw_gid in (None, "", 0, "0") or not target_pid:
+                return
+            gid = str(raw_gid)
+            if self._bot_cfg.allowed_groups and gid not in self._bot_cfg.allowed_groups:
+                return
+            likes = event.get("likes") or []
+            emoji_labels: list[str] = []
+            if isinstance(likes, list):
+                for lk in likes[:5]:
+                    if isinstance(lk, dict) and lk.get("emoji_id") is not None:
+                        emoji_labels.append(resolve_emoji_like(lk["emoji_id"]))
+            if not emoji_labels:
+                return
+            chat_id = f"group:{gid}"
+            chat_name = await self._resolve_group_name(gid)
+            emojis_str = " ".join(emoji_labels)
+            msg = Message(
+                chat_id=chat_id,
+                chat_type="group",
+                sender_id=actor_uid,
+                sender_name=actor_uid,
+                content=f"[给你的消息贴了表情 {emojis_str}]",
+                is_self=False,
+                is_at_bot=False,
+                created_at=ts,
+                raw={
+                    "_katbot_emoji_like": {
+                        "target_pid": target_pid,
+                        "emojis": emojis_str,
+                    },
+                    "_katbot_meta": {
+                        "notice_kind": "emoji_like",
+                        "reply_to_pid": target_pid,
+                    },
+                },
+            )
+            await self._dispatch_incoming(msg, chat_name)
+            return
+
+        # 3. 机器人自身进群 / 退群
         target_uid = str(event.get("user_id") or "")
         if not target_uid or target_uid != self_id:
             return
@@ -317,7 +526,6 @@ class OneBotReverseWSTransport(BaseTransport):
         if not group_id:
             return
 
-        sub_type = str(event.get("sub_type") or "")
         chat_id = f"group:{group_id}"
 
         if notice_type == "group_increase":
@@ -386,3 +594,43 @@ class OneBotReverseWSTransport(BaseTransport):
         except Exception as exc:
             logger.debug("戳一戳失败: %s", exc)
             return False
+
+    async def get_forward_messages(self, forward_id: str) -> list[dict[str, Any]]:
+        """通过 OneBot get_forward_msg 拉取合并转发内部记录（3s 短超时，失败静默降级）。"""
+        fid = str(forward_id or "").strip()
+        if not fid or self._ws is None:
+            return []
+        try:
+            res = await self._call_api("get_forward_msg", {"id": fid, "message_id": fid}, timeout=3.0)
+            data = res.get("data") or {}
+            raw_nodes = data.get("messages") or data.get("message") or []
+            return normalize_forward_nodes(raw_nodes, self._bot_cfg.self_id)
+        except Exception as exc:
+            logger.debug("拉取合并转发失败 (id=%s): %s", fid, exc)
+            return []
+
+    async def get_message_by_id(self, platform_msg_id: str) -> dict[str, Any] | None:
+        """通过 OneBot get_msg 兜底查询不在本地库中的被引用历史消息。"""
+        pid = str(platform_msg_id or "").strip()
+        if not pid or self._ws is None:
+            return None
+        try:
+            msg_id_val: Any = int(pid) if pid.lstrip("-").isdigit() else pid
+            res = await self._call_api("get_msg", {"message_id": msg_id_val}, timeout=3.0)
+            data = res.get("data")
+            if not isinstance(data, dict):
+                return None
+            sender = data.get("sender") if isinstance(data.get("sender"), dict) else {}
+            sender_id = str(data.get("user_id") or sender.get("user_id") or "")
+            sender_name = str(sender.get("card") or sender.get("nickname") or sender_id or "某群友")
+            text, _ = parse_onebot_segments(data.get("message"), self._bot_cfg.self_id)
+            return {
+                "platform_msg_id": pid,
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "content": text or "[空消息]",
+                "time": float(data.get("time") or 0.0),
+            }
+        except Exception as exc:
+            logger.debug("拉取单条历史消息失败 (id=%s): %s", pid, exc)
+            return None

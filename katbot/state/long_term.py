@@ -58,6 +58,32 @@ _CONSOLIDATION_SYSTEM_PROMPT = """你是一个负责帮拟人聊天机器人整�
 如果没有任何值得长期记住的内容，返回 {"operations": []}。
 """
 
+_CONSOLIDATION_STAGE2_PROMPT = """你是一个负责精炼去重长期记忆的决策模块（Mem0 阶段二）。
+下面会给出刚从聊天中抽出的若干「候选新事实」，以及每条候选事实经混合检索匹配到的 Top-3 已有旧记忆。
+请逐条比对新事实与旧记忆，严格输出一个 JSON 对象（不要输出额外解释）：
+{
+  "operations": [
+    {
+      "action": "ADD" | "UPDATE" | "INVALIDATE" | "SKIP",
+      "target_id": null 或整数(UPDATE / INVALIDATE 必填已有旧记忆 id),
+      "scope_type": "user" | "group" | "self",
+      "scope_id": "对应用户ID或群ID或global",
+      "category": "fact" | "preference" | "episode" | "meme" | "relation",
+      "content": "一句简短自然的人类印象描述",
+      "keywords": "用空格分隔的2-5个检索关键词",
+      "importance": 0.1到1.0之间的浮点数,
+      "confidence": 0.4到1.0之间的浮点数,
+      "ttl_days": null 或数字
+    }
+  ]
+}
+决策原则：
+1. 若旧记忆已经完整表达相同意思 -> action="SKIP"（绝不重复 ADD）；
+2. 若新事实补充、细化或修正了某条旧记忆 -> action="UPDATE" 并填 target_id，给出合并后的新描述；
+3. 若新事实直接推翻旧记忆（如对方换了工作/改了偏好） -> 可 INVALIDATE 旧记忆并 ADD 新记忆，或直接 UPDATE；
+4. 若与所有旧记忆都无关且确有长期价值 -> action="ADD"。
+"""
+
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
@@ -78,7 +104,7 @@ def _extract_json(raw_text: str) -> dict[str, Any] | None:
             try:
                 obj, end = decoder.raw_decode(src, idx)
                 if isinstance(obj, dict):
-                    if "operations" in obj or "profile_updates" in obj:
+                    if "candidates" in obj or "operations" in obj or "profile_updates" in obj:
                         return obj
                     if first_dict is None:
                         first_dict = obj
@@ -554,23 +580,29 @@ class LongTermMemoryState:
                 self._deferred_memos = []
                 return {"applied": 0, "interesting_memories": 0}
 
-            seed_query = " ".join(query_seed_parts)[:200]
-            existing = self._db.search_memories_fts(seed_query, limit=10)
-            existing_block = (
-                "\n".join(
-                    f"- id={m.id} [{m.scope_type}:{m.scope_id}/{m.category}] {m.content}"
-                    for m, _ in existing
-                )
-                if existing
-                else "(暂无相关旧记忆)"
-            )
-
             memo_text = " | ".join(m for m in merged_memos if m) or "(无)"
-            user_prompt = (
-                f"【本轮交接备忘】\n{memo_text}\n\n"
-                f"【相关已有记忆】\n{existing_block}\n\n"
-                f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
-            )
+            two_stage = bool(self._cfg.consolidation_two_stage)
+            if two_stage:
+                user_prompt = (
+                    f"【本轮交接备忘】\n{memo_text}\n\n"
+                    f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
+                )
+            else:
+                seed_query = " ".join(query_seed_parts)[:400]
+                existing = self._db.search_memories_fts(seed_query, limit=12)
+                existing_block = (
+                    "\n".join(
+                        f"- id={m.id} [{m.scope_type}:{m.scope_id}/{m.category}] {m.content}"
+                        for m, _ in existing
+                    )
+                    if existing
+                    else "(暂无相关旧记忆)"
+                )
+                user_prompt = (
+                    f"【本轮交接备忘】\n{memo_text}\n\n"
+                    f"【相关已有记忆】\n{existing_block}\n\n"
+                    f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
+                )
 
             system_prompt = (
                 self._prompts.render("memory_consolidate")
@@ -597,10 +629,83 @@ class LongTermMemoryState:
             self._deferred_spans = []
             self._deferred_memos = []
             try:
-                return await self._apply_consolidation_ops(resp.content)
+                return await self._process_consolidation_response(resp.content, two_stage=two_stage)
             except Exception:
                 logger.exception("后台记忆巩固应用结果异常（已忽略，不影响主运行）")
                 return {"applied": 0, "interesting_memories": 0}
+
+    async def _process_consolidation_response(
+        self, raw_text: str, *, two_stage: bool = True
+    ) -> dict[str, int]:
+        """解析阶段一输出：支持新版两阶段 Mem0 (`candidates`) 及旧版单阶段 (`operations`) 兼容格式。"""
+        data = _extract_json(raw_text)
+        if not isinstance(data, dict):
+            return {"applied": 0, "interesting_memories": 0}
+
+        # 若返回的是传统单阶段 operations（兼容自定义旧 Prompt 包与已有 Mock），直接执行
+        if "operations" in data and "candidates" not in data:
+            return await self._apply_consolidation_data(data)
+
+        # 两阶段 Mem0：先落盘人物档案更新，再对每条候选原子事实逐条混合检索 Top-3 旧记忆
+        prof_applied = self._apply_profile_updates(data.get("profile_updates"))
+        raw_cands = data.get("candidates") or []
+        if not isinstance(raw_cands, list):
+            raw_cands = []
+        candidates = [c for c in raw_cands if isinstance(c, dict) and str(c.get("content") or "").strip()]
+        if not candidates:
+            return {"applied": prof_applied, "interesting_memories": 0}
+
+        # 逐条混合检索（FTS5 + Embedding RRF，不污染访问计数）
+        matched_pairs: list[tuple[dict[str, Any], list[MemoryItem]]] = []
+        any_existing_hit = False
+        for cand in candidates[:12]:
+            q = f"{str(cand.get('content') or '').strip()} {str(cand.get('keywords') or '').strip()}".strip()
+            recall_res = await self.recall_detailed(q, top_k=3, touch=False)
+            hits = [h.item for h in recall_res.hits]
+            if hits:
+                any_existing_hit = True
+            matched_pairs.append((cand, hits))
+
+        # 零碰撞快速路径：所有候选事实在记忆库里都无旧记忆碰撞 -> 直接转 ADD，省掉阶段二 LLM 调用
+        if not two_stage or not any_existing_hit:
+            direct_ops = [{"action": "ADD", **cand} for cand, _ in matched_pairs]
+            res = await self._apply_consolidation_data({"operations": direct_ops})
+            return {
+                "applied": res["applied"] + prof_applied,
+                "interesting_memories": res["interesting_memories"],
+            }
+
+        # 存在旧记忆碰撞：执行阶段二精确比对（ADD / UPDATE / INVALIDATE / SKIP）
+        stage2_blocks: list[str] = []
+        for idx, (cand, hits) in enumerate(matched_pairs, 1):
+            cand_line = json.dumps(cand, ensure_ascii=False)
+            if hits:
+                old_lines = "\n".join(
+                    f"  - id={m.id} [{m.scope_type}:{m.scope_id}/{m.category}] {m.content} (kw={m.keywords})"
+                    for m in hits
+                )
+            else:
+                old_lines = "  - (无相关旧记忆，可直接 ADD)"
+            stage2_blocks.append(f"候选 #{idx}: {cand_line}\n匹配到的旧记忆：\n{old_lines}")
+
+        stage2_user = "\n\n".join(stage2_blocks)
+        resp2 = await self._llm.chat(
+            [
+                {"role": "system", "content": _CONSOLIDATION_STAGE2_PROMPT},
+                {"role": "user", "content": stage2_user},
+            ],
+            role="memory",
+            temperature=0.1,
+            max_tokens=800,
+        )
+        data2 = _extract_json(resp2.content)
+        if not isinstance(data2, dict):
+            return {"applied": prof_applied, "interesting_memories": 0}
+        res2 = await self._apply_consolidation_data(data2)
+        return {
+            "applied": res2["applied"] + prof_applied,
+            "interesting_memories": res2["interesting_memories"],
+        }
 
     def _merge_spans(self, spans: list[ObservedSpan]) -> list[ObservedSpan]:
         by_chat: dict[str, list[ObservedSpan]] = {}
@@ -635,7 +740,38 @@ class LongTermMemoryState:
         data = _extract_json(raw_text)
         if not isinstance(data, dict):
             return {"applied": 0, "interesting_memories": 0}
+        return await self._apply_consolidation_data(data)
 
+    def _apply_profile_updates(self, prof_updates: Any) -> int:
+        prof_applied = 0
+        if self._people is not None and isinstance(prof_updates, list):
+            for pu in prof_updates:
+                if not isinstance(pu, dict):
+                    continue
+                try:
+                    uid = str(pu.get("user_id") or "").strip()
+                    if not uid:
+                        continue
+                    updated = self._people.update_impression(
+                        uid,
+                        impression=str(pu["impression"]).strip() if pu.get("impression") else None,
+                        familiarity=str(pu["familiarity"]).strip() if pu.get("familiarity") else None,
+                        affinity_delta=(
+                            float(pu["affinity_delta"])
+                            if pu.get("affinity_delta") is not None
+                            else None
+                        ),
+                        fallback_nickname=str(pu.get("nickname") or uid),
+                    )
+                    if updated is not None:
+                        prof_applied += 1
+                except Exception as exc:
+                    logger.warning("跳过格式异常的人物档案更新 %r: %s", pu, exc)
+        if prof_applied:
+            logger.info("后台巩固顺带更新了 %d 位群成员印象档案", prof_applied)
+        return prof_applied
+
+    async def _apply_consolidation_data(self, data: dict[str, Any]) -> dict[str, int]:
         ops = data.get("operations") or []
         if not isinstance(ops, list):
             ops = []
@@ -646,6 +782,8 @@ class LongTermMemoryState:
                 continue
             try:
                 action = str(op.get("action") or "").upper()
+                if action == "SKIP":
+                    continue
                 if action == "ADD":
                     content = str(op.get("content") or "").strip()
                     if not content:
@@ -692,33 +830,7 @@ class LongTermMemoryState:
         if applied:
             logger.info("后台记忆巩固完成，已应用 %d 条记忆更新", applied)
 
-        prof_updates = data.get("profile_updates") or []
-        prof_applied = 0
-        if self._people is not None and isinstance(prof_updates, list):
-            for pu in prof_updates:
-                if not isinstance(pu, dict):
-                    continue
-                try:
-                    uid = str(pu.get("user_id") or "").strip()
-                    if not uid:
-                        continue
-                    updated = self._people.update_impression(
-                        uid,
-                        impression=str(pu["impression"]).strip() if pu.get("impression") else None,
-                        familiarity=str(pu["familiarity"]).strip() if pu.get("familiarity") else None,
-                        affinity_delta=(
-                            float(pu["affinity_delta"])
-                            if pu.get("affinity_delta") is not None
-                            else None
-                        ),
-                        fallback_nickname=str(pu.get("nickname") or uid),
-                    )
-                    if updated is not None:
-                        prof_applied += 1
-                except Exception as exc:
-                    logger.warning("跳过格式异常的人物档案更新 %r: %s", pu, exc)
-        if prof_applied:
-            logger.info("后台巩固顺带更新了 %d 位群成员印象档案", prof_applied)
+        prof_applied = self._apply_profile_updates(data.get("profile_updates"))
         return {"applied": applied + prof_applied, "interesting_memories": interesting}
 
     def run_decay_maintenance(self) -> int:

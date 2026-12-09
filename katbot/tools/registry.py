@@ -57,6 +57,21 @@ class ToolExecutionContext:
     last_send_ts: float = 0.0
     should_close: bool = False
     close_payload: dict[str, Any] = field(default_factory=dict)
+    ref_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _ref_lookup: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def register_ref(self, kind: str, dedup_key: str, payload: dict[str, Any]) -> str:
+        """为引用消息或合并转发分配单 Session 内不透明短句柄（如 r1 / f1），绝不暴露原始 DB ID。"""
+        key = (kind, dedup_key)
+        existing = self._ref_lookup.get(key)
+        if existing is not None:
+            return existing
+        prefix = "r" if kind == "reply" else "f"
+        idx = sum(1 for k in self.ref_handles if k.startswith(prefix)) + 1
+        handle = f"{prefix}{idx}"
+        self.ref_handles[handle] = {"kind": kind, **payload}
+        self._ref_lookup[key] = handle
+        return handle
 
     def record_observed(
         self, chat_id: str, chat_type: str, start_seq: int, end_seq: int, mode: str = "verbatim"
@@ -100,6 +115,11 @@ class ToolBroker:
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self._aliases: dict[str, str] = {}
+
+    def register_alias(self, alias: str, target_name: str) -> None:
+        """注册隐藏工具名别名（不额外占用 Core Tool Schema Token，仅用于平滑向后兼容）。"""
+        self._aliases[alias] = target_name
 
     def register(self, spec: ToolSpec) -> None:
         if spec.name in self._tools:
@@ -111,7 +131,8 @@ class ToolBroker:
             self.register(spec)
 
     def has_tool(self, name: str) -> bool:
-        return name in self._tools
+        resolved = self._aliases.get(name, name)
+        return resolved in self._tools
 
     def get_openai_tools(self, ctx: ToolExecutionContext) -> list[dict[str, Any]]:
         """返回当前 Session 可见的工具清单（常驻 Core Tools + 已加载 Skill 激活的动态 Tools）。"""
@@ -125,10 +146,11 @@ class ToolBroker:
         self, name: str, arguments: dict[str, Any], ctx: ToolExecutionContext
     ) -> str:
         """统一执行入口，内置异常兜底避免单个工具失败炸毁整个 Session。"""
-        spec = self._tools.get(name)
+        resolved_name = self._aliases.get(name, name)
+        spec = self._tools.get(resolved_name)
         if spec is None:
             return f"没有找到名为 '{name}' 的动作/工具。"
-        if not spec.core and name not in ctx.active_dynamic_tools:
+        if not spec.core and resolved_name not in ctx.active_dynamic_tools:
             return f"工具 '{name}' 尚未启用，请先通过 load_skill 加载对应的技能。"
         try:
             return await spec.handler(arguments or {}, ctx)
