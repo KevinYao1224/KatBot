@@ -200,6 +200,16 @@ class V180FeaturesTests(unittest.IsolatedAsyncioTestCase):
         # 显式路由覆盖可强制开启/关闭
         self.assertIs(OpenAICompatibleLLMClient._resolve_thinking_flag("memory", None, True), True)
 
+        # 验证 resolve_embedding 不受 LLMRouteConfig thinking 字段影响
+        from katbot.config import EmbeddingRouteConfig
+
+        llm_cfg = LLMConfig(
+            embedding=EmbeddingRouteConfig(enabled=True, model="BAAI/bge-m3", api_base="https://api.example/v1")
+        )
+        emb = llm_cfg.resolve_embedding()
+        self.assertIsNotNone(emb)
+        self.assertEqual(emb.model, "BAAI/bge-m3")
+
     async def test_3_hysteresis_recharge_lock_5_to_70_and_upper_pool_antideadlock(self) -> None:
         """验证小时池 5% 进充电 -> 70% 出关滞回锁、阻断普通唤醒但放行开发者私聊&群@、以及日末上级余量防锁死。"""
         cfg = _make_v180_config(self._tmp_dir / "t3", self._repo_root)
