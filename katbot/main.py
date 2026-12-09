@@ -24,7 +24,8 @@ async def _run_production(config_path: str | None) -> None:
     cfg = load_config(config_path)
     _setup_logging(cfg.log_level)
 
-    app = KatBotApp(cfg)
+    trace_logger = logging.getLogger("katbot.trace")
+    app = KatBotApp(cfg, on_trace=lambda _kind, text: trace_logger.info("%s", text))
     await app.start()
 
     stop_event = asyncio.Event()
