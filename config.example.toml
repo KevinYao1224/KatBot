@@ -84,19 +84,21 @@ model = "BAAI/bge-m3"
 # dimensions = 1024  # 如 API 支持维度裁剪可按需取消注释
 
 [rhythm]
-# 活跃期每 5-10 秒做一次 0-Token 巡检
-active_tick_min_sec = 5.0
-active_tick_max_sec = 10.0
-# 休息期低频随机巡检（秒）
-rest_tick_min_sec = 120.0
-rest_tick_max_sec = 480.0
+# 活跃期每 10-18 秒做一次 0-Token 巡检
+active_tick_min_sec = 10.0
+active_tick_max_sec = 18.0
+# 非活跃（休息）期最低 4 分钟瞥一眼（240-600 秒随机），主要判断是否变得活跃
+rest_tick_min_sec = 240.0
+rest_tick_max_sec = 600.0
 # 深夜睡眠期极低频巡检（秒）
 sleep_tick_min_sec = 1200.0
 sleep_tick_max_sec = 3000.0
-# 活跃期超过该秒数无互动后自动滑回休息期
-active_idle_decay_sec = 180.0
+# 活跃期超过 45 秒无互动即滑回休息期
+active_idle_decay_sec = 45.0
+# 单轮活跃期累计最长 90 秒，到点自动冷却回休息期（防止连环话痨）
+active_max_duration_sec = 90.0
 # 普通群消息静默防抖时间（避免群友连打字时半截插嘴）
-message_debounce_sec = 3.0
+message_debounce_sec = 3.5
 sleep_start_hour = 1
 sleep_end_hour = 8
 rest_maintenance_interval_sec = 600.0
@@ -116,16 +118,16 @@ mid_max_messages = 400
 mid_max_age_sec = 259200
 
 [session]
-# 单次清醒周期最长时长（秒）与最大步数
-max_duration_sec = 600.0
-max_steps = 24
-# 达到预算 85% 时注入温和收尾提示，100% 时强制交接退出
-soft_limit_ratio = 0.85
-# 单次 Session 最多发言条数（防刷屏护栏）
-max_messages_sent = 12
+# 单次清醒/连续对话周期最长时长（90 秒）与最大步数
+max_duration_sec = 90.0
+max_steps = 8
+# 达到预算 80% 时注入温和收尾提示，100% 时强制交接退出
+soft_limit_ratio = 0.8
+# 单次 Session 最多发言条数（严格控制话痨）
+max_messages_sent = 2
 # listen_chat 连续对话默认/最大单次等待秒数与连发防抖
-default_listen_wait_sec = 25.0
-max_listen_wait_sec = 60.0
+default_listen_wait_sec = 12.0
+max_listen_wait_sec = 20.0
 listen_debounce_sec = 2.5
 # 思考期间群里突然新刷超过该条数时触发过时提醒
 stale_check_threshold = 12

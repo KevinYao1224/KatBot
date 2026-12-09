@@ -375,7 +375,10 @@ def register_chat_tools(
             vp.bottom_seq = max(vp.bottom_seq, out_msg.seq)
         ctx.record_observed(chat_id, chat_type, out_msg.seq, out_msg.seq, mode="verbatim")
 
-        return f"已发送给【{chat_name}】。若想继续看对方回什么，可调用 listen_chat；若聊完或想潜水，可调用 close_session。"
+        return (
+            f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{cfg.session.max_messages_sent} 条）。"
+            "发完无需硬聊，见好就收可直接 close_session。"
+        )
 
     # ------------------------------------------------------------------
     # Tool 6: react_or_poke —— 轻量非文字互动（贴表情 / 戳一戳）

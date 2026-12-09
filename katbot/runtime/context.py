@@ -68,8 +68,14 @@ class WakeContextBuilder:
         weekday = _WEEKDAYS_CN[dt.weekday()]
         time_str = f"{dt.strftime('%Y-%m-%d %H:%M')} ({weekday})"
 
+        heartbeat_desc = (
+            "休息期例行瞥一眼手机（主要判断有没有真正值得插嘴的话题决定要不要变得活跃；"
+            "若只是普通闲聊，看完直接 close_session 继续潜水，不要为了说话而硬接）"
+            if self._rhythm.state.value == "resting"
+            else "活跃期顺手再看一眼手机（见好就收，聊完随时 close_session 休息）"
+        )
         reason_map = {
-            WakeReason.HEARTBEAT: "周期节律醒来随便看一眼手机",
+            WakeReason.HEARTBEAT: heartbeat_desc,
             WakeReason.AT_BOT: "有人在群里直接 @ 了你",
             WakeReason.ADMIN_MESSAGE: "收到管理员发来的消息",
             WakeReason.SPECIAL_PRIVATE: "收到特别关注对象的私聊消息",

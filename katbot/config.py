@@ -193,14 +193,15 @@ class LLMConfig:
 class RhythmConfig:
     """节律状态机配置（ACTIVE / RESTING / SLEEPING）。"""
 
-    active_tick_min_sec: float = 5.0
-    active_tick_max_sec: float = 10.0
-    rest_tick_min_sec: float = 120.0
-    rest_tick_max_sec: float = 480.0
+    active_tick_min_sec: float = 10.0
+    active_tick_max_sec: float = 18.0
+    rest_tick_min_sec: float = 240.0  # 非活跃期最低 4 分钟瞥一眼，主要判断是否变活跃
+    rest_tick_max_sec: float = 600.0
     sleep_tick_min_sec: float = 1200.0
     sleep_tick_max_sec: float = 3000.0
-    active_idle_decay_sec: float = 180.0  # 活跃期无互动超过该时间滑回休息期
-    message_debounce_sec: float = 3.0  # 收到普通消息后的最小静默防抖时间
+    active_idle_decay_sec: float = 45.0  # 活跃期无互动超过 45 秒滑回休息期
+    active_max_duration_sec: float = 90.0  # 单轮活跃期最长持续 90 秒，防止持续连聊变话痨
+    message_debounce_sec: float = 3.5  # 收到普通消息后的最小静默防抖时间
     sleep_start_hour: int = 1  # 凌晨 1:00 进入睡眠基线时段
     sleep_end_hour: int = 8  # 早 8:00 退出睡眠基线时段
     rest_maintenance_interval_sec: float = 600.0  # 休息期维护任务间隔
@@ -223,12 +224,12 @@ class HorizonConfig:
 class SessionConfig:
     """单次 Agent Session 的预算护栏与连聊参数。"""
 
-    max_duration_sec: float = 600.0  # 单次 Session 最长持续时间（10 分钟）
-    max_steps: int = 24  # 单次 Session 最大工具/思考步数
-    soft_limit_ratio: float = 0.85  # 达到预算 85% 注入温和收尾提醒
-    max_messages_sent: int = 12  # 单次 Session 最大发送消息条数（防刷屏护栏）
-    default_listen_wait_sec: float = 25.0  # listen_chat 默认等待回复时间
-    max_listen_wait_sec: float = 60.0  # listen_chat 允许的最大单次等待时间
+    max_duration_sec: float = 90.0  # 单次清醒/连聊最长持续时间（90 秒）
+    max_steps: int = 8  # 单次 Session 最大工具/思考步数
+    soft_limit_ratio: float = 0.8  # 达到预算 80% 注入温和收尾提醒
+    max_messages_sent: int = 2  # 单次 Session 最大发送消息条数（严格控制话痨）
+    default_listen_wait_sec: float = 12.0  # listen_chat 默认等待回复时间
+    max_listen_wait_sec: float = 20.0  # listen_chat 允许的最大单次等待时间
     listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
     stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
 
