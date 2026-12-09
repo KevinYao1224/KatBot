@@ -55,6 +55,8 @@ provider = "openai"
 models_file = "models.toml"
 
 # ---------- 各逻辑角色按名引用 models.toml 中定义的 [sources.<name>] ----------
+# 模型定价优先读取 models.toml 中的 [pricing."<model>"]，也可在各角色下内联覆写：
+#   currency = "USD", input_per_1m = 0.15, cached_input_per_1m = 0.016, output_per_1m = 0.47
 [llm.main]
 # 主思考模型（支持 Tool Calling / CoT）
 source = "opencode_zen"

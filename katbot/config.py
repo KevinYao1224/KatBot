@@ -81,6 +81,79 @@ class LLMSourceConfig:
 
 
 @dataclass(slots=True)
+class ModelPricingConfig:
+    """单个模型的 Token 定价（单位：每百万 1M Tokens，用于 WebUI 成本核算与预算/投喂金额换算）。"""
+
+    currency: str = "USD"
+    input_per_1m: float | None = None
+    cached_input_per_1m: float | None = None
+    output_per_1m: float | None = None
+
+    @property
+    def is_configured(self) -> bool:
+        return (
+            self.input_per_1m is not None
+            or self.cached_input_per_1m is not None
+            or self.output_per_1m is not None
+        )
+
+    @property
+    def currency_symbol(self) -> str:
+        return currency_symbol(self.currency)
+
+    def effective_input_rate(self) -> float:
+        return max(0.0, float(self.input_per_1m or 0.0))
+
+    def effective_cached_rate(self) -> float:
+        if self.cached_input_per_1m is not None:
+            return max(0.0, float(self.cached_input_per_1m))
+        return self.effective_input_rate()
+
+    def effective_output_rate(self) -> float:
+        return max(0.0, float(self.output_per_1m or 0.0))
+
+    def compute_cost(
+        self,
+        *,
+        prompt_tokens: int,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> float:
+        """按未命中输入 / 缓存命中输入 / 输出分别计费（返回对应币种金额）。"""
+        p = max(0, int(prompt_tokens))
+        c = max(0, min(p, int(cached_tokens)))
+        uncached = max(0, p - c)
+        out = max(0, int(completion_tokens))
+        return (
+            uncached * self.effective_input_rate()
+            + c * self.effective_cached_rate()
+            + out * self.effective_output_rate()
+        ) / 1_000_000.0
+
+
+def currency_symbol(currency: str) -> str:
+    cur = (currency or "USD").strip().upper()
+    return {"USD": "$", "CNY": "¥", "RMB": "¥", "EUR": "€", "GBP": "£", "JPY": "¥"}.get(
+        cur, f"{cur} "
+    )
+
+
+def format_money(amount: float, currency: str = "USD") -> str:
+    """按金额量级自适应小数位格式化展示（兼顾 Flash 模型千分之一美元级精细开销）。"""
+    sym = currency_symbol(currency)
+    val = float(amount)
+    abs_v = abs(val)
+    sign = "-" if val < 0 else ""
+    if abs_v == 0.0:
+        return f"{sym}0.00"
+    if abs_v >= 1.0:
+        return f"{sign}{sym}{abs_v:.2f}"
+    if abs_v >= 0.01:
+        return f"{sign}{sym}{abs_v:.3f}"
+    return f"{sign}{sym}{abs_v:.4f}"
+
+
+@dataclass(slots=True)
 class LLMRouteConfig:
     """单个逻辑对话模型路由配置（OpenAI-Compatible）。"""
 
@@ -92,6 +165,11 @@ class LLMRouteConfig:
     max_tokens: int = 1024
     timeout_sec: float | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # 可选内联定价覆盖（每百万 Token）；未填写时自动从 models.toml 的 [pricing."<model>"] 查找
+    currency: str = ""
+    input_per_1m: float | None = None
+    cached_input_per_1m: float | None = None
+    output_per_1m: float | None = None
 
 
 @dataclass(slots=True)
@@ -106,15 +184,21 @@ class EmbeddingRouteConfig:
     dimensions: int | None = None
     timeout_sec: float | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # 可选内联定价覆盖（每百万 Token）
+    currency: str = ""
+    input_per_1m: float | None = None
+    cached_input_per_1m: float | None = None
+    output_per_1m: float | None = None
 
 
 @dataclass(slots=True)
 class LLMConfig:
-    """多模型路由配置：支持从独立 models.toml 加载 Provider 源 + 按角色引用。"""
+    """多模型路由配置：支持从独立 models.toml 加载 Provider 源与模型定价 + 按角色引用。"""
 
     provider: str = "openai"  # "openai" | "mock"
     models_file: str = "models.toml"  # 独立模型供应商与密钥文件（列入 .gitignore 防泄露）
     sources: dict[str, LLMSourceConfig] = field(default_factory=dict)
+    pricing: dict[str, ModelPricingConfig] = field(default_factory=dict)
     main: LLMRouteConfig = field(default_factory=LLMRouteConfig)
     skim: LLMRouteConfig | None = None  # 为 None 时复用 main
     memory: LLMRouteConfig | None = None  # 为 None 时复用 main
@@ -167,6 +251,10 @@ class LLMConfig:
             max_tokens=raw.max_tokens,
             timeout_sec=timeout,
             extra_headers=headers,
+            currency=raw.currency,
+            input_per_1m=raw.input_per_1m,
+            cached_input_per_1m=raw.cached_input_per_1m,
+            output_per_1m=raw.output_per_1m,
         )
 
     def resolve_embedding(self) -> EmbeddingRouteConfig | None:
@@ -186,7 +274,115 @@ class LLMConfig:
             dimensions=raw.dimensions,
             timeout_sec=timeout,
             extra_headers=headers,
+            currency=raw.currency,
+            input_per_1m=raw.input_per_1m,
+            cached_input_per_1m=raw.cached_input_per_1m,
+            output_per_1m=raw.output_per_1m,
         )
+
+    def resolve_pricing(
+        self, model: str, *, role: str | None = None
+    ) -> ModelPricingConfig | None:
+        """解析指定模型的生效定价（优先路由内联覆盖，其次 models.toml/config.toml 的 [pricing] 表）。"""
+        model_key = (model or "").strip()
+        base: ModelPricingConfig | None = None
+        if model_key:
+            base = self.pricing.get(model_key)
+            if base is None:
+                lower = model_key.lower()
+                for k, v in self.pricing.items():
+                    if k.lower() == lower:
+                        base = v
+                        break
+
+        # 查找对应逻辑角色上的内联定价覆盖
+        route_obj: LLMRouteConfig | EmbeddingRouteConfig | None = None
+        if role == "embedding":
+            route_obj = self.embedding
+        elif role in ("main", "skim", "memory"):
+            route_obj = self.route(role)
+        elif model_key:
+            for cand in (self.main, self.skim, self.memory, self.embedding):
+                if cand is not None and cand.model == model_key:
+                    if (
+                        cand.input_per_1m is not None
+                        or cand.cached_input_per_1m is not None
+                        or cand.output_per_1m is not None
+                    ):
+                        route_obj = cand
+                        break
+
+        if route_obj is not None and (not model_key or route_obj.model == model_key):
+            has_inline = (
+                route_obj.input_per_1m is not None
+                or route_obj.cached_input_per_1m is not None
+                or route_obj.output_per_1m is not None
+            )
+            if has_inline:
+                merged = ModelPricingConfig(
+                    currency=route_obj.currency or (base.currency if base else "USD"),
+                    input_per_1m=(
+                        route_obj.input_per_1m
+                        if route_obj.input_per_1m is not None
+                        else (base.input_per_1m if base else None)
+                    ),
+                    cached_input_per_1m=(
+                        route_obj.cached_input_per_1m
+                        if route_obj.cached_input_per_1m is not None
+                        else (base.cached_input_per_1m if base else None)
+                    ),
+                    output_per_1m=(
+                        route_obj.output_per_1m
+                        if route_obj.output_per_1m is not None
+                        else (base.output_per_1m if base else None)
+                    ),
+                )
+                return merged if merged.is_configured else None
+
+        return base if (base is not None and base.is_configured) else None
+
+    def estimate_effective_tokens_cost(
+        self,
+        effective_tokens: float,
+        energy_cfg: EnergyConfig,
+        *,
+        role: str = "main",
+    ) -> dict[str, Any] | None:
+        """按当前主模型定价与等效 Token 权重，将等效 Token 预算/投喂量折算为估算金额与上限金额。"""
+        route_cfg = self.route(role)
+        pricing = self.resolve_pricing(route_cfg.model, role=role)
+        if pricing is None:
+            return None
+
+        w_in = max(0.01, float(energy_cfg.prompt_weight))
+        w_cache = max(0.01, float(energy_cfg.cached_weight))
+        w_out = max(0.01, float(energy_cfg.completion_weight))
+
+        rate_in = pricing.effective_input_rate() / w_in
+        rate_cache = pricing.effective_cached_rate() / w_cache
+        rate_out = pricing.effective_output_rate() / w_out
+
+        # 典型群聊等效 Token 结构估算（约 55% 未命中输入 + 15% 缓存命中 + 30% 输出）
+        est_per_1m_eff = 0.55 * rate_in + 0.15 * rate_cache + 0.30 * rate_out
+        max_per_1m_eff = max(rate_in, rate_cache, rate_out)
+        min_per_1m_eff = min(rate_in, rate_cache, rate_out)
+
+        tokens = max(0.0, float(effective_tokens))
+        est_cost = (tokens / 1_000_000.0) * est_per_1m_eff
+        max_cost = (tokens / 1_000_000.0) * max_per_1m_eff
+
+        return {
+            "model": route_cfg.model,
+            "currency": pricing.currency,
+            "symbol": pricing.currency_symbol,
+            "est_per_1m_eff": round(est_per_1m_eff, 6),
+            "max_per_1m_eff": round(max_per_1m_eff, 6),
+            "min_per_1m_eff": round(min_per_1m_eff, 6),
+            "est_cost": round(est_cost, 6),
+            "max_cost": round(max_cost, 6),
+            "est_formatted": format_money(est_cost, pricing.currency),
+            "max_formatted": format_money(max_cost, pricing.currency),
+        }
 
 
 @dataclass(slots=True)
@@ -394,6 +590,28 @@ def _build_llm_source(data: dict[str, Any] | None) -> LLMSourceConfig:
     return src
 
 
+def _build_model_pricing(data: dict[str, Any] | None) -> ModelPricingConfig:
+    p = ModelPricingConfig()
+    if not data:
+        return p
+    if "currency" in data and data["currency"] is not None:
+        p.currency = str(data["currency"]).strip().upper() or "USD"
+    for field_name in ("input_per_1m", "cached_input_per_1m", "output_per_1m"):
+        if field_name in data and data[field_name] is not None:
+            setattr(p, field_name, float(data[field_name]))
+    # 兼容简写别名 input / cached_input / cached / output
+    if p.input_per_1m is None and data.get("input") is not None:
+        p.input_per_1m = float(data["input"])
+    if p.cached_input_per_1m is None:
+        if data.get("cached_input") is not None:
+            p.cached_input_per_1m = float(data["cached_input"])
+        elif data.get("cached") is not None:
+            p.cached_input_per_1m = float(data["cached"])
+    if p.output_per_1m is None and data.get("output") is not None:
+        p.output_per_1m = float(data["output"])
+    return p
+
+
 def _build_llm_route(data: dict[str, Any] | None) -> LLMRouteConfig:
     route = LLMRouteConfig()
     _merge_dataclass(route, data)
@@ -464,13 +682,28 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
                 for name, src_data in ext_sources.items():
                     if isinstance(src_data, dict):
                         cfg.llm.sources[str(name)] = _build_llm_source(src_data)
+            # 加载模型定价表（兼容顶层 [pricing."<model>"] 与 [llm.pricing."<model>"]）
+            ext_pricing = models_raw.get("pricing") or (models_raw.get("llm") or {}).get("pricing") or {}
+            if isinstance(ext_pricing, dict):
+                for mname, pdata in ext_pricing.items():
+                    if isinstance(pdata, dict):
+                        mp = _build_model_pricing(pdata)
+                        if mp.is_configured:
+                            cfg.llm.pricing[str(mname)] = mp
 
-    # 2. 再合并主配置文件内联的 [llm.sources.<name>]（若存在则覆盖同名源）
+    # 2. 再合并主配置文件内联的 [llm.sources.<name>] 与 [llm.pricing."<model>"]（若存在则覆盖同名项）
     sources_raw = llm_raw.get("sources") or {}
     if isinstance(sources_raw, dict):
         for name, src_data in sources_raw.items():
             if isinstance(src_data, dict):
                 cfg.llm.sources[str(name)] = _build_llm_source(src_data)
+    pricing_raw = llm_raw.get("pricing") or raw.get("pricing") or {}
+    if isinstance(pricing_raw, dict):
+        for mname, pdata in pricing_raw.items():
+            if isinstance(pdata, dict):
+                mp = _build_model_pricing(pdata)
+                if mp.is_configured:
+                    cfg.llm.pricing[str(mname)] = mp
     cfg.llm.main = _build_llm_route(llm_raw.get("main"))
     if "skim" in llm_raw:
         cfg.llm.skim = _build_llm_route(llm_raw.get("skim"))

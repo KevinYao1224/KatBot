@@ -1526,8 +1526,42 @@ class KatBotDB:
             },
         }
 
+    def get_day_token_breakdown_by_model(self, day_key: str) -> list[dict[str, Any]]:
+        """按 (role, model) 拆解指定自然日的 Token 消耗，供精确成本核算使用。"""
+        rows = self._conn.execute(
+            """
+            SELECT
+                role,
+                model,
+                COUNT(*) AS calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                COALESCE(SUM(effective_tokens), 0.0) AS effective_tokens
+            FROM token_usage
+            WHERE day_key = ?
+            GROUP BY role, model
+            ORDER BY effective_tokens DESC
+            """,
+            (day_key,),
+        ).fetchall()
+        return [
+            {
+                "role": str(r["role"]),
+                "model": str(r["model"]),
+                "calls": int(r["calls"]),
+                "prompt_tokens": int(r["prompt_tokens"]),
+                "cached_tokens": int(r["cached_tokens"]),
+                "completion_tokens": int(r["completion_tokens"]),
+                "reasoning_tokens": int(r["reasoning_tokens"]),
+                "effective_tokens": round(float(r["effective_tokens"]), 1),
+            }
+            for r in rows
+        ]
+
     def list_hourly_token_buckets(self, *, hours: int = 24, now: float | None = None) -> list[dict[str, Any]]:
-        """返回最近 N 小时按小时聚合的等效 Token 消耗（供 WebUI 柱状图展示）。"""
+        """返回最近 N 小时按小时聚合的等效 Token 消耗与按模型明细（供 WebUI 柱状图与成本提示使用）。"""
         ts = now if now is not None else time.time()
         cur_hour_start = int(ts // 3600) * 3600
         start_ts = cur_hour_start - (hours - 1) * 3600
@@ -1535,21 +1569,48 @@ class KatBotDB:
             """
             SELECT
                 CAST(ts / 3600 AS INTEGER) * 3600 AS bucket_ts,
+                role,
+                model,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                 COALESCE(SUM(effective_tokens), 0.0) AS eff,
                 COUNT(*) AS calls
             FROM token_usage
             WHERE ts >= ?
-            GROUP BY bucket_ts
+            GROUP BY bucket_ts, role, model
             ORDER BY bucket_ts ASC
             """,
             (float(start_ts),),
         ).fetchall()
-        by_bucket = {int(r["bucket_ts"]): (float(r["eff"]), int(r["calls"])) for r in rows}
+        by_bucket: dict[int, list[dict[str, Any]]] = {}
+        for r in rows:
+            b = int(r["bucket_ts"])
+            by_bucket.setdefault(b, []).append(
+                {
+                    "role": str(r["role"]),
+                    "model": str(r["model"]),
+                    "prompt_tokens": int(r["prompt_tokens"]),
+                    "cached_tokens": int(r["cached_tokens"]),
+                    "completion_tokens": int(r["completion_tokens"]),
+                    "effective_tokens": float(r["eff"]),
+                    "calls": int(r["calls"]),
+                }
+            )
         out: list[dict[str, Any]] = []
         for i in range(hours):
             b = start_ts + i * 3600
-            eff, calls = by_bucket.get(b, (0.0, 0))
-            out.append({"bucket_ts": float(b), "effective_tokens": round(eff, 1), "calls": calls})
+            parts = by_bucket.get(b, [])
+            eff = sum(p["effective_tokens"] for p in parts)
+            calls = sum(p["calls"] for p in parts)
+            out.append(
+                {
+                    "bucket_ts": float(b),
+                    "effective_tokens": round(eff, 1),
+                    "calls": calls,
+                    "parts": parts,
+                }
+            )
         return out
 
     def prune_old_token_usage(self, older_than_ts: float) -> int:

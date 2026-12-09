@@ -13,3 +13,28 @@ api_base = "https://api.siliconflow.cn/v1"
 api_key = ""
 api_key_env = "SILICONFLOW_API_KEY"
 timeout_sec = 30.0
+
+# ---------- 模型定价表（单位：每百万 1M Tokens，用于 WebUI 实时成本核算与预算/投喂折算金额） ----------
+# 也可在 config.toml 的 [llm.main] / [llm.skim] / [llm.memory] / [llm.embedding] 中内联覆写以下字段：
+#   currency / input_per_1m / cached_input_per_1m / output_per_1m
+
+[pricing."qwen3.8-flash"]
+# OpenCode Zen / Qwen3.8-Flash 官方定价（USD / 1M Tokens）
+currency = "USD"
+input_per_1m = 0.15
+cached_input_per_1m = 0.016
+output_per_1m = 0.47
+
+[pricing."deepseek-v4.1-flash"]
+# OpenCode Zen / DeepSeek-V4.1-Flash 官方定价（USD / 1M Tokens）
+currency = "USD"
+input_per_1m = 0.30
+cached_input_per_1m = 0.006
+output_per_1m = 1.20
+
+[pricing."BAAI/bge-m3"]
+# 硅基流动基础版 BAAI/bge-m3 Embedding 免费
+currency = "USD"
+input_per_1m = 0.0
+cached_input_per_1m = 0.0
+output_per_1m = 0.0

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import __version__
+from ..config import format_money
 from ..state.psyche import local_day_key
 from ..store.models import MemoryItem, UserProfile
 
@@ -316,6 +317,9 @@ class WebUIServer:
                     return
                 note = str(payload.get("note") or "").strip()[:120]
                 res = self._app.state.feed_tokens(amount, note=note, source="webui")
+                res["cost"] = self._app.cfg.llm.estimate_effective_tokens_cost(
+                    amount, self._app.cfg.energy
+                )
                 await self._write_json(writer, 200, {"ok": True, **res})
                 return
             await self._write_json(writer, 405, {"error": f"POST not allowed on {path}"})
@@ -411,6 +415,167 @@ class WebUIServer:
     # 各接口数据聚合（全部经由 app.state 与 app.db 只读读取，绝不泄露密钥）
     # ------------------------------------------------------------------
 
+    def _build_pricing_and_cost(
+        self,
+        day_key: str,
+        raw_hourly_buckets: list[dict[str, Any]],
+        e_cur: Any,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """汇总当前模型定价表、今日真实开销、24h 逐小时开销以及预算/投喂折算金额。"""
+        app = self._app
+        llm_cfg = app.cfg.llm
+        energy_cfg = app.cfg.energy
+
+        # 1. 当前启用的各角色模型及其定价配置状态
+        active_roles: list[tuple[str, str]] = [
+            ("main", llm_cfg.route("main").model),
+            ("skim", llm_cfg.route("skim").model),
+            ("memory", llm_cfg.route("memory").model),
+        ]
+        emb_cfg = llm_cfg.resolve_embedding()
+        if emb_cfg is not None:
+            active_roles.append(("embedding", emb_cfg.model))
+
+        active_models: list[dict[str, Any]] = []
+        for role_name, model_name in active_roles:
+            p = llm_cfg.resolve_pricing(model_name, role=role_name)
+            active_models.append(
+                {
+                    "role": role_name,
+                    "model": model_name,
+                    "has_pricing": p is not None,
+                    "currency": p.currency if p else None,
+                    "symbol": p.currency_symbol if p else None,
+                    "input_per_1m": p.effective_input_rate() if p else None,
+                    "cached_input_per_1m": p.effective_cached_rate() if p else None,
+                    "output_per_1m": p.effective_output_rate() if p else None,
+                }
+            )
+
+        # 2. 今日按 (role, model) 精确核算真实开销
+        model_rows = app.db.get_day_token_breakdown_by_model(day_key)
+        totals_by_currency: dict[str, float] = {}
+        priced_calls = 0
+        unpriced_calls = 0
+        by_model_out: list[dict[str, Any]] = []
+        for r in model_rows:
+            p = llm_cfg.resolve_pricing(r["model"], role=r["role"])
+            if p is not None:
+                c = p.compute_cost(
+                    prompt_tokens=r["prompt_tokens"],
+                    cached_tokens=r["cached_tokens"],
+                    completion_tokens=r["completion_tokens"],
+                )
+                totals_by_currency[p.currency] = totals_by_currency.get(p.currency, 0.0) + c
+                priced_calls += r["calls"]
+                by_model_out.append(
+                    {
+                        **r,
+                        "has_pricing": True,
+                        "currency": p.currency,
+                        "cost": round(c, 6),
+                        "cost_formatted": format_money(c, p.currency),
+                    }
+                )
+            else:
+                unpriced_calls += r["calls"]
+                by_model_out.append(
+                    {
+                        **r,
+                        "has_pricing": False,
+                        "currency": None,
+                        "cost": None,
+                        "cost_formatted": None,
+                    }
+                )
+
+        has_active_pricing = any(m["has_pricing"] for m in active_models)
+        has_any_pricing = has_active_pricing or bool(totals_by_currency)
+
+        if totals_by_currency:
+            total_formatted = " + ".join(
+                format_money(val, cur) for cur, val in sorted(totals_by_currency.items())
+            )
+        elif has_active_pricing:
+            primary_cur = next(
+                (m["currency"] for m in active_models if m["has_pricing"] and m["currency"]),
+                "USD",
+            )
+            total_formatted = format_money(0.0, primary_cur)
+        else:
+            total_formatted = None
+
+        # 3. 逐小时 24h 柱图附带该小时成本（并移除原始 parts 保持负载紧凑）
+        hourly_out: list[dict[str, Any]] = []
+        for b in raw_hourly_buckets:
+            h_totals: dict[str, float] = {}
+            for part in b.get("parts") or []:
+                p = llm_cfg.resolve_pricing(part["model"], role=part["role"])
+                if p is not None:
+                    c = p.compute_cost(
+                        prompt_tokens=part["prompt_tokens"],
+                        cached_tokens=part["cached_tokens"],
+                        completion_tokens=part["completion_tokens"],
+                    )
+                    h_totals[p.currency] = h_totals.get(p.currency, 0.0) + c
+            h_cost_fmt = (
+                " + ".join(format_money(v, cur) for cur, v in sorted(h_totals.items()))
+                if h_totals
+                else None
+            )
+            hourly_out.append(
+                {
+                    "bucket_ts": b["bucket_ts"],
+                    "effective_tokens": b["effective_tokens"],
+                    "calls": b["calls"],
+                    "cost_formatted": h_cost_fmt,
+                }
+            )
+
+        # 4. 预算控制与投喂折算金额（基于主模型定价与等效 Token 权重）
+        unit_ref = llm_cfg.estimate_effective_tokens_cost(1_000_000, energy_cfg, role="main")
+        budget_cost: dict[str, Any] | None = None
+        if unit_ref is not None:
+            budget_cost = {
+                "model": unit_ref["model"],
+                "currency": unit_ref["currency"],
+                "symbol": unit_ref["symbol"],
+                "est_per_1m_eff": unit_ref["est_per_1m_eff"],
+                "max_per_1m_eff": unit_ref["max_per_1m_eff"],
+                "hourly_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.hourly_budget, energy_cfg, role="main"
+                ),
+                "daily_base_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.daily_base_budget, energy_cfg, role="main"
+                ),
+                "fed_today": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.fed_today, energy_cfg, role="main"
+                ),
+                "daily_effective_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.daily_effective_budget, energy_cfg, role="main"
+                ),
+                "remaining_today": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.remaining_today, energy_cfg, role="main"
+                ),
+            }
+
+        pricing_block = {
+            "has_any_pricing": has_any_pricing,
+            "active_models": active_models,
+            "today_cost": {
+                "has_pricing": has_any_pricing,
+                "totals_by_currency": {
+                    cur: round(val, 6) for cur, val in sorted(totals_by_currency.items())
+                },
+                "total_formatted": total_formatted,
+                "priced_calls": priced_calls,
+                "unpriced_calls": unpriced_calls,
+                "by_model": by_model_out,
+            },
+            "budget_cost": budget_cost,
+        }
+        return pricing_block, hourly_out
+
     def _build_overview(self) -> dict[str, Any]:
         app = self._app
         now = time.time()
@@ -426,9 +591,19 @@ class WebUIServer:
 
         day_key = local_day_key(now)
         day_usage = app.db.get_day_token_summary(day_key)
-        hourly_buckets = app.db.list_hourly_token_buckets(hours=24, now=now)
-        pending_feeds = state.psyche.list_pending_feeds()
-        recent_feeds = app.db.list_recent_feeds(limit=15)
+        raw_hourly_buckets = app.db.list_hourly_token_buckets(hours=24, now=now)
+        pricing_block, hourly_buckets = self._build_pricing_and_cost(
+            day_key, raw_hourly_buckets, e_cur
+        )
+
+        def _enrich_feed(f: dict[str, Any]) -> dict[str, Any]:
+            c = app.cfg.llm.estimate_effective_tokens_cost(
+                int(f["amount"]), app.cfg.energy, role="main"
+            )
+            return {**f, "cost": c}
+
+        pending_feeds = [_enrich_feed(f) for f in state.psyche.list_pending_feeds()]
+        recent_feeds = [_enrich_feed(f) for f in app.db.list_recent_feeds(limit=15)]
 
         handoff = state.short_term.load_handoff()
         last_wake = state.short_term.load_last_wake()
@@ -578,6 +753,7 @@ class WebUIServer:
                 "today": day_usage,
                 "hourly_24h": hourly_buckets,
             },
+            "pricing": pricing_block,
             "feeds": {
                 "pending": pending_feeds,
                 "recent": recent_feeds,

@@ -34,7 +34,12 @@ def feed_tokens_cli(
     db = KatBotDB(cfg.db_path)
     try:
         psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session)
-        return psyche.feed_tokens(amount, note=note, source=source)
+        res = psyche.feed_tokens(amount, note=note, source=source)
+        res["cost"] = cfg.llm.estimate_effective_tokens_cost(amount, cfg.energy)
+        res["daily_budget_cost"] = cfg.llm.estimate_effective_tokens_cost(
+            res["energy"]["daily_effective_budget"], cfg.energy
+        )
+        return res
     finally:
         db.close()
 

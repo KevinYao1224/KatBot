@@ -154,9 +154,21 @@ def main(argv: list[str] | None = None) -> None:
         f = res["feed"]
         e = res["energy"]
         m = res["mood"]
+        cost_info = res.get("cost")
+        budget_cost = res.get("daily_budget_cost")
+        cost_part = (
+            f"（约合 {cost_info['est_formatted']}，上限 {cost_info['max_formatted']}）"
+            if cost_info
+            else ""
+        )
+        budget_cost_part = (
+            f"，约合 {budget_cost['est_formatted']}（上限 {budget_cost['max_formatted']}）"
+            if budget_cost
+            else ""
+        )
         print(
-            f"投喂成功！+{f['amount']:,} 等效 Token (附言: {f['note'] or '无'})\n"
-            f"- 今日总限额: {e['daily_effective_budget']:,}（今日已投喂 {e['fed_today']:,}，当前剩余 {e['remaining_today']:,.0f}）\n"
+            f"投喂成功！+{f['amount']:,} 等效 Token{cost_part} (附言: {f['note'] or '无'})\n"
+            f"- 今日总限额: {e['daily_effective_budget']:,}{budget_cost_part}（今日已投喂 {e['fed_today']:,}，当前剩余 {e['remaining_today']:,.0f}）\n"
             f"- 当前综合精力: {e['energy_pct']}% | 当前心情: {m['score']}/100 ({m['label']}, +{f['mood_bonus']})\n"
             f"- 已写入数据库，Bot 下次醒来时会看到本次投喂通知（无需重启服务）。"
         )

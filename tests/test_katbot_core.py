@@ -2115,6 +2115,99 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_model_pricing_cost_calculation_webui_and_feed_conversion(self) -> None:
+        """验证 v1.3.1 模型定价加载（models.example.toml）、精确成本核算、预算/投喂金额换算与 WebUI 接口。"""
+        import httpx
+
+        from katbot.config import ModelPricingConfig, load_config
+        from katbot.state.cli import feed_tokens_cli
+
+        # 1. 验证仓库自带 config.example.toml + models.example.toml 正确加载 3 个模型的官方定价
+        repo_root = Path(__file__).resolve().parent.parent
+        ex_cfg = load_config(repo_root / "config.example.toml")
+        # config.example.toml 默认指向 models.toml；显式测 models.example.toml 的加载
+        tmp_cfg_path = self._tmp_dir / "pricing_test.toml"
+        tmp_cfg_path.write_text(
+            f'models_file = "{(repo_root / "models.example.toml").as_posix()}"\n'
+            '[llm]\n'
+            f'models_file = "{(repo_root / "models.example.toml").as_posix()}"\n'
+            '[llm.main]\nsource = "opencode_zen"\nmodel = "qwen3.8-flash"\n'
+            '[llm.skim]\nsource = "opencode_zen"\nmodel = "deepseek-v4.1-flash"\n'
+            '[llm.embedding]\nenabled = true\nsource = "siliconflow"\nmodel = "BAAI/bge-m3"\n',
+            encoding="utf-8",
+        )
+        loaded = load_config(tmp_cfg_path)
+        p_qwen = loaded.llm.resolve_pricing("qwen3.8-flash", role="main")
+        p_ds = loaded.llm.resolve_pricing("deepseek-v4.1-flash", role="skim")
+        p_bge = loaded.llm.resolve_pricing("BAAI/bge-m3", role="embedding")
+        self.assertIsNotNone(p_qwen)
+        self.assertIsNotNone(p_ds)
+        self.assertIsNotNone(p_bge)
+        self.assertAlmostEqual(p_qwen.effective_input_rate(), 0.15, places=4)
+        self.assertAlmostEqual(p_qwen.effective_cached_rate(), 0.016, places=4)
+        self.assertAlmostEqual(p_qwen.effective_output_rate(), 0.47, places=4)
+        self.assertAlmostEqual(p_ds.effective_cached_rate(), 0.006, places=4)
+        self.assertAlmostEqual(p_bge.effective_input_rate(), 0.0, places=4)
+        _ = ex_cfg
+
+        # 2. 验证精确成本核算 + WebUI /api/overview & /api/feed + CLI 投喂金额折算
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.llm.main.model = "qwen3.8-flash"
+        cfg.llm.pricing["qwen3.8-flash"] = ModelPricingConfig(
+            currency="USD",
+            input_per_1m=0.15,
+            cached_input_per_1m=0.016,
+            output_per_1m=0.47,
+        )
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+
+        llm = MockLLMClient()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        await app.start()
+        try:
+            assert app.webui is not None
+            # 写入一条真实用量：prompt=200k(其中cached=100k -> uncached=100k), completion=50k
+            # 精确成本 = (100k*0.15 + 100k*0.016 + 50k*0.47) / 1M = (0.015 + 0.0016 + 0.0235) = $0.0401
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="qwen3.8-flash",
+                prompt_tokens=200_000,
+                cached_tokens=100_000,
+                completion_tokens=50_000,
+            )
+
+            async with httpx.AsyncClient(base_url=app.webui.url, timeout=5.0) as client:
+                ov = (await client.get("/api/overview")).json()
+                pr = ov["pricing"]
+                self.assertTrue(pr["has_any_pricing"])
+                self.assertAlmostEqual(pr["today_cost"]["totals_by_currency"]["USD"], 0.0401, places=5)
+                self.assertEqual(pr["today_cost"]["total_formatted"], "$0.040")
+                self.assertIsNotNone(pr["budget_cost"])
+                self.assertGreater(pr["budget_cost"]["daily_effective_budget"]["est_cost"], 0.0)
+                self.assertTrue(
+                    any(b.get("cost_formatted") for b in ov["token_usage"]["hourly_24h"])
+                )
+
+                # WebUI 投喂返回换算金额
+                r_feed = await client.post("/api/feed", json={"amount": 50_000, "note": "折算测试"})
+                self.assertEqual(r_feed.status_code, 200)
+                fbody = r_feed.json()
+                self.assertIsNotNone(fbody["cost"])
+                self.assertEqual(fbody["cost"]["currency"], "USD")
+                self.assertTrue(fbody["cost"]["est_formatted"].startswith("$"))
+
+            # CLI 投喂同样返回换算金额
+            cli_res = feed_tokens_cli(cfg, 50_000, note="CLI折算测试")
+            self.assertIsNotNone(cli_res["cost"])
+            self.assertIsNotNone(cli_res["daily_budget_cost"])
+            self.assertTrue(cli_res["cost"]["est_formatted"].startswith("$"))
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
