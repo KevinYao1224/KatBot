@@ -138,8 +138,17 @@ class ROIStateManager:
 
     def evaluate(self, entity_key: str, now: float | None = None) -> ROIEvaluation:
         """实时评估指定实体的条件开心概率、预期能耗、ROI 性价比与探索加成。"""
-        ts = now if now is not None else time.time()
         stat = self._db.get_roi_stat(entity_key)
+        return self.evaluate_from_stat(entity_key, stat, now=now)
+
+    def evaluate_from_stat(
+        self,
+        entity_key: str,
+        stat: dict[str, float | str] | None,
+        now: float | None = None,
+    ) -> ROIEvaluation:
+        """基于预读取的 roi_stats 记录评估指定实体（供批量视图零 N+1 查询使用）。"""
+        ts = now if now is not None else time.time()
         base_cost = max(500.0, float(self._cfg.roi_base_cost_tokens))
         alpha0 = max(0.1, float(self._cfg.roi_prior_alpha))
         beta0 = max(0.1, float(self._cfg.roi_prior_beta))
@@ -152,12 +161,12 @@ class ROIStateManager:
             ema_cost = base_cost
             last_seen = 0.0
         else:
-            eff_n = stat["eff_n"]
-            pos_w = stat["pos_weight"]
-            neg_w = stat["neg_weight"]
-            ema_mood = stat["ema_mood_delta"]
-            ema_cost = stat["ema_cost"] if stat["ema_cost"] > 0 else base_cost
-            last_seen = stat["last_seen_at"]
+            eff_n = float(stat["eff_n"])
+            pos_w = float(stat["pos_weight"])
+            neg_w = float(stat["neg_weight"])
+            ema_mood = float(stat["ema_mood_delta"])
+            ema_cost = float(stat["ema_cost"]) if float(stat["ema_cost"]) > 0 else base_cost
+            last_seen = float(stat["last_seen_at"])
 
         p_joy = (pos_w + alpha0) / (eff_n + alpha0 + beta0)
         # 用 2 份先验样本平滑预期能耗，防止单次异常波峰主导

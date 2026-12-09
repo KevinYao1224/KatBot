@@ -212,17 +212,16 @@ class ProactiveTopicManager:
             if ch.chat_type != "group":
                 continue
             latest_list = self._db.get_latest_messages(ch.chat_id, 1)
-            if latest_list:
-                last_msg = latest_list[-1]
-                idle_sec = max(0.0, ts - last_msg.created_at)
-                # 刚聊完（<15分钟）不抢普通对话；上一条是自己发的且未满独白冷却则跳过防尴尬
-                if idle_sec < quiet_min_sec:
-                    continue
-                if last_msg.is_self and idle_sec < mono_cd_sec:
-                    continue
-                idle_min = idle_sec / 60.0
-            else:
-                idle_min = 60.0
+            if not latest_list:
+                continue
+            last_msg = latest_list[-1]
+            idle_sec = max(0.0, ts - last_msg.created_at)
+            # 刚聊完（<15分钟）不抢普通对话；上一条是自己发的且未满独白冷却则跳过防尴尬
+            if idle_sec < quiet_min_sec:
+                continue
+            if last_msg.is_self and idle_sec < mono_cd_sec:
+                continue
+            idle_min = idle_sec / 60.0
 
             opens_7d = len(st["group_opens"].get(ch.chat_id, []))
             ats_7d = len(st["group_ats"].get(ch.chat_id, []))

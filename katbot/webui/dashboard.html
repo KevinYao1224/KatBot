@@ -1011,9 +1011,15 @@
       selectedChatId: null,
       traces: [],
       timer: null,
+      inFlightRefresh: false,
     };
 
     const $ = (id) => document.getElementById(id);
+
+    function getCsrfToken() {
+      const meta = document.querySelector('meta[name="katbot-csrf"]');
+      return meta ? (meta.getAttribute('content') || '') : '';
+    }
 
     function esc(s) {
       return String(s ?? '')
@@ -1525,11 +1531,12 @@
         $('user-detail-badge').className = g.exempt ? 'badge b-purple' : 'badge b-blue';
         $('user-detail-badge').textContent = `${u.canonical_name} (QQ:${u.user_id})`;
 
+        const probMultVal = g.prob_mult != null ? g.prob_mult : 1;
         const formulaHtml = g.exempt
           ? `<div class="formula-box">特殊豁免对象（开发者/特别私聊）→ P_accept = 100% | 忽略概率 = 0%</div>`
           : `<div class="formula-box">
-              P_accept = clip(P0 × F_rate × F_spam × exp(β·aff) × F_energy × F_roi, P_min, P_max)<br/>
-              = clip(${g.base_prob} × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong> × <strong>${g.energy_factor}</strong> × <strong>${g.roi_factor}</strong>)
+              P_accept = clip(P0 × F_rate × F_spam × exp(β·aff) × F_energy × F_roi × F_mult, P_min, P_max)<br/>
+              = clip(${g.base_prob} × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong> × <strong>${g.energy_factor}</strong> × <strong>${g.roi_factor}</strong> × <strong>${probMultVal}</strong>)
               = <strong style="color:var(--green)">${(g.accept_prob * 100).toFixed(1)}%</strong>
               （当前 @ 忽略概率 <strong style="color:var(--red)">${(g.ignore_prob * 100).toFixed(1)}%</strong>）
             </div>`;
@@ -1717,7 +1724,10 @@
     async function postJson(url, bodyObj) {
       const resp = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-KatBot-CSRF': getCsrfToken(),
+        },
         body: JSON.stringify(bodyObj),
       });
       const data = await resp.json();
@@ -2110,6 +2120,8 @@
     }
 
     async function refreshActiveTab(isManual = false) {
+      if (state.inFlightRefresh && !isManual) return;
+      state.inFlightRefresh = true;
       try {
         const ov = await api('/api/overview');
         renderOverview(ov);
@@ -2125,6 +2137,8 @@
         }
       } catch (e) {
         $('hdr-meta').textContent = `刷新失败: ${e.message}`;
+      } finally {
+        state.inFlightRefresh = false;
       }
     }
 
@@ -2420,7 +2434,10 @@
       try {
         const resp = await fetch('/api/feed', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-KatBot-CSRF': getCsrfToken(),
+          },
           body: JSON.stringify({ amount, note }),
         });
         const data = await resp.json();

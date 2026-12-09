@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import secrets
 import time
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .. import __version__
 from ..config import format_money
@@ -39,10 +41,18 @@ _DASHBOARD_PATH = Path(__file__).resolve().parent / "dashboard.html"
 _STATUS_TEXT = {
     200: "OK",
     400: "Bad Request",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
     500: "Internal Server Error",
 }
+
+
+def _content_disposition_attachment(filename: str) -> str:
+    """RFC 5987 UTF-8 安全文件名编码，同时提供纯 ASCII 回退文件名。"""
+    ascii_fallback = re.sub(r"[^A-Za-z0-9_.\-]", "_", filename or "").strip("_") or "download"
+    encoded = quote(filename or ascii_fallback, safe="")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 class WebUITraceBuffer:
@@ -158,6 +168,11 @@ class WebUIServer:
         self._server: asyncio.AbstractServer | None = None
         self._started_at: float = time.time()
         self._bound_port: int = self._port
+        self._csrf_token: str = secrets.token_urlsafe(24)
+
+    @property
+    def csrf_token(self) -> str:
+        return self._csrf_token
 
     @property
     def bound_port(self) -> int:
@@ -207,7 +222,8 @@ class WebUIServer:
                 return
             method, target = parts[0].upper(), parts[1]
 
-            # 解析请求头并记录 Content-Length（供 POST /api/feed 使用）
+            # 解析请求头并记录 Content-Length、Origin、Referer、Content-Type、X-KatBot-CSRF
+            headers: dict[str, str] = {}
             content_length = 0
             for _ in range(64):
                 hdr = await asyncio.wait_for(reader.readline(), timeout=5.0)
@@ -216,9 +232,12 @@ class WebUIServer:
                 hdr_str = hdr.decode("latin-1", errors="replace").strip()
                 if ":" in hdr_str:
                     k, v = hdr_str.split(":", 1)
-                    if k.strip().lower() == "content-length":
+                    lk = k.strip().lower()
+                    val = v.strip()
+                    headers[lk] = val
+                    if lk == "content-length":
                         try:
-                            content_length = max(0, int(v.strip()))
+                            content_length = max(0, int(val))
                         except ValueError:
                             content_length = 0
 
@@ -228,6 +247,10 @@ class WebUIServer:
 
             body_bytes = b""
             if method == "POST":
+                csrf_err = self._check_post_csrf(headers)
+                if csrf_err is not None:
+                    await self._write_json(writer, 403, {"error": csrf_err})
+                    return
                 max_body = 20 * 1024 * 1024 if path == "/api/state/import" else 512 * 1024
                 if content_length > max_body:
                     await self._write_json(
@@ -258,6 +281,39 @@ class WebUIServer:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    def _check_post_csrf(self, headers: dict[str, str]) -> str | None:
+        """校验 POST 请求的同源策略与 CSRF Token，拦截跨站浏览器写操作，保留本地 JSON 程序直调。"""
+        allowed_hosts = {"127.0.0.1", "localhost"}
+        if self._host and self._host not in ("0.0.0.0", "::"):
+            allowed_hosts.add(self._host.lower())
+
+        def _is_same_origin(raw_url: str) -> bool:
+            u = urlsplit(raw_url.strip())
+            if u.scheme.lower() != "http":
+                return False
+            if (u.hostname or "").lower() not in allowed_hosts:
+                return False
+            port = u.port if u.port is not None else 80
+            return port == self._bound_port
+
+        origin = headers.get("origin", "").strip()
+        if origin:
+            if not _is_same_origin(origin):
+                return "Forbidden: cross-origin request rejected (Origin mismatch)"
+            token = headers.get("x-katbot-csrf", "").strip()
+            if not token or not secrets.compare_digest(token, self._csrf_token):
+                return "Forbidden: missing or invalid X-KatBot-CSRF token"
+
+        referer = headers.get("referer", "").strip()
+        if referer and not _is_same_origin(referer):
+            return "Forbidden: cross-origin request rejected (Referer mismatch)"
+
+        ctype = headers.get("content-type", "").strip().lower()
+        if not ctype.startswith("application/json"):
+            return "Forbidden: Content-Type must be application/json"
+
+        return None
 
     async def _write_response(
         self,
@@ -489,7 +545,11 @@ class WebUIServer:
             return
 
         if path in ("/", "/index.html"):
-            html_bytes = _DASHBOARD_PATH.read_bytes()
+            html_text = _DASHBOARD_PATH.read_text(encoding="utf-8")
+            csrf_meta = f'  <meta name="katbot-csrf" content="{self._csrf_token}" />\n</head>'
+            if "</head>" in html_text:
+                html_text = html_text.replace("</head>", csrf_meta, 1)
+            html_bytes = html_text.encode("utf-8")
             await self._write_response(
                 writer, 200, "text/html; charset=utf-8", html_bytes, head_only=head_only
             )
@@ -599,7 +659,7 @@ class WebUIServer:
                 ctype,
                 text.encode("utf-8"),
                 head_only=head_only,
-                extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                extra_headers={"Content-Disposition": _content_disposition_attachment(filename)},
             )
             return
 
@@ -634,7 +694,9 @@ class WebUIServer:
                     md_text.encode("utf-8"),
                     head_only=head_only,
                     extra_headers={
-                        "Content-Disposition": f'attachment; filename="katbot_state_{ts_tag}.md"'
+                        "Content-Disposition": _content_disposition_attachment(
+                            f"katbot_state_{ts_tag}.md"
+                        )
                     },
                 )
                 return
@@ -652,7 +714,9 @@ class WebUIServer:
                 body,
                 head_only=head_only,
                 extra_headers={
-                    "Content-Disposition": f'attachment; filename="katbot_state_{ts_tag}.json"'
+                    "Content-Disposition": _content_disposition_attachment(
+                        f"katbot_state_{ts_tag}.json"
+                    )
                 },
             )
             return
@@ -1278,9 +1342,10 @@ class WebUIServer:
     def _build_users(self) -> dict[str, Any]:
         now = time.time()
         profs = self._app.state.people.list_all(limit=300)
+        gate_map = self._app.state.evaluate_at_gate_batch(profs, now)
         users = []
         for pr in profs:
-            ev = self._app.state.evaluate_at_gate(pr.user_id, now)
+            ev = gate_map[pr.user_id]
             users.append(
                 _serialize_user_summary(
                     pr,
@@ -1508,8 +1573,11 @@ class WebUIServer:
         }
 
     def _safe_prompt_relpath(self, rel_path: str) -> str:
-        cleaned = (rel_path or "").strip().replace("\\", "/").lstrip("/")
-        if not cleaned or ".." in cleaned.split("/"):
+        raw = (rel_path or "").strip()
+        if not raw or ":" in raw or "\x00" in raw or raw.startswith(("/", "\\")):
+            raise ValueError("非法的提示词相对路径")
+        cleaned = raw.replace("\\", "/")
+        if Path(cleaned).is_absolute() or ".." in cleaned.split("/"):
             raise ValueError("非法的提示词相对路径")
         if not cleaned.lower().endswith((".md", ".txt")):
             raise ValueError("仅支持读写 .md 或 .txt 提示词文件")
@@ -1521,9 +1589,12 @@ class WebUIServer:
         pm = self._app.prompts
         chain = pm.get_pack_chain(safe_pack)
         for layer in chain:
-            candidate = (pm.base_dir / layer / safe_rel).resolve()
-            if not str(candidate).startswith(str((pm.base_dir / layer).resolve())):
-                raise ValueError("路径越界")
+            layer_dir = (pm.base_dir / layer).resolve()
+            candidate = (layer_dir / safe_rel).resolve()
+            try:
+                candidate.relative_to(layer_dir)
+            except ValueError as exc:
+                raise ValueError("路径越界") from exc
             if candidate.is_file():
                 return {
                     "pack": safe_pack,
@@ -1542,8 +1613,10 @@ class WebUIServer:
         if not pack_dir.is_dir():
             raise ValueError(f"提示词包不存在: {safe_pack}")
         target = (pack_dir / safe_rel).resolve()
-        if not str(target).startswith(str(pack_dir)):
-            raise ValueError("路径越界")
+        try:
+            target.relative_to(pack_dir)
+        except ValueError as exc:
+            raise ValueError("路径越界") from exc
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         pm.clear_cache()

@@ -7,6 +7,8 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +90,7 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender_id, created_at);
 
 CREATE TABLE IF NOT EXISTS chat_cursors (
     chat_id TEXT PRIMARY KEY,
@@ -130,7 +133,7 @@ CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
     VALUES ('delete', old.id, old.search_tokens);
 END;
 
-CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF search_tokens ON memories BEGIN
     INSERT INTO memories_fts(memories_fts, rowid, search_tokens)
     VALUES ('delete', old.id, old.search_tokens);
     INSERT INTO memories_fts(rowid, search_tokens) VALUES (new.id, new.search_tokens);
@@ -225,12 +228,44 @@ class KatBotDB:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._tx_depth: int = 0
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.executescript(SCHEMA_SQL)
         self._ensure_migrations()
         self._conn.commit()
+
+    def _maybe_commit(self) -> None:
+        if self._tx_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """将多次写操作包装在单一原子事务中；内层 helper 延迟提交，异常时自动完整回滚。"""
+        sp_name = f"katbot_sp_{self._tx_depth}"
+        self._conn.execute(f"SAVEPOINT {sp_name}")
+        self._tx_depth += 1
+        try:
+            yield
+        except BaseException:
+            self._tx_depth -= 1
+            try:
+                self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except sqlite3.Error:
+                pass
+            if self._tx_depth == 0:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        else:
+            self._tx_depth -= 1
+            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            if self._tx_depth == 0:
+                self._conn.commit()
 
     def _ensure_migrations(self) -> None:
         """轻量向前迁移：为旧版数据库自动补齐新增列（如 memories.embedding、chats.status）。"""
@@ -266,6 +301,22 @@ class KatBotDB:
             WHERE canonical_name != ''
             """
         )
+
+        # 升级旧版 memories_au 触发器，仅在 search_tokens 变更时维护 FTS5（避免 touch/归档写放大）
+        trig_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_au'"
+        ).fetchone()
+        if trig_row and "UPDATE OF search_tokens" not in str(trig_row["sql"] or ""):
+            self._conn.execute("DROP TRIGGER IF EXISTS memories_au")
+            self._conn.execute(
+                """
+                CREATE TRIGGER memories_au AFTER UPDATE OF search_tokens ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, search_tokens)
+                    VALUES ('delete', old.id, old.search_tokens);
+                    INSERT INTO memories_fts(rowid, search_tokens) VALUES (new.id, new.search_tokens);
+                END
+                """
+            )
 
     def _backfill_canonical_names(self) -> None:
         """为旧库中 canonical_name 为空的档案确定性回填唯一称呼，保证唯一索引安全创建。"""
@@ -368,7 +419,7 @@ class KatBotDB:
             """,
             (chat_id, chat_type, name or chat_id, ts, status),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def get_chat(self, chat_id: str) -> ChatInfo | None:
         row = self._conn.execute(
@@ -395,7 +446,7 @@ class KatBotDB:
         latest = self.get_latest_seq(chat_id)
         if latest > 0:
             self._advance_cursor_no_commit(chat_id, latest, now)
-        self._conn.commit()
+        self._maybe_commit()
 
     def sync_active_groups(self, active_groups: list[tuple[str, str]]) -> dict[str, int]:
         """根据 OneBot get_group_list 同步当前在群列表：新群建档/激活，已不在的旧群标为 left。"""
@@ -427,7 +478,7 @@ class KatBotDB:
                     self._advance_cursor_no_commit(cid, latest, now)
                 marked_left += 1
 
-        self._conn.commit()
+        self._maybe_commit()
         return {"active": len(active_ids), "marked_left": marked_left}
 
     def list_chats(self, *, include_left: bool = False, limit: int = 30) -> list[ChatInfo]:
@@ -495,7 +546,7 @@ class KatBotDB:
         # 机器人自己发出的消息自动推进已读游标，避免把自己说的话算成未读
         if msg.is_self:
             self._advance_cursor_no_commit(msg.chat_id, msg.seq, msg.created_at)
-        self._conn.commit()
+        self._maybe_commit()
         return msg
 
     def _row_to_message(self, row: sqlite3.Row) -> Message:
@@ -535,7 +586,7 @@ class KatBotDB:
 
     def advance_read_cursor(self, chat_id: str, seq: int) -> None:
         self._advance_cursor_no_commit(chat_id, seq)
-        self._conn.commit()
+        self._maybe_commit()
 
     def get_latest_seq(self, chat_id: str) -> int:
         row = self._conn.execute(
@@ -543,6 +594,26 @@ class KatBotDB:
             (chat_id,),
         ).fetchone()
         return int(row["max_seq"]) if row else 0
+
+    def get_seq_offset_from_latest(self, chat_id: str, offset: int) -> int:
+        """返回指定会话从最新一条往回数第 offset 条消息的 seq（不足则返回该会话最早一条或 1）。"""
+        off = max(0, int(offset))
+        row = self._conn.execute(
+            """
+            SELECT seq FROM messages
+            WHERE chat_id = ?
+            ORDER BY seq DESC
+            LIMIT 1 OFFSET ?
+            """,
+            (chat_id, off),
+        ).fetchone()
+        if row:
+            return int(row["seq"])
+        first = self._conn.execute(
+            "SELECT MIN(seq) AS min_seq FROM messages WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        return int(first["min_seq"]) if first and first["min_seq"] is not None else 1
 
     def count_messages_after(self, chat_id: str, seq: int, exclude_self: bool = False) -> int:
         sql = "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND seq > ?"
@@ -588,8 +659,25 @@ class KatBotDB:
         return [self._row_to_message(r) for r in reversed(rows)]
 
     def get_messages_range(
-        self, chat_id: str, start_seq: int, end_seq: int, limit: int = 200
+        self,
+        chat_id: str,
+        start_seq: int,
+        end_seq: int,
+        limit: int = 200,
+        *,
+        newest: bool = False,
     ) -> list[Message]:
+        if newest:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE chat_id = ? AND seq >= ? AND seq <= ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (chat_id, start_seq, end_seq, limit),
+            ).fetchall()
+            return [self._row_to_message(r) for r in reversed(rows)]
         rows = self._conn.execute(
             """
             SELECT * FROM messages
@@ -692,7 +780,7 @@ class KatBotDB:
             """,
             (chat_id, start_seq, end_seq, impression, time.time()),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def list_skim_cache(self, chat_id: str, limit: int = 20) -> list[dict[str, Any]]:
         """列出指定会话已缓存的中景速览印象（按最新区间倒序）。"""
@@ -842,7 +930,7 @@ class KatBotDB:
             ),
         )
         item.id = int(cur.lastrowid)
-        self._conn.commit()
+        self._maybe_commit()
         return item
 
     def update_memory(
@@ -882,7 +970,7 @@ class KatBotDB:
                 memory_id,
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def list_active_memory_embeddings(
         self, *, limit: int = 2000
@@ -916,7 +1004,7 @@ class KatBotDB:
             """,
             [now, *memory_ids],
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def list_active_memories(
         self,
@@ -933,6 +1021,37 @@ class KatBotDB:
             (now, limit),
         ).fetchall()
         return [self._row_to_memory(r) for r in rows]
+
+    def list_oldest_active_memories(
+        self,
+        *,
+        limit: int = 500,
+    ) -> list[MemoryItem]:
+        """按最久未访问正序返回活跃记忆（供休息期艾宾浩斯衰减维护扫描）。"""
+        now = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY last_accessed_at ASC LIMIT ?
+            """,
+            (now, limit),
+        ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def archive_expired_memories(self, now: float | None = None) -> int:
+        """将已到达 expires_at 的 TTL 活跃记忆批量转入软归档。"""
+        ts = now if now is not None else time.time()
+        cur = self._conn.execute(
+            """
+            UPDATE memories
+            SET status = 'archived'
+            WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (ts,),
+        )
+        self._maybe_commit()
+        return cur.rowcount or 0
 
     def list_memories_with_embeddings(
         self,
@@ -985,7 +1104,7 @@ class KatBotDB:
             ),
         )
         item.id = int(cur.lastrowid)
-        self._conn.commit()
+        self._maybe_commit()
         return item
 
     def list_all_plans(self, limit: int = 500) -> list[PlanItem]:
@@ -1022,19 +1141,19 @@ class KatBotDB:
         self._conn.execute("DELETE FROM memories")
         # 重建 FTS5 索引确保彻底干净
         self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
-        self._conn.commit()
+        self._maybe_commit()
         return cnt
 
     def clear_plans(self) -> int:
         cnt = self.get_table_counts()["plans"]
         self._conn.execute("DELETE FROM plans")
-        self._conn.commit()
+        self._maybe_commit()
         return cnt
 
     def clear_handoff(self) -> int:
         cnt = self.get_table_counts()["handoff"]
         self._conn.execute("DELETE FROM runtime_state WHERE key IN ('handoff', 'last_wake')")
-        self._conn.commit()
+        self._maybe_commit()
         return cnt
 
     def clear_messages_and_chats(self) -> int:
@@ -1043,7 +1162,7 @@ class KatBotDB:
         self._conn.execute("DELETE FROM chat_cursors")
         self._conn.execute("DELETE FROM chats")
         self._conn.execute("DELETE FROM skim_cache")
-        self._conn.commit()
+        self._maybe_commit()
         return cnt
 
     def search_memories_fts(
@@ -1117,7 +1236,7 @@ class KatBotDB:
             """,
             (content, due_at, chat_id, now),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return PlanItem(
             id=int(cur.lastrowid),
             content=content,
@@ -1173,7 +1292,7 @@ class KatBotDB:
 
     def update_plan_status(self, plan_id: int, status: str) -> None:
         self._conn.execute("UPDATE plans SET status = ? WHERE id = ?", (status, plan_id))
-        self._conn.commit()
+        self._maybe_commit()
 
     # ------------------------------------------------------------------
     # 运行时状态（Handoff 交接、节律状态持久化）
@@ -1196,7 +1315,7 @@ class KatBotDB:
             """,
             (key, json.dumps(value, ensure_ascii=False), time.time()),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def load_handoff(self) -> HandoffState:
         raw = self.get_state("handoff")
@@ -1368,7 +1487,7 @@ class KatBotDB:
                 profile.updated_at,
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return profile
 
     def find_user_profile(self, name_or_id: str) -> UserProfile | None:
@@ -1412,7 +1531,7 @@ class KatBotDB:
     def clear_user_profiles(self) -> int:
         cnt = self.get_table_counts()["user_profiles"]
         self._conn.execute("DELETE FROM user_profiles")
-        self._conn.commit()
+        self._maybe_commit()
         return cnt
 
     def count_user_normal_messages_since(self, user_id: str, since_ts: float) -> int:
@@ -1425,6 +1544,18 @@ class KatBotDB:
             (str(user_id), since_ts),
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def count_normal_messages_since_grouped(self, since_ts: float) -> dict[str, int]:
+        """一次聚合统计所有用户在指定时间之后发出的非 @ 正常聊天条数（消除 /api/users N+1 查询）。"""
+        rows = self._conn.execute(
+            """
+            SELECT sender_id, COUNT(*) AS cnt FROM messages
+            WHERE is_self = 0 AND is_at_bot = 0 AND created_at >= ?
+            GROUP BY sender_id
+            """,
+            (since_ts,),
+        ).fetchall()
+        return {str(r["sender_id"]): int(r["cnt"]) for r in rows}
 
     # ------------------------------------------------------------------
     # Token 消耗账本、开发者投喂与预期性价比 ROI 统计
@@ -1462,7 +1593,7 @@ class KatBotDB:
                 float(effective_tokens),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def sum_effective_tokens_since(self, since_ts: float) -> float:
         row = self._conn.execute(
@@ -1622,7 +1753,7 @@ class KatBotDB:
 
     def prune_old_token_usage(self, older_than_ts: float) -> int:
         cur = self._conn.execute("DELETE FROM token_usage WHERE ts < ?", (older_than_ts,))
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount or 0
 
     def add_token_feed(
@@ -1643,7 +1774,7 @@ class KatBotDB:
             """,
             (day_key, int(amount), float(mood_bonus), note.strip(), source, ts),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return {
             "id": int(cur.lastrowid),
             "day_key": day_key,
@@ -1703,7 +1834,7 @@ class KatBotDB:
             f"UPDATE token_feeds SET consumed_at = ? WHERE id IN ({placeholders})",
             [ts, *feed_ids],
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def list_recent_feeds(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -1769,7 +1900,7 @@ class KatBotDB:
                 float(stat["updated_at"]),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def list_roi_stats(self, prefix: str = "", limit: int = 200) -> list[dict[str, Any]]:
         if prefix:
@@ -1798,21 +1929,21 @@ class KatBotDB:
 
     def delete_state(self, key: str) -> None:
         self._conn.execute("DELETE FROM runtime_state WHERE key = ?", (key,))
-        self._conn.commit()
+        self._maybe_commit()
 
     def clear_roi_stats(self) -> int:
         cur = self._conn.execute("DELETE FROM roi_stats")
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount or 0
 
     def clear_token_feeds(self) -> int:
         cur = self._conn.execute("DELETE FROM token_feeds")
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount or 0
 
     def clear_token_usage(self) -> int:
         cur = self._conn.execute("DELETE FROM token_usage")
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount or 0
 
     def list_token_usage_rows(self, *, since_ts: float = 0.0, limit: int = 20000) -> list[dict[str, Any]]:
@@ -1858,4 +1989,4 @@ class KatBotDB:
                 float(rec.get("created_at") or time.time()),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()

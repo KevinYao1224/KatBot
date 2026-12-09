@@ -224,7 +224,9 @@ def register_chat_tools(
         earlier_end = 0
         earlier_unread_cnt = 0
         if prev_cursor < top_seq - 1:
-            skipped = db.get_messages_range(chat_id, prev_cursor + 1, top_seq - 1, limit=500)
+            skipped = db.get_messages_range(
+                chat_id, prev_cursor + 1, top_seq - 1, limit=500, newest=True
+            )
             skipped_non_self = [m for m in skipped if not m.is_self]
             earlier_unread_cnt = len(skipped_non_self)
             if skipped:
@@ -342,7 +344,7 @@ def register_chat_tools(
             if vp.earlier_unread_start_seq <= 0 or vp.earlier_unread_end_seq < vp.earlier_unread_start_seq:
                 return "前面已经没有跳过的积压未读消息了。"
             msgs = db.get_messages_range(
-                chat_id, vp.earlier_unread_start_seq, vp.earlier_unread_end_seq, limit=200
+                chat_id, vp.earlier_unread_start_seq, vp.earlier_unread_end_seq, limit=200, newest=True
             )
             # 裁剪掉超出远景界的部分，只保留中景以内
             msgs = [m for m in msgs if (now - m.created_at) <= eff_mid_age]
@@ -386,8 +388,7 @@ def register_chat_tools(
             chat_id, ctx, now
         )
         min_ts = now - eff_mid_age
-        latest_seq = db.get_latest_seq(chat_id)
-        min_seq = max(1, latest_seq - eff_mid_msgs)
+        min_seq = db.get_seq_offset_from_latest(chat_id, eff_mid_msgs)
         hits = db.search_recent_messages(chat_id, keyword, min_seq=min_seq, min_ts=min_ts, limit=8)
         if not hits:
             return f"最近这阵子的聊天里没翻到关于 '{keyword}' 的消息，更早的也翻不到了。"

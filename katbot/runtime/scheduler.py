@@ -55,10 +55,18 @@ class CognitiveScheduler:
         self._session_active = False
         self._last_at_wake_at: float = 0.0
         self._last_tick_at: float = time.time()
+        # per-plan 提醒退避记录：{plan_id: (last_reminded_ts, remind_count)}
+        self._plan_reminded: dict[int, tuple[float, int]] = {}
 
     @property
     def is_session_active(self) -> bool:
         return self._session_active
+
+    def is_at_in_cooldown(self, now: float | None = None) -> bool:
+        """只读检查普通 @ / 私聊强唤醒当前是否处于动态冷却期内。"""
+        ts = now if now is not None else time.time()
+        at_cooldown = self._state.compute_at_cooldown(ts)
+        return (ts - self._last_at_wake_at) < at_cooldown
 
     async def start(self) -> None:
         if self._running:
@@ -80,18 +88,21 @@ class CognitiveScheduler:
     def submit_signal(self, signal: WakeSignal) -> bool:
         """向调度器提交唤醒信号（可在任意异步回调中非阻塞调用），返回 True 表示被接受处理。"""
         if signal.reason == WakeReason.AT_BOT:
-            now = time.time()
-            if self._state.should_ignore_at_during_sleep(now):
-                logger.info("深夜休眠期，忽略普通群友 @ 强唤醒（已留存未读池）")
-                return False
-            at_cooldown = self._state.compute_at_cooldown(now)
-            if (now - self._last_at_wake_at) < at_cooldown:
-                logger.info(
-                    "@ 强唤醒处于冷却期（动态 %.0fs），已降级留存未读池",
-                    at_cooldown,
-                )
-                return False
-            self._last_at_wake_at = now
+            sender_id = str((signal.meta or {}).get("sender_id") or "")
+            is_admin = bool(sender_id and self._cfg.bot.is_admin(sender_id))
+            if not is_admin:
+                now = time.time()
+                if self._state.should_ignore_at_during_sleep(now):
+                    logger.info("深夜休眠期，忽略普通群友 @ 强唤醒（已留存未读池）")
+                    return False
+                at_cooldown = self._state.compute_at_cooldown(now)
+                if (now - self._last_at_wake_at) < at_cooldown:
+                    logger.info(
+                        "@ 强唤醒处于冷却期（动态 %.0fs），已降级留存未读池",
+                        at_cooldown,
+                    )
+                    return False
+                self._last_at_wake_at = now
 
         if self._session_active:
             notice = signal.summary or f"收到来自 {signal.chat_id or '外部'} 的新动态 ({signal.reason.value})"
@@ -130,26 +141,56 @@ class CognitiveScheduler:
             except Exception:
                 logger.exception("休息期扩展维护钩子执行失败")
 
-        # 2. 检查 BotState 计划栈是否有到点小计划（电量告急时自动延后，避免 0 配额空烧 Token）
-        due_plans = self._state.get_due_plans(now)
-        if due_plans:
-            e_snap = self._state.psyche.energy_engine.evaluate(now)
-            if e_snap.tier == "critical":
-                logger.debug("电量告急(critical, %.0f%%)，延后 %d 条到点计划", e_snap.energy_pct, len(due_plans))
-                return None
-            plan_summary = "、".join(p.content for p in due_plans[:2])
-            return await self.run_session_once(
-                WakeSignal(
-                    reason=WakeReason.PLAN_DUE,
-                    priority=40,
-                    chat_id=due_plans[0].chat_id,
-                    summary=f"计划到点：{plan_summary}",
-                )
-            )
-
-        # 3. 深夜睡眠态下，默认不因普通闲聊心跳唤醒
+        # 2. 深夜睡眠态下，不因到点计划或普通闲聊心跳唤醒
         if self._state.is_sleeping():
             return None
+
+        # 3. 检查 BotState 计划栈是否有到点小计划（指数退避防死循环 + 电量告急延后）
+        due_plans = self._state.get_due_plans(now)
+        if due_plans:
+            due_ids = {p.id for p in due_plans}
+            for pid in list(self._plan_reminded.keys()):
+                if pid not in due_ids:
+                    self._plan_reminded.pop(pid, None)
+
+            backoff_schedule = (1800.0, 7200.0, 21600.0)  # 30m -> 2h -> 6h
+            eligible_plans = []
+            for p in due_plans:
+                prev = self._plan_reminded.get(p.id)
+                if prev is None:
+                    eligible_plans.append(p)
+                    continue
+                last_rem_ts, rem_cnt = prev
+                if rem_cnt >= 3:
+                    if (now - last_rem_ts) >= backoff_schedule[2]:
+                        self._db.update_plan_status(p.id, "expired")
+                        self._plan_reminded.pop(p.id, None)
+                    continue
+                wait_needed = backoff_schedule[min(rem_cnt - 1, len(backoff_schedule) - 1)]
+                if (now - last_rem_ts) >= wait_needed:
+                    eligible_plans.append(p)
+
+            if eligible_plans:
+                e_snap = self._state.psyche.energy_engine.evaluate(now)
+                if e_snap.tier == "critical":
+                    logger.debug(
+                        "电量告急(critical, %.0f%%)，延后 %d 条到点计划",
+                        e_snap.energy_pct,
+                        len(eligible_plans),
+                    )
+                    return None
+                for p in eligible_plans[:2]:
+                    _, prev_cnt = self._plan_reminded.get(p.id, (0.0, 0))
+                    self._plan_reminded[p.id] = (now, prev_cnt + 1)
+                plan_summary = "、".join(p.content for p in eligible_plans[:2])
+                return await self.run_session_once(
+                    WakeSignal(
+                        reason=WakeReason.PLAN_DUE,
+                        priority=40,
+                        chat_id=eligible_plans[0].chat_id,
+                        summary=f"计划到点：{plan_summary}",
+                    )
+                )
 
         # 4. 检查消息蓄水池是否有通过自然防抖的新消息（无未读时在休息期可 0-Token 掷骰决定是否主动冒泡）
         unreads = self._db.get_unread_summaries()

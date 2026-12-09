@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -93,7 +94,6 @@ class AgentSessionRunner:
         ]
 
         # 由 BotState（Token 双池精力 + 补课补偿）统一裁定本轮预算
-        session_tokens_before = self._state.get_today_effective_tokens(started_at)
         budget = self._state.begin_session(signal, started_at)
         ctx.is_admin_wake = signal.reason == WakeReason.ADMIN_MESSAGE
         ctx.session_active_mode = budget.is_active
@@ -113,6 +113,8 @@ class AgentSessionRunner:
         close_reason = "completed"
         focus_chat_id: str | None = None
         next_wake_hint = "rest"
+        turn_eff_tokens = 0.0
+        cancelled = False
 
         try:
             while steps < (ctx.max_steps_override or self._cfg.session.max_steps):
@@ -126,6 +128,12 @@ class AgentSessionRunner:
                 steps += 1
                 visible_tools = self._broker.get_openai_tools(ctx)
                 resp = await self._llm.chat(messages, tools=visible_tools, role="main")
+                if resp.usage:
+                    turn_eff_tokens += self._state.psyche.energy_engine.compute_effective_tokens(
+                        prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
+                        cached_tokens=int(resp.usage.get("cached_tokens") or 0),
+                        completion_tokens=int(resp.usage.get("completion_tokens") or 0),
+                    )
 
                 if resp.reasoning_content:
                     self._trace("cot", f"[CoT] {resp.reasoning_content.strip()}")
@@ -221,13 +229,17 @@ class AgentSessionRunner:
                     break
             else:
                 close_reason = "max_steps_reached"
+        except asyncio.CancelledError:
+            close_reason = "cancelled"
+            cancelled = True
+            raise
         except Exception:
             logger.exception("Agent Session %s 执行异常，将强制保存交接并退出", session_id)
             close_reason = "error"
         finally:
             ended_at = time.time()
-            session_tokens_after = self._state.get_today_effective_tokens(ended_at)
-            session_eff_tokens = max(0.0, session_tokens_after - session_tokens_before)
+            db_eff_tokens = self._state._db.sum_effective_tokens_since(started_at)
+            session_eff_tokens = max(0.0, turn_eff_tokens, db_eff_tokens)
             trigger_uid = str((signal.meta or {}).get("sender_id") or "").strip() or None
             # 1. 经由 BotState 同步落盘：防刷屏 + 心情条 + 预期性价比 ROI + 短期交接 + 上次唤醒行为
             handoff, last_wake = self._state.finish_session(
@@ -246,20 +258,21 @@ class AgentSessionRunner:
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint
 
-            # 2. 异步抛出 SessionClosedEvent（仅附带本轮实际观察到的消息区间，供后台巩固长期记忆与人物印象）
-            self._bus.emit_session_closed(
-                SessionClosedEvent(
-                    session_id=session_id,
-                    started_at=started_at,
-                    ended_at=ended_at,
-                    close_reason=close_reason,
-                    observed_spans=list(ctx.observed_spans),
-                    sent_messages=list(ctx.sent_messages),
-                    short_term_memo=handoff.short_term_memo,
-                    trigger_user_id=trigger_uid,
-                    focus_chat_id=focus_chat_id,
+            # 2. 异步抛出 SessionClosedEvent（取消中断时跳过后台巩固，避免停服残留异步任务）
+            if not cancelled:
+                self._bus.emit_session_closed(
+                    SessionClosedEvent(
+                        session_id=session_id,
+                        started_at=started_at,
+                        ended_at=ended_at,
+                        close_reason=close_reason,
+                        observed_spans=list(ctx.observed_spans),
+                        sent_messages=list(ctx.sent_messages),
+                        short_term_memo=handoff.short_term_memo,
+                        trigger_user_id=trigger_uid,
+                        focus_chat_id=focus_chat_id,
+                    )
                 )
-            )
             self._trace(
                 "session_end",
                 f"=== Session {session_id} 结束 ({close_reason}, steps={steps}, sent={ctx.messages_sent_count}) ===",

@@ -172,6 +172,8 @@ class OneBotReverseWSTransport(BaseTransport):
                     data = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(data, dict):
+                    continue
                 # API 调用回包通过 echo 匹配
                 echo = data.get("echo")
                 if echo and echo in self._pending_echo:
@@ -186,6 +188,10 @@ class OneBotReverseWSTransport(BaseTransport):
         finally:
             if self._ws is websocket:
                 self._ws = None
+                for fut in list(self._pending_echo.values()):
+                    if not fut.done():
+                        fut.set_exception(ConnectionError("OneBot WS 连接已断开"))
+                self._pending_echo.clear()
 
     async def _call_api(
         self, action: str, params: dict[str, Any], timeout: float = 15.0
@@ -263,7 +269,10 @@ class OneBotReverseWSTransport(BaseTransport):
         ts = float(event.get("time") or time.time())
 
         if message_type == "group":
-            group_id = str(event.get("group_id"))
+            raw_gid = event.get("group_id")
+            if raw_gid is None or not str(raw_gid).strip():
+                return
+            group_id = str(raw_gid).strip()
             if self._bot_cfg.allowed_groups and group_id not in self._bot_cfg.allowed_groups:
                 return
             chat_id = f"group:{group_id}"
@@ -342,6 +351,13 @@ class OneBotReverseWSTransport(BaseTransport):
             res = await self._call_api(
                 "send_private_msg",
                 {"user_id": int(raw_id), "message": segments},
+            )
+        status = res.get("status")
+        retcode = res.get("retcode", 0)
+        if status != "ok" or retcode != 0:
+            err_detail = res.get("wording") or res.get("msg") or ""
+            raise RuntimeError(
+                f"OneBot 发送失败 (status={status}, retcode={retcode}): {err_detail}"
             )
         return str((res.get("data") or {}).get("message_id") or "")
 

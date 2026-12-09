@@ -281,7 +281,8 @@ class PromptManager:
         ref_clean = ref.strip()
         ref_path = Path(ref_clean)
         if ref_path.is_absolute():
-            return (ref_path.resolve() if ref_path.is_file() else None), active_chain
+            safe = self._safe_under_base(ref_path)
+            return (safe if safe is not None and safe.is_file() else None), active_chain
 
         # 1. 显式指定目标包前缀
         explicit = self._split_explicit_pack(ref_clean)

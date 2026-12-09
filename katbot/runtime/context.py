@@ -68,13 +68,21 @@ class WakeContextBuilder:
         # 一次性从统一状态模块采集全部状态快照，并消费待展示的开发者投喂特殊事件
         snap = self._state.build_wake_snapshot(signal, now, consume_feeds=True)
 
-        heartbeat_desc = (
-            "休息期例行瞥一眼手机（你可以只看一眼直接潜水，也可以随口回一两句后选 next_mode='rest' 保持休息不进活跃期；"
-            "仅当真遇到想连续对聊的话题时，才通过 enter_active=true 或 next_mode='active'/'active_soon' 主动进入 ACTIVE）"
-            if snap.psyche.rhythm_state.value == "resting"
-            else "活跃期巡检（当前处于 ACTIVE，单轮允许连续发言约 7-8 条并配合 listen_chat 持续连聊；"
-            "这轮聊完可在 close_session 中选 next_mode='rest' 退出活跃期，或选 'active_soon' 歇十几秒再来一轮）"
-        )
+        r_val = snap.psyche.rhythm_state.value
+        if r_val == "active":
+            heartbeat_desc = (
+                "活跃期巡检（当前处于 ACTIVE，单轮允许连续发言约 7-8 条并配合 listen_chat 持续连聊；"
+                "这轮聊完可在 close_session 中选 next_mode='rest' 退出活跃期，或选 'active_soon' 歇十几秒再来一轮）"
+            )
+        elif r_val == "sleeping":
+            heartbeat_desc = (
+                "深夜休眠期迷迷糊糊瞥一眼手机（当前处于 SLEEPING，只看一眼直接潜水或极简回一句后选 next_mode='sleep'/'rest' 继续睡）"
+            )
+        else:
+            heartbeat_desc = (
+                "休息期例行瞥一眼手机（你可以只看一眼直接潜水，也可以随口回一两句后选 next_mode='rest' 保持休息不进活跃期；"
+                "仅当真遇到想连续对聊的话题时，才通过 enter_active=true 或 next_mode='active'/'active_soon' 主动进入 ACTIVE）"
+            )
         reason_map = {
             WakeReason.HEARTBEAT: heartbeat_desc,
             WakeReason.AT_BOT: (

@@ -249,6 +249,42 @@ class BotState:
             roi=roi_ev.roi,
         )
 
+    def evaluate_at_gate_batch(
+        self,
+        profiles: list[UserProfile],
+        now: float | None = None,
+        *,
+        is_private: bool = False,
+    ) -> dict[str, AtGateEvaluation]:
+        """批量评估一组用户的 @ 概率门控（O(1) 数据库查询，专供 WebUI /api/users 消除 N+1）。"""
+        ts = now if now is not None else time.time()
+        e_snap = self.psyche.energy_engine.evaluate(ts)
+        ea_snap = self.psyche.energy_pace.evaluate(ts)
+        normal_counts = self._db.count_normal_messages_since_grouped(ts - 3600.0)
+        roi_rows = {
+            str(r["entity_key"]): r
+            for r in self._db.list_roi_stats(prefix="user:", limit=5000)
+        }
+        priv_mult = float(self._cfg.profiles.private_at_prob_mult) if is_private else 1.0
+        prob_mult = max(0.0, ea_snap.at_willingness_mult * priv_mult)
+        out: dict[str, AtGateEvaluation] = {}
+        for prof in profiles:
+            uid = prof.user_id
+            roi_ev = self.roi.evaluate_from_stat(f"user:{uid}", roi_rows.get(f"user:{uid}"), now=ts)
+            out[uid] = self.people.evaluate_at_gate(
+                uid,
+                ts,
+                energy_factor=e_snap.at_energy_multiplier,
+                roi_factor=roi_ev.at_roi_mult,
+                prob_mult=prob_mult,
+                p_joy=roi_ev.p_joy,
+                expected_cost_tokens=roi_ev.expected_cost_tokens,
+                roi=roi_ev.roi,
+                normal_msgs_60m=normal_counts.get(uid, 0),
+                profile=prof,
+            )
+        return out
+
     def record_at_success(self, user_id: str, now: float | None = None) -> None:
         self.people.record_at_success(user_id, now=now)
 

@@ -80,6 +80,8 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
                 args = raw_args
             else:
                 args = {}
+            if not isinstance(args, dict):
+                args = {}
             parsed_calls.append(
                 ToolCall(
                     id=str(tc.get("id") or f"call_{idx}"),

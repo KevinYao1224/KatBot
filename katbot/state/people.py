@@ -256,14 +256,20 @@ class PeopleStateManager:
         p_joy: float = 0.5,
         expected_cost_tokens: float = 8000.0,
         roi: float = 0.5,
+        normal_msgs_60m: int | None = None,
+        profile: UserProfile | None = None,
     ) -> AtGateEvaluation:
         """计算某用户此刻 @Bot 的接受概率与忽略概率（支持融合全局精力与预期 ROI 性价比因子）。"""
         uid = str(user_id)
         ts = now if now is not None else time.time()
 
         if self.is_exempt_user(uid) or not self._cfg.enabled:
-            prof = self._db.get_user_profile(uid)
-            normal_msgs_60m = self._db.count_user_normal_messages_since(uid, ts - self._WINDOW_60M)
+            prof = profile if profile is not None else self._db.get_user_profile(uid)
+            n_msgs = (
+                int(normal_msgs_60m)
+                if normal_msgs_60m is not None
+                else self._db.count_user_normal_messages_since(uid, ts - self._WINDOW_60M)
+            )
             return AtGateEvaluation(
                 user_id=uid,
                 exempt=True,
@@ -271,7 +277,7 @@ class PeopleStateManager:
                 ignore_prob=0.0,
                 success_60m=0,
                 attempts_15m=0,
-                normal_msgs_60m=normal_msgs_60m,
+                normal_msgs_60m=n_msgs,
                 target_per_hour=999.0,
                 affinity=prof.affinity if prof else 0.0,
                 base_prob=1.0,
@@ -286,14 +292,18 @@ class PeopleStateManager:
                 prob_mult=1.0,
             )
 
-        prof = self._get_or_create(uid)
+        prof = profile if profile is not None else self._get_or_create(uid)
         success_60m = sum(1 for t in prof.at_success_ts if (ts - t) <= self._WINDOW_60M)
         attempts_15m = sum(1 for t in prof.at_attempt_ts if (ts - t) <= self._WINDOW_15M)
-        normal_msgs_60m = self._db.count_user_normal_messages_since(uid, ts - self._WINDOW_60M)
+        n_msgs = (
+            int(normal_msgs_60m)
+            if normal_msgs_60m is not None
+            else self._db.count_user_normal_messages_since(uid, ts - self._WINDOW_60M)
+        )
 
         bonus = min(
             self._cfg.active_talker_bonus_cap,
-            self._cfg.active_talker_log_weight * math.log1p(normal_msgs_60m),
+            self._cfg.active_talker_log_weight * math.log1p(n_msgs),
         )
         target_per_hour = max(0.5, self._cfg.target_at_success_per_hour + bonus)
         rate_factor = 1.0 / (1.0 + (success_60m / target_per_hour) ** 2)
@@ -328,7 +338,7 @@ class PeopleStateManager:
             ignore_prob=round(1.0 - accept_prob, 4),
             success_60m=success_60m,
             attempts_15m=attempts_15m,
-            normal_msgs_60m=normal_msgs_60m,
+            normal_msgs_60m=n_msgs,
             target_per_hour=round(target_per_hour, 2),
             affinity=round(affinity, 3),
             base_prob=round(self._cfg.base_at_accept_prob, 4),

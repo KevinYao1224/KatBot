@@ -26,6 +26,7 @@ _WAKE_REASON_BRIEF = {
     WakeReason.ADMIN_MESSAGE.value: "开发者发来消息",
     WakeReason.SPECIAL_PRIVATE.value: "特别关注私聊",
     WakeReason.PLAN_DUE.value: "计划到点醒来",
+    WakeReason.PROACTIVE_TOPIC.value: "主动挑起话题",
     WakeReason.CUSTOM_HOOK.value: "外部动态唤醒",
 }
 
@@ -34,6 +35,7 @@ _CLOSE_REASON_BRIEF = {
     "max_steps_reached": "步数用尽收尾",
     "max_duration_reached": "超时收尾",
     "no_tool_auto_close": "静默自动收尾",
+    "cancelled": "中断取消收尾",
     "error": "异常兜底收尾",
 }
 

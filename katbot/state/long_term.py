@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -57,7 +58,40 @@ _CONSOLIDATION_SYSTEM_PROMPT = """你是一个负责帮拟人聊天机器人整�
 如果没有任何值得长期记住的内容，返回 {"operations": []}。
 """
 
-_JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def _extract_json(raw_text: str) -> dict[str, Any] | None:
+    """健壮提取 LLM 输出中的 JSON 对象（优先解析 fenced 代码块，再以 raw_decode 扫描首个合法字典）。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+
+    def _scan_text(src: str) -> dict[str, Any] | None:
+        first_dict: dict[str, Any] | None = None
+        pos = 0
+        while True:
+            idx = src.find("{", pos)
+            if idx < 0:
+                break
+            try:
+                obj, end = decoder.raw_decode(src, idx)
+                if isinstance(obj, dict):
+                    if "operations" in obj or "profile_updates" in obj:
+                        return obj
+                    if first_dict is None:
+                        first_dict = obj
+                pos = max(idx + 1, end)
+            except json.JSONDecodeError:
+                pos = idx + 1
+        return first_dict
+
+    for m in _FENCED_JSON_RE.finditer(text):
+        parsed = _scan_text(m.group(1))
+        if parsed is not None:
+            return parsed
+    return _scan_text(text)
 
 
 def _cosine_similarity(vec_a: list[float], vec_b: Any) -> float:
@@ -129,6 +163,7 @@ class LongTermMemoryState:
         # 精力处于 normal/tired 蓄水延迟模式时暂存的待巩固观察区间
         self._deferred_spans: list[ObservedSpan] = []
         self._deferred_memos: list[str] = []
+        self._consolidate_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # 向后兼容委托：短期交接（实际归属 ShortTermStateManager）
@@ -452,104 +487,120 @@ class LongTermMemoryState:
         """订阅 SessionClosedEvent：按当前精力模式决定立即/蓄水/暂缓巩固，返回 {applied, interesting_memories}。"""
         if not self._cfg.enable_background_consolidation:
             return {"applied": 0, "interesting_memories": 0}
-        if not event.observed_spans and not self._deferred_spans:
-            return {"applied": 0, "interesting_memories": 0}
 
-        if consolidation_mode == "paused":
-            return {"applied": 0, "interesting_memories": 0}
-
-        if consolidation_mode == "deferred":
-            if event.observed_spans:
-                self._deferred_spans.extend(event.observed_spans)
-                if event.short_term_memo:
-                    self._deferred_memos.append(event.short_term_memo)
-                self._deferred_spans = self._deferred_spans[-40:]
-                self._deferred_memos = self._deferred_memos[-10:]
-            return {"applied": 0, "interesting_memories": 0}
-
-        combined_spans = [*self._deferred_spans, *event.observed_spans]
-        if not combined_spans:
-            return {"applied": 0, "interesting_memories": 0}
-
-        if consolidation_mode == "batched":
-            est_msgs = sum(max(1, sp.end_seq - sp.start_seq + 1) for sp in combined_spans)
-            if est_msgs < max(1, batch_min_msgs):
-                self._deferred_spans = combined_spans[-40:]
-                if event.short_term_memo:
-                    self._deferred_memos.append(event.short_term_memo)
+        async with self._consolidate_lock:
+            if not event.observed_spans and not self._deferred_spans:
                 return {"applied": 0, "interesting_memories": 0}
 
-        # 正式执行巩固并清空蓄水池
-        self._deferred_spans = []
-        merged_memos = [*self._deferred_memos, *([event.short_term_memo] if event.short_term_memo else [])]
-        self._deferred_memos = []
+            if consolidation_mode == "paused":
+                return {"applied": 0, "interesting_memories": 0}
 
-        merged_spans = self._merge_spans(combined_spans)
-        transcript_blocks: list[str] = []
-        query_seed_parts: list[str] = []
+            if consolidation_mode == "deferred":
+                if event.observed_spans:
+                    self._deferred_spans.extend(event.observed_spans)
+                    if event.short_term_memo:
+                        self._deferred_memos.append(event.short_term_memo)
+                    self._deferred_spans = self._deferred_spans[-50:]
+                    self._deferred_memos = self._deferred_memos[-12:]
+                return {"applied": 0, "interesting_memories": 0}
 
-        for span in merged_spans:
-            msgs = self._db.get_messages_range(span.chat_id, span.start_seq, span.end_seq, limit=60)
-            if not msgs:
-                continue
-            chat_info = self._db.get_chat(span.chat_id)
-            chat_label = chat_info.name if chat_info else span.chat_id
-            lines = [f"=== 会话: {chat_label} ({span.chat_id}, 类型={span.chat_type}) ==="]
-            for m in msgs:
-                if m.is_self:
-                    speaker = f"我({self._bot_cfg.name if self._bot_cfg else 'Kat'})"
-                elif self._people is not None:
-                    label = self._people.format_speaker_label(m.sender_id, m.sender_name)
-                    speaker = f"{label}(id={m.sender_id})"
-                elif self._bot_cfg is not None:
-                    label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
-                    speaker = f"{label}(id={m.sender_id})"
-                else:
-                    speaker = f"{m.sender_name}(id={m.sender_id})"
-                lines.append(f"[{speaker}]: {m.content}")
-                query_seed_parts.append(m.content[:30])
-            transcript_blocks.append("\n".join(lines))
+            combined_spans = [*self._deferred_spans, *event.observed_spans]
+            if not combined_spans:
+                return {"applied": 0, "interesting_memories": 0}
 
-        if not transcript_blocks:
-            return {"applied": 0, "interesting_memories": 0}
+            if consolidation_mode == "batched":
+                est_msgs = sum(max(1, sp.end_seq - sp.start_seq + 1) for sp in combined_spans)
+                if est_msgs < max(1, batch_min_msgs):
+                    self._deferred_spans = combined_spans[-50:]
+                    if event.short_term_memo:
+                        self._deferred_memos.append(event.short_term_memo)
+                        self._deferred_memos = self._deferred_memos[-12:]
+                    return {"applied": 0, "interesting_memories": 0}
 
-        seed_query = " ".join(query_seed_parts)[:200]
-        existing = self._db.search_memories_fts(seed_query, limit=10)
-        existing_block = (
-            "\n".join(
-                f"- id={m.id} [{m.scope_type}:{m.scope_id}/{m.category}] {m.content}"
-                for m, _ in existing
+            merged_memos = [
+                *self._deferred_memos,
+                *([event.short_term_memo] if event.short_term_memo else []),
+            ]
+            merged_spans = self._merge_spans(combined_spans)
+            transcript_blocks: list[str] = []
+            query_seed_parts: list[str] = []
+
+            for span in merged_spans:
+                msgs = self._db.get_messages_range(
+                    span.chat_id, span.start_seq, span.end_seq, limit=60
+                )
+                if not msgs:
+                    continue
+                chat_info = self._db.get_chat(span.chat_id)
+                chat_label = chat_info.name if chat_info else span.chat_id
+                lines = [f"=== 会话: {chat_label} ({span.chat_id}, 类型={span.chat_type}) ==="]
+                for m in msgs:
+                    if m.is_self:
+                        speaker = f"我({self._bot_cfg.name if self._bot_cfg else 'Kat'})"
+                    elif self._people is not None:
+                        label = self._people.format_speaker_label(m.sender_id, m.sender_name)
+                        speaker = f"{label}(id={m.sender_id})"
+                    elif self._bot_cfg is not None:
+                        label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
+                        speaker = f"{label}(id={m.sender_id})"
+                    else:
+                        speaker = f"{m.sender_name}(id={m.sender_id})"
+                    lines.append(f"[{speaker}]: {m.content}")
+                    query_seed_parts.append(m.content[:30])
+                transcript_blocks.append("\n".join(lines))
+
+            if not transcript_blocks:
+                self._deferred_spans = []
+                self._deferred_memos = []
+                return {"applied": 0, "interesting_memories": 0}
+
+            seed_query = " ".join(query_seed_parts)[:200]
+            existing = self._db.search_memories_fts(seed_query, limit=10)
+            existing_block = (
+                "\n".join(
+                    f"- id={m.id} [{m.scope_type}:{m.scope_id}/{m.category}] {m.content}"
+                    for m, _ in existing
+                )
+                if existing
+                else "(暂无相关旧记忆)"
             )
-            if existing
-            else "(暂无相关旧记忆)"
-        )
 
-        memo_text = " | ".join(m for m in merged_memos if m) or "(无)"
-        user_prompt = (
-            f"【本轮交接备忘】\n{memo_text}\n\n"
-            f"【相关已有记忆】\n{existing_block}\n\n"
-            f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
-        )
-
-        system_prompt = (
-            self._prompts.render("memory_consolidate")
-            if self._prompts is not None
-            else _CONSOLIDATION_SYSTEM_PROMPT
-        )
-        try:
-            resp = await self._llm.chat(
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                role="memory",
-                temperature=0.2,
-                max_tokens=800,
+            memo_text = " | ".join(m for m in merged_memos if m) or "(无)"
+            user_prompt = (
+                f"【本轮交接备忘】\n{memo_text}\n\n"
+                f"【相关已有记忆】\n{existing_block}\n\n"
+                f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
             )
-            return await self._apply_consolidation_ops(resp.content)
-        except Exception:
-            logger.exception("后台记忆巩固调用失败（已忽略，不影响主运行）")
-            return {"applied": 0, "interesting_memories": 0}
+
+            system_prompt = (
+                self._prompts.render("memory_consolidate")
+                if self._prompts is not None
+                else _CONSOLIDATION_SYSTEM_PROMPT
+            )
+            try:
+                resp = await self._llm.chat(
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    role="memory",
+                    temperature=0.2,
+                    max_tokens=800,
+                )
+            except Exception:
+                # 仅在 llm.chat 成功后清空蓄水池；失败时保留待巩固区间（上限 50 段）供下次重试
+                self._deferred_spans = combined_spans[-50:]
+                self._deferred_memos = merged_memos[-12:]
+                logger.exception("后台记忆巩固调用失败（已保留待巩固区间，不影响主运行）")
+                return {"applied": 0, "interesting_memories": 0}
+
+            self._deferred_spans = []
+            self._deferred_memos = []
+            try:
+                return await self._apply_consolidation_ops(resp.content)
+            except Exception:
+                logger.exception("后台记忆巩固应用结果异常（已忽略，不影响主运行）")
+                return {"applied": 0, "interesting_memories": 0}
 
     def _merge_spans(self, spans: list[ObservedSpan]) -> list[ObservedSpan]:
         by_chat: dict[str, list[ObservedSpan]] = {}
@@ -581,60 +632,62 @@ class LongTermMemoryState:
         return merged
 
     async def _apply_consolidation_ops(self, raw_text: str) -> dict[str, int]:
-        match = _JSON_BLOCK_RE.search(raw_text or "")
-        if not match:
-            return {"applied": 0, "interesting_memories": 0}
-        try:
-            data = json.loads(match.group(0))
-        except json.JSONDecodeError:
+        data = _extract_json(raw_text)
+        if not isinstance(data, dict):
             return {"applied": 0, "interesting_memories": 0}
 
         ops = data.get("operations") or []
+        if not isinstance(ops, list):
+            ops = []
         applied = 0
         interesting = 0
         for op in ops:
             if not isinstance(op, dict):
                 continue
-            action = str(op.get("action") or "").upper()
-            if action == "ADD":
-                content = str(op.get("content") or "").strip()
-                if not content:
-                    continue
-                cat = str(op.get("category") or "fact")
-                imp = float(op.get("importance") or 0.55)
-                await self.anote_impression(
-                    content=content,
-                    scope_type=str(op.get("scope_type") or "self"),
-                    scope_id=str(op.get("scope_id") or "global"),
-                    category=cat,
-                    keywords=str(op.get("keywords") or ""),
-                    importance=imp,
-                    confidence=float(op.get("confidence") or 0.75),
-                    ttl_days=float(op["ttl_days"]) if op.get("ttl_days") else None,
-                )
-                applied += 1
-                if imp >= 0.7 or cat in ("meme", "preference", "relation"):
-                    interesting += 1
-            elif action == "UPDATE" and op.get("target_id"):
-                new_content = str(op.get("content") or "").strip() or None
-                new_keywords = str(op.get("keywords") or "") or None
-                new_vec = None
-                if new_content or new_keywords:
-                    new_vec = await self._safe_embed_one(
-                        f"{new_content or ''} {new_keywords or ''}".strip()
+            try:
+                action = str(op.get("action") or "").upper()
+                if action == "ADD":
+                    content = str(op.get("content") or "").strip()
+                    if not content:
+                        continue
+                    cat = str(op.get("category") or "fact")
+                    imp = float(op.get("importance") or 0.55)
+                    await self.anote_impression(
+                        content=content,
+                        scope_type=str(op.get("scope_type") or "self"),
+                        scope_id=str(op.get("scope_id") or "global"),
+                        category=cat,
+                        keywords=str(op.get("keywords") or ""),
+                        importance=imp,
+                        confidence=float(op.get("confidence") or 0.75),
+                        ttl_days=float(op["ttl_days"]) if op.get("ttl_days") else None,
                     )
-                self._db.update_memory(
-                    int(op["target_id"]),
-                    content=new_content,
-                    keywords=new_keywords,
-                    importance=float(op["importance"]) if op.get("importance") is not None else None,
-                    confidence=float(op["confidence"]) if op.get("confidence") is not None else None,
-                    embedding=new_vec,
-                )
-                applied += 1
-            elif action == "INVALIDATE" and op.get("target_id"):
-                self._db.update_memory(int(op["target_id"]), status="invalidated")
-                applied += 1
+                    applied += 1
+                    if imp >= 0.7 or cat in ("meme", "preference", "relation"):
+                        interesting += 1
+                elif action == "UPDATE" and op.get("target_id") is not None:
+                    target_id = int(op["target_id"])
+                    new_content = str(op.get("content") or "").strip() or None
+                    new_keywords = str(op.get("keywords") or "") or None
+                    new_vec = None
+                    if new_content or new_keywords:
+                        new_vec = await self._safe_embed_one(
+                            f"{new_content or ''} {new_keywords or ''}".strip()
+                        )
+                    self._db.update_memory(
+                        target_id,
+                        content=new_content,
+                        keywords=new_keywords,
+                        importance=float(op["importance"]) if op.get("importance") is not None else None,
+                        confidence=float(op["confidence"]) if op.get("confidence") is not None else None,
+                        embedding=new_vec,
+                    )
+                    applied += 1
+                elif action == "INVALIDATE" and op.get("target_id") is not None:
+                    self._db.update_memory(int(op["target_id"]), status="invalidated")
+                    applied += 1
+            except Exception as exc:
+                logger.warning("跳过格式异常的后台记忆操作 %r: %s", op, exc)
 
         if applied:
             logger.info("后台记忆巩固完成，已应用 %d 条记忆更新", applied)
@@ -645,35 +698,40 @@ class LongTermMemoryState:
             for pu in prof_updates:
                 if not isinstance(pu, dict):
                     continue
-                uid = str(pu.get("user_id") or "").strip()
-                if not uid:
-                    continue
-                updated = self._people.update_impression(
-                    uid,
-                    impression=str(pu["impression"]).strip() if pu.get("impression") else None,
-                    familiarity=str(pu["familiarity"]).strip() if pu.get("familiarity") else None,
-                    affinity_delta=(
-                        float(pu["affinity_delta"]) if pu.get("affinity_delta") is not None else None
-                    ),
-                    fallback_nickname=str(pu.get("nickname") or uid),
-                )
-                if updated is not None:
-                    prof_applied += 1
+                try:
+                    uid = str(pu.get("user_id") or "").strip()
+                    if not uid:
+                        continue
+                    updated = self._people.update_impression(
+                        uid,
+                        impression=str(pu["impression"]).strip() if pu.get("impression") else None,
+                        familiarity=str(pu["familiarity"]).strip() if pu.get("familiarity") else None,
+                        affinity_delta=(
+                            float(pu["affinity_delta"])
+                            if pu.get("affinity_delta") is not None
+                            else None
+                        ),
+                        fallback_nickname=str(pu.get("nickname") or uid),
+                    )
+                    if updated is not None:
+                        prof_applied += 1
+                except Exception as exc:
+                    logger.warning("跳过格式异常的人物档案更新 %r: %s", pu, exc)
         if prof_applied:
             logger.info("后台巩固顺带更新了 %d 位群成员印象档案", prof_applied)
         return {"applied": applied + prof_applied, "interesting_memories": interesting}
 
     def run_decay_maintenance(self) -> int:
-        """休息期周期维护：将衰减到阈值以下或已过期的低价值记忆转入软归档。"""
+        """休息期周期维护：批量归档 TTL 过期记忆，并按最久未访问正序将衰减到阈值以下的记忆转入软归档。"""
         now = time.time()
-        archived = 0
-        for item in self._db.list_active_memories(limit=500):
+        archived = self._db.archive_expired_memories(now)
+        for item in self._db.list_oldest_active_memories(limit=500):
             score = self.compute_retention(item, now)
             if score < self._cfg.archive_score_threshold:
                 self._db.update_memory(item.id, status="archived")
                 archived += 1
         if archived:
-            logger.info("休息期记忆维护：已软归档 %d 条淡忘记忆", archived)
+            logger.info("休息期记忆维护：已软归档 %d 条淡忘/过期记忆", archived)
         return archived
 
 

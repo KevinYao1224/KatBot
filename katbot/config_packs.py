@@ -366,6 +366,10 @@ def apply_sanitized_payload_to_config(
                 src_name = r_in["source"]
                 if not known_sources or src_name in known_sources:
                     target.source = src_name
+                    if src_name in known_sources:
+                        # 切换到 models.toml 已有源时清空内联 api_base/api_key，防止旧内联值遮蔽新源
+                        target.api_base = ""
+                        target.api_key = ""
                 else:
                     notices.append(
                         f"模型角色 {role} 指定的 source='{src_name}' 在本机 models.toml 中不存在，已保留本机源 '{target.source}'"
@@ -388,6 +392,9 @@ def apply_sanitized_payload_to_config(
                 src_name = emb_in["source"]
                 if not known_sources or src_name in known_sources:
                     emb.source = src_name
+                    if src_name in known_sources:
+                        emb.api_base = ""
+                        emb.api_key = ""
                 else:
                     notices.append(
                         f"Embedding 指定的 source='{src_name}' 在本机 models.toml 中不存在，已保留 '{emb.source}'"
@@ -420,8 +427,38 @@ def apply_sanitized_payload_to_config(
                 coerced = max(2, min(60, int(coerced)))
             elif sec == "session" and f in ("max_messages_sent", "active_max_messages_sent"):
                 coerced = max(1, min(30, int(coerced)))
+            elif sec == "session" and f in ("max_duration_sec", "active_max_duration_sec"):
+                coerced = max(10.0, min(1800.0, float(coerced)))
+            elif sec == "session" and f in ("default_listen_wait_sec", "max_listen_wait_sec"):
+                coerced = max(3.0, min(300.0, float(coerced)))
+            elif sec == "session" and f == "listen_debounce_sec":
+                coerced = max(0.0, min(15.0, float(coerced)))
+            elif sec == "session" and f == "stale_check_threshold":
+                coerced = max(1, min(100, int(coerced)))
             elif sec == "session" and f == "soft_limit_ratio":
                 coerced = max(0.3, min(0.95, float(coerced)))
+            elif sec == "horizon" and f in ("handoff_tail_count", "open_chat_latest_count", "scroll_page_size"):
+                coerced = max(1, min(50, int(coerced)))
+            elif sec == "horizon" and f == "near_max_messages":
+                coerced = max(5, min(2000, int(coerced)))
+            elif sec == "horizon" and f == "mid_max_messages":
+                coerced = max(10, min(5000, int(coerced)))
+            elif sec == "horizon" and f == "near_max_age_sec":
+                coerced = max(60, min(30 * 86400, int(coerced)))
+            elif sec == "horizon" and f == "mid_max_age_sec":
+                coerced = max(300, min(365 * 86400, int(coerced)))
+            elif sec == "horizon" and f == "dynamic_unread_near_ratio":
+                coerced = max(0.0, min(5.0, float(coerced)))
+            elif sec == "horizon" and f.endswith("_mult"):
+                coerced = max(1.0, min(20.0, float(coerced)))
+            elif sec == "memory" and f == "serendipity_count":
+                coerced = max(0, min(10, int(coerced)))
+            elif sec == "memory" and f == "recall_default_top_k":
+                coerced = max(1, min(30, int(coerced)))
+            elif sec == "memory" and f == "default_half_life_days":
+                coerced = max(1.0, min(3650.0, float(coerced)))
+            elif sec == "memory" and f == "archive_score_threshold":
+                coerced = max(0.0, min(1.0, float(coerced)))
             elif sec == "profiles" and f.endswith("_prob"):
                 coerced = max(0.0, min(1.0, float(coerced)))
             elif sec == "profiles" and f == "private_at_prob_mult":

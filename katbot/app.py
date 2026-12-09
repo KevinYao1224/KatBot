@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from typing import Any
 
 from .bus import AsyncEventBus
 from .capabilities.base import Capability
@@ -262,6 +264,22 @@ class KatBotApp:
                 )
             )
         elif saved.chat_type == "private":
+            wall_now = time.time()
+            if self.state.should_ignore_at_during_sleep(wall_now):
+                logger.info(
+                    "深夜休眠期，暂缓普通私聊强唤醒（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                    speaker_label,
+                    saved.sender_id,
+                )
+                return
+            if self.scheduler.is_at_in_cooldown(wall_now):
+                logger.info(
+                    "普通私聊强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                    speaker_label,
+                    saved.sender_id,
+                )
+                return
+
             accepted, ev = self.state.roll_at_acceptance(
                 saved.sender_id, now=saved.created_at, is_private=True
             )
@@ -318,6 +336,22 @@ class KatBotApp:
                 if submitted:
                     self.state.record_at_success(saved.sender_id, now=saved.created_at)
                     self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
+                return
+
+            wall_now = time.time()
+            if self.state.should_ignore_at_during_sleep(wall_now):
+                logger.info(
+                    "深夜休眠期，忽略普通群友 @ 强唤醒（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                    speaker_label,
+                    saved.sender_id,
+                )
+                return
+            if self.scheduler.is_at_in_cooldown(wall_now):
+                logger.info(
+                    "普通群友 @ 强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                    speaker_label,
+                    saved.sender_id,
+                )
                 return
 
             accepted, ev = self.state.roll_at_acceptance(

@@ -388,12 +388,20 @@ class MoodTracker:
         return max(0.0, min(100.0, decayed))
 
     def _evolve_ema(self, prev_ema: float, prev_score: float, cur_score: float, dt_hours: float) -> float:
+        _ = cur_score
         tau = max(2.0, float(self._cfg.mood_ema_hours))
         if dt_hours <= 0.0:
             return prev_ema
         alpha = 1.0 - math.exp(-dt_hours / tau)
-        # 区间平均心情近似（中点法）
-        avg_score = 0.5 * (prev_score + cur_score)
+        # 指数回归轨迹 s(t) = baseline + (prev - baseline) * exp(-k*t) 在 [0, dt] 上的精确解析均值
+        baseline = float(self._cfg.mood_baseline)
+        half_life = max(0.5, float(self._cfg.mood_half_life_hours))
+        k = math.log(2.0) / half_life
+        k_dt = k * dt_hours
+        if k_dt < 1e-6:
+            avg_score = prev_score
+        else:
+            avg_score = baseline + (prev_score - baseline) * (1.0 - math.exp(-k_dt)) / k_dt
         return max(0.0, min(100.0, prev_ema * (1.0 - alpha) + avg_score * alpha))
 
     def _adapt_coefficients(
@@ -471,9 +479,14 @@ class MoodTracker:
         """定期采样推进长期心情均值并按死区规则微调自适应系数（死区内零梯度）。"""
         ts = now if now is not None else time.time()
         cur = self.evaluate(ts)
-        raw = self._db.get_state(self._STATE_KEY) or {}
-        prev_ts = float(raw.get("updated_at", ts))
-        dt_hours = max(0.0, (ts - prev_ts) / 3600.0)
+        raw = self._db.get_state(self._STATE_KEY)
+        if raw is not None:
+            prev_ts = float(raw.get("updated_at", ts))
+            dt_hours = max(0.0, (ts - prev_ts) / 3600.0)
+            if dt_hours <= 1e-6:
+                return cur
+        else:
+            dt_hours = 0.0
         step_scale = max(0.25, min(2.0, dt_hours / 1.0)) if dt_hours > 0 else 0.5
         pos_gain, neg_gain, delta_bias = self._adapt_coefficients(
             long_ema=cur.long_ema,
@@ -674,9 +687,12 @@ class EnergyPaceController:
 
         tau = max(2.0, float(self._cfg.energy_ema_hours))
         dt_hours = max(0.0, (ts - cur.updated_at) / 3600.0)
-        # 结合时间步进与最小事件权重，确保既平滑又能在连续 Session 耗尽时及时感知
+        # 结合时间步进与轻量事件权重：极短间隔下避免固定高 alpha 放大噪声，正常间隔保持敏捷感知
         time_alpha = 1.0 - math.exp(-dt_hours / tau) if dt_hours > 0 else 0.0
-        alpha = max(time_alpha, 1.0 / max(10.0, tau * 0.6))
+        if dt_hours < 0.25:
+            alpha = max(time_alpha, min(0.03, dt_hours / max(1.0, tau * 0.5) + 0.005))
+        else:
+            alpha = max(time_alpha, 1.0 / max(10.0, tau * 0.6))
         new_ema = max(0.0, min(1.0, cur.energy_ema * (1.0 - alpha) + obs * alpha))
 
         tick_m = cur.tick_pace_mult
@@ -685,7 +701,8 @@ class EnergyPaceController:
 
         lo = min(self._cfg.energy_deadband_low, self._cfg.energy_deadband_high)
         hi = max(self._cfg.energy_deadband_low, self._cfg.energy_deadband_high)
-        lr = max(0.0, float(self._cfg.energy_adapt_rate))
+        step_scale = max(0.05, min(2.0, dt_hours / 1.0))
+        lr = max(0.0, float(self._cfg.energy_adapt_rate)) * step_scale
 
         if new_ema < lo and lr > 0.0:
             err = min(1.0, (lo - new_ema) / max(0.05, lo))
@@ -747,6 +764,7 @@ class _ReservoirState:
     day_rem: float
     hour_rem: float
     updated_at: float
+    monthly_budget: int = 0
 
 
 class TokenEnergyEngine:
@@ -813,6 +831,7 @@ class TokenEnergyEngine:
             day_rem=day_rem,
             hour_rem=hour_rem,
             updated_at=ts,
+            monthly_budget=b_m,
         )
 
     def _load_reservoir(self, ts: float, *, persist_cold_start: bool = True) -> tuple[_ReservoirState, bool]:
@@ -824,9 +843,15 @@ class TokenEnergyEngine:
                 st = self._hydrate_reservoir(last_usage_ts)
                 if persist_cold_start:
                     self._save_reservoir(st)
-                    return st, True
+                # 无论是否落盘，冷启动水合已汇总当前 token_feeds，返回 existed=False 避免 apply_feed 重复叠加
                 return st, False
             return self._hydrate_reservoir(ts), False
+        raw_upd = float(raw.get("updated_at", ts))
+        if raw_upd <= 0.0 or raw_upd > ts + 3600.0:
+            st = self._hydrate_reservoir(ts)
+            if persist_cold_start:
+                self._save_reservoir(st)
+            return st, False
         return (
             _ReservoirState(
                 month_key=str(raw.get("month_key") or local_month_bounds(ts)[0]),
@@ -834,7 +859,8 @@ class TokenEnergyEngine:
                 week_rem=max(0.0, float(raw.get("week_rem", 0.0))),
                 day_rem=max(0.0, float(raw.get("day_rem", 0.0))),
                 hour_rem=max(0.0, float(raw.get("hour_rem", 0.0))),
-                updated_at=float(raw.get("updated_at", ts)),
+                updated_at=raw_upd,
+                monthly_budget=max(0, int(raw.get("monthly_budget") or 0)),
             ),
             True,
         )
@@ -849,6 +875,7 @@ class TokenEnergyEngine:
                 "day_rem": round(st.day_rem, 2),
                 "hour_rem": round(st.hour_rem, 2),
                 "updated_at": st.updated_at,
+                "monthly_budget": int(st.monthly_budget),
             },
         )
 
@@ -907,15 +934,56 @@ class TokenEnergyEngine:
         cur_t = st.updated_at
         m_key = st.month_key
         m_rem = max(0.0, st.month_rem)
+        target_m_key, target_m_start, _, _ = local_month_bounds(target_ts)
+
+        # 热修改 monthly_effective_budget 时，在同一自然月内平移 month_rem 余额
+        if st.monthly_budget > 0 and st.monthly_budget != b_m and m_key == target_m_key:
+            fed_cur_m = self._db.sum_month_token_feeds(m_key)
+            m_rem = max(0.0, min(float(b_m + fed_cur_m), m_rem + float(b_m - st.monthly_budget)))
+
         w_rem = min(m_rem, max(0.0, st.week_rem))
         d_rem = min(w_rem, max(0.0, st.day_rem))
         h_rem = min(d_rem, max(0.0, st.hour_rem))
 
         if target_ts > cur_t:
-            total_dt = target_ts - cur_t
-            step_size = 60.0 if total_dt <= 86400.0 else 300.0
+            # 跨月快进：若 target_ts 落在更晚的自然月，解析直跳目标月初，避免多月/多年逐分钟循环卡死
+            if target_m_key > m_key:
+                total_gap = target_ts - cur_t
+                gap_to_m_start = max(0.0, target_m_start - cur_t)
+                if total_gap >= 7.0 * 86400.0 or gap_to_m_start > 86400.0:
+                    m_key = target_m_key
+                    fed_new_m = self._db.sum_month_token_feeds(m_key)
+                    m_rem = float(b_m + fed_new_m)
+                    if total_gap >= 7.0 * 86400.0:
+                        w_rem = min(float(b_w_eff), m_rem)
+                        d_rem = min(float(b_d_eff), w_rem)
+                        h_rem = min(float(b_h), d_rem)
+                    cur_t = max(cur_t, target_m_start)
+
+            total_dt = max(0.0, target_ts - cur_t)
             while cur_t < target_ts:
-                dt = min(step_size, target_ts - cur_t)
+                rem = target_ts - cur_t
+                if (
+                    m_key == target_m_key
+                    and w_rem >= min(float(b_w_eff), m_rem) - 1e-6
+                    and d_rem >= min(float(b_d_eff), w_rem) - 1e-6
+                    and h_rem >= min(float(b_h), d_rem) - 1e-6
+                ):
+                    cur_t = target_ts
+                    break
+
+                if rem > 7.0 * 86400.0:
+                    step_size = 21600.0
+                elif rem > 86400.0:
+                    step_size = 3600.0
+                elif rem > 21600.0:
+                    step_size = 1800.0
+                elif total_dt <= 7200.0:
+                    step_size = 60.0
+                else:
+                    step_size = 300.0
+
+                dt = min(step_size, rem)
                 next_t = cur_t + dt
                 next_m_key, _, _, _ = local_month_bounds(next_t)
                 if next_m_key != m_key:
@@ -953,6 +1021,7 @@ class TokenEnergyEngine:
             day_rem=min(float(b_d_eff), min(w_rem, d_rem)),
             hour_rem=min(float(b_h), min(d_rem, h_rem)),
             updated_at=max(st.updated_at, target_ts),
+            monthly_budget=b_m,
         )
         r_mw, r_wd, r_dh, rem_days = self._compute_instant_rates(
             ts=evolved.updated_at,
@@ -1046,8 +1115,17 @@ class TokenEnergyEngine:
         st, existed = self._load_reservoir(ts)
         fed_today = self._db.sum_day_token_feeds(local_day_key(ts))
         if not existed:
-            # 刚冷启动时 _hydrate_reservoir 已包含刚刚写入的 token_feeds，直接保存即可
-            self._save_reservoir(st)
+            # 刚冷启动时 _hydrate_reservoir（或跨月演进）已汇总刚刚写入的 token_feeds，直接演进到 ts 保存即可，避免重复叠加
+            evolved, _, _, _, _ = self._evolve_reservoir(
+                st,
+                ts,
+                b_h=b_h,
+                b_d_eff=b_d + fed_today,
+                b_w_eff=b_w + fed_today,
+                b_m=b_m,
+                awake_h=awake_h,
+            )
+            self._save_reservoir(evolved)
             return
         evolved, _, _, _, _ = self._evolve_reservoir(
             st,
