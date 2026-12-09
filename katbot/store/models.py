@@ -125,6 +125,23 @@ class HandoffState:
 
 
 @dataclass(slots=True)
+class LastWakeRecord:
+    """上一次唤醒行为的结构化记录（唤醒原因、耗时、步数、发言数、收尾方式与聚焦会话）。"""
+
+    session_id: str = ""
+    wake_reason: str = ""
+    wake_summary: str = ""
+    close_reason: str = ""
+    steps: int = 0
+    messages_sent: int = 0
+    focus_chat_id: str | None = None
+    focus_chat_name: str = ""
+    next_wake_hint: str = "normal"
+    started_at: float = 0.0
+    ended_at: float = 0.0
+
+
+@dataclass(slots=True)
 class ObservedSpan:
     """记录某次 Session 实际阅读或速览过的消息区间（支撑“所见即所记”原则）。"""
 

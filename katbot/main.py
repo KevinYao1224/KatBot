@@ -11,7 +11,7 @@ import sys
 from .app import KatBotApp
 from .cli_sim import run_cli_simulator
 from .config import load_config
-from .memory.cli import run_memory_cli
+from .state.cli import run_memory_cli
 
 
 def _setup_logging(level: str) -> None:

@@ -84,19 +84,22 @@ model = "BAAI/bge-m3"
 # dimensions = 1024  # 如 API 支持维度裁剪可按需取消注释
 
 [rhythm]
-# 活跃期每 10-18 秒做一次 0-Token 巡检
-active_tick_min_sec = 10.0
-active_tick_max_sec = 18.0
+# 活跃期心跳间隔默认约 30 秒（28-32 秒随机微抖动）
+active_tick_min_sec = 28.0
+active_tick_max_sec = 32.0
+# 活跃连聊一轮结束后，若模型选择“休息十几秒再来一轮”（active_soon）的短间隔
+active_brief_rest_min_sec = 12.0
+active_brief_rest_max_sec = 18.0
 # 非活跃（休息）期最低 4 分钟瞥一眼（240-600 秒随机），主要判断是否变得活跃
 rest_tick_min_sec = 240.0
 rest_tick_max_sec = 600.0
 # 深夜睡眠期极低频巡检（秒）
 sleep_tick_min_sec = 1200.0
 sleep_tick_max_sec = 3000.0
-# 活跃期超过 45 秒无互动即滑回休息期
-active_idle_decay_sec = 45.0
-# 单轮活跃期累计最长 90 秒，到点自动冷却回休息期（防止连环话痨）
-active_max_duration_sec = 90.0
+# 活跃期连续超过 120 秒无互动即滑回休息期
+active_idle_decay_sec = 120.0
+# 单轮活跃期累计最长 420 秒（7 分钟），到点自动冷却回休息期（防止连环话痨）
+active_max_duration_sec = 420.0
 # 非管理员 @Bot 的强唤醒冷却时间（秒，冷却期内普通 @ 降级进未读池，防恶意连环 @）
 at_wake_cooldown_sec = 45.0
 # 深夜睡眠时段忽略普通群友 @ 强唤醒（仅管理员可半夜叫醒）
@@ -152,24 +155,31 @@ handoff_tail_count = 8
 open_chat_latest_count = 8
 # 相对向上翻一屏的条数
 scroll_page_size = 12
-# 近景高清原文边界
-near_max_messages = 60
-near_max_age_sec = 7200
-# 中景速览边界（超过该边界进入远景，直接返回“翻不到，也想不起来”）
-mid_max_messages = 400
-mid_max_age_sec = 259200
+# 近景高清原文基础边界（默认 100 条 / 4 小时；会根据未读数与距上次唤醒时长自动放宽，最高 2.5x 条数 / 3x 时长）
+near_max_messages = 100
+near_max_age_sec = 14400
+# 中景速览基础边界（默认 800 条 / 5 天；动态最高放宽至 2x，超过进入远景“翻不到”）
+mid_max_messages = 800
+mid_max_age_sec = 432000
+dynamic_unread_near_ratio = 1.0
+dynamic_near_max_mult = 2.5
+dynamic_near_age_max_mult = 3.0
+dynamic_mid_max_mult = 2.0
 
 [session]
-# 单次清醒/连续对话周期最长时长（90 秒）与最大步数
+# 非活跃期单次清醒最长时长（90 秒）与最大步数/发言数（允许随口回一两句且不进 ACTIVE）
 max_duration_sec = 90.0
 max_steps = 8
 # 达到预算 80% 时注入温和收尾提示，100% 时强制交接退出
 soft_limit_ratio = 0.8
-# 单次 Session 最多发言条数（严格控制话痨）
 max_messages_sent = 2
+# ACTIVE 活跃连续发言模式预算上限（允许单轮连续发言 7-8 条 + 多次 listen_chat）
+active_max_duration_sec = 180.0
+active_max_steps = 20
+active_max_messages_sent = 8
 # listen_chat 连续对话默认/最大单次等待秒数与连发防抖
-default_listen_wait_sec = 12.0
-max_listen_wait_sec = 20.0
+default_listen_wait_sec = 18.0
+max_listen_wait_sec = 35.0
 listen_debounce_sec = 2.5
 # 思考期间群里突然新刷超过该条数时触发过时提醒
 stale_check_threshold = 12
@@ -180,3 +190,9 @@ serendipity_count = 1
 recall_default_top_k = 6
 default_half_life_days = 14.0
 archive_score_threshold = 0.12
+
+[webui]
+# 独立状态观测 WebUI（默认仅监听 127.0.0.1:3090，可通过 SSH 隧道拉回本地查看）
+enabled = true
+host = "127.0.0.1"
+port = 3090

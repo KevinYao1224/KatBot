@@ -1,0 +1,1226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KatBot 状态观测台</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --bg-elev: #111827;
+      --card: #151e30;
+      --card-hover: #1a253b;
+      --border: #24324a;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #60a5fa;
+      --accent-soft: rgba(96, 165, 250, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 20px;
+      background: rgba(11, 16, 27, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: 0.2px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .b-blue { background: var(--accent-soft); color: var(--accent); border-color: rgba(96,165,250,0.3); }
+    .b-green { background: var(--green-soft); color: var(--green); border-color: rgba(52,211,153,0.3); }
+    .b-amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(251,191,36,0.3); }
+    .b-red { background: var(--red-soft); color: var(--red); border-color: rgba(248,113,113,0.3); }
+    .b-purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(167,139,250,0.3); }
+    .b-muted { background: rgba(139,155,180,0.12); color: var(--muted); border-color: rgba(139,155,180,0.25); }
+    .dot {
+      width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+    }
+    .dot.pulse { animation: pulse 1.8s infinite; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.25); }
+    }
+    .top-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-family: inherit;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: var(--card-hover); border-color: #3a4f73; }
+    .btn-primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #fff;
+      font-weight: 600;
+    }
+    .btn-primary:hover { background: #1d4ed8; }
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12.5px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 20px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-elev);
+      overflow-x: auto;
+    }
+    .tab {
+      padding: 9px 14px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      font-family: inherit;
+    }
+    .tab:hover { color: var(--text); }
+    .tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .container {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 18px 20px 40px;
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .split {
+      display: grid;
+      grid-template-columns: 360px minmax(0, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 1060px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .split { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .grid-4 { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px 16px;
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #f3f7fd;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-value { font-size: 26px; font-weight: 800; margin: 4px 0 6px; font-family: var(--mono); }
+    .kpi-sub { font-size: 12px; color: var(--muted); }
+    .bar-track {
+      height: 10px;
+      background: #0d1422;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 14px;
+    }
+    .kv {
+      background: rgba(11, 16, 27, 0.55);
+      border: 1px solid rgba(36, 50, 74, 0.7);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .kv .k { font-size: 11.5px; color: var(--muted); }
+    .kv .v { font-size: 13.5px; font-weight: 600; font-family: var(--mono); margin-top: 2px; word-break: break-word; }
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+    .tail-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+    .tail-item {
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(11, 16, 27, 0.6);
+      border: 1px solid rgba(36, 50, 74, 0.7);
+      font-size: 13px;
+    }
+    .tail-item.self {
+      border-left: 3px solid var(--accent);
+      background: rgba(96, 165, 250, 0.08);
+    }
+    .tail-item.unread {
+      border-left: 3px solid var(--amber);
+      background: rgba(251, 191, 36, 0.07);
+    }
+    .cursor-divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 8px 0;
+      color: var(--red);
+      font-size: 12px;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+    .cursor-divider::before, .cursor-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: rgba(248, 113, 113, 0.55);
+    }
+    .list-item {
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: rgba(11, 16, 27, 0.48);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+      margin-bottom: 8px;
+    }
+    .list-item:hover { background: var(--card-hover); border-color: #3a4f73; }
+    .list-item.selected {
+      background: rgba(96, 165, 250, 0.12);
+      border-color: var(--accent);
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .search-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    input[type="text"], input[type="number"], select {
+      background: #0d1422;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 13.5px;
+      font-family: inherit;
+      outline: none;
+    }
+    input[type="text"]:focus, select:focus { border-color: var(--accent); }
+    .grow { flex: 1; min-width: 220px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(36, 50, 74, 0.7);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(11, 16, 27, 0.45);
+    }
+    .bipolar-wrap {
+      position: relative;
+      height: 10px;
+      background: #0d1422;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 6px 0;
+    }
+    .bipolar-center {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: rgba(255,255,255,0.28);
+    }
+    .bipolar-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+    }
+    .formula-box {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #0c1322;
+      border: 1px dashed #32476b;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: #cbd8ee;
+      margin-bottom: 10px;
+      overflow-x: auto;
+    }
+    .mem-card {
+      padding: 11px 13px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: rgba(11, 16, 27, 0.52);
+      margin-bottom: 9px;
+    }
+    .trace-line {
+      padding: 6px 10px;
+      border-radius: 7px;
+      margin-bottom: 6px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border: 1px solid rgba(36, 50, 74, 0.65);
+      background: rgba(11, 16, 27, 0.65);
+    }
+    .trace-cot { border-left: 3px solid var(--purple); color: #d8ccff; }
+    .trace-thought { border-left: 3px solid var(--accent); }
+    .trace-tool_call { border-left: 3px solid var(--amber); color: #fde68a; }
+    .trace-tool_result { border-left: 3px solid var(--green); color: #bbf7d0; }
+    .trace-session_start, .trace-session_end {
+      border-left: 3px solid #94a3b8;
+      background: rgba(148, 163, 184, 0.1);
+      font-weight: 700;
+    }
+    .empty {
+      padding: 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .scroll-box { max-height: 68vh; overflow-y: auto; padding-right: 4px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>KatBot 状态观测台</span>
+      <span id="hdr-version" class="badge b-blue">v-</span>
+      <span id="hdr-rhythm" class="badge b-amber"><span class="dot"></span> 加载中</span>
+      <span id="hdr-lock" class="badge b-muted">空闲</span>
+    </div>
+    <div class="top-controls">
+      <span id="hdr-meta" class="muted mono" style="font-size:12px"></span>
+      <label class="toggle-label">
+        <input type="checkbox" id="auto-refresh" checked />
+        每 5s 自动刷新
+      </label>
+      <button class="btn" id="btn-refresh">立即刷新</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="overview">总览 · 身心与短期状态</button>
+    <button class="tab" data-tab="memories">长期记忆 · RAG 搜索</button>
+    <button class="tab" data-tab="users">认识的用户 · @惩罚与好感</button>
+    <button class="tab" data-tab="chats">会话与消息游标</button>
+    <button class="tab" data-tab="traces">实时思维与工具轨迹</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: Overview -->
+    <section class="panel active" id="panel-overview">
+      <div class="grid-4" id="kpi-row"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>拟人身心状态（节律 + 社交电量稳态）</span>
+            <span id="ov-psyche-badge" class="badge b-blue"></span>
+          </div>
+          <div id="ov-psyche-body"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>上一次唤醒行为（LastWakeRecord）</span>
+            <span id="ov-wake-badge" class="badge b-muted"></span>
+          </div>
+          <div id="ov-last-wake"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>短期记忆截断（Handoff 备忘 + 原文尾巴）</span>
+            <span id="ov-mood-badge" class="badge b-purple"></span>
+          </div>
+          <div id="ov-handoff"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>自主计划栈（Plans）</span>
+            <span id="ov-plans-count" class="badge b-blue">0</span>
+          </div>
+          <div id="ov-plans"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>近 2 小时 Session 运行记录</span>
+            <span class="muted" style="font-size:12px">Homeostasis 滑动窗口</span>
+          </div>
+          <div id="ov-recent-sessions"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>运行配置与技能概览（只读脱敏）</span>
+            <span id="ov-pack-badge" class="badge b-muted"></span>
+          </div>
+          <div id="ov-system-meta"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Memories & RAG -->
+    <section class="panel" id="panel-memories">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>RAG 手动检索（与模型 recall_memory 100% 同源，不增加访问计数）</span>
+          <span id="rag-mode-badge" class="badge b-muted">待搜索</span>
+        </div>
+        <div class="search-bar">
+          <input type="text" id="rag-query" class="grow" placeholder="输入关键词、人名或语义线索，例如：喜欢喝什么 / 群梗 / 独立游戏..." />
+          <input type="number" id="rag-topk" value="8" min="1" max="30" style="width:86px" title="Top K" />
+          <button class="btn btn-primary" id="btn-rag-search">RAG 检索</button>
+          <button class="btn" id="btn-rag-clear">清空结果</button>
+        </div>
+        <div id="rag-results"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>长期记忆库浏览</span>
+          <span id="mem-count-badge" class="badge b-blue">0 条</span>
+        </div>
+        <div class="search-bar">
+          <select id="mem-status">
+            <option value="active">活跃 (active)</option>
+            <option value="archived">已归档 (archived)</option>
+            <option value="invalidated">已失效 (invalidated)</option>
+            <option value="all">全部状态</option>
+          </select>
+          <select id="mem-scope">
+            <option value="">全部作用域</option>
+            <option value="user">user (人物)</option>
+            <option value="group">group (群聊)</option>
+            <option value="self">self (自身)</option>
+          </select>
+          <select id="mem-category">
+            <option value="">全部分类</option>
+            <option value="fact">fact</option>
+            <option value="preference">preference</option>
+            <option value="episode">episode</option>
+            <option value="meme">meme</option>
+            <option value="relation">relation</option>
+          </select>
+          <input type="text" id="mem-filter" class="grow" placeholder="前端按正文/关键词快速过滤..." />
+          <button class="btn" id="btn-mem-reload">刷新列表</button>
+        </div>
+        <div id="mem-list" class="scroll-box"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Users -->
+    <section class="panel" id="panel-users">
+      <div class="split">
+        <div class="card">
+          <div class="card-title">
+            <span>认识的用户列表</span>
+            <span id="users-count-badge" class="badge b-blue">0 人</span>
+          </div>
+          <div class="search-bar">
+            <input type="text" id="user-filter" class="grow" placeholder="按固定称呼 / 现名 / QQ号筛选..." />
+          </div>
+          <div id="users-list" class="scroll-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>用户深度指标（好感度 · @触发惩罚拆解 · 相关记忆）</span>
+            <span id="user-detail-badge" class="badge b-muted">请选择用户</span>
+          </div>
+          <div id="user-detail"><div class="empty">点击左侧任意用户查看详细画像、好感修正、实时 @ 概率惩罚拆解与专属长期记忆。</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Chats & Cursors -->
+    <section class="panel" id="panel-chats">
+      <div class="split">
+        <div class="card">
+          <div class="card-title">
+            <span>会话与消息游标（Chats & Cursors）</span>
+            <span id="chats-count-badge" class="badge b-blue">0 个会话</span>
+          </div>
+          <div id="chats-list" class="scroll-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>消息流与游标分界预览</span>
+            <span id="chat-cursor-badge" class="badge b-muted">请选择会话</span>
+          </div>
+          <div id="chat-detail"><div class="empty">点击左侧任意群聊或私聊，查看最近消息流、last_read_seq 已读红线位置及 Skim 速览缓存。</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Traces -->
+    <section class="panel" id="panel-traces">
+      <div class="card">
+        <div class="card-title">
+          <span>实时会话思维链与工具调用轨迹（内存环形缓冲）</span>
+          <div class="row">
+            <select id="trace-filter">
+              <option value="all">全部事件</option>
+              <option value="cot">仅 CoT / 内心</option>
+              <option value="tool">仅工具调用与结果</option>
+              <option value="session">仅 Session 起止</option>
+            </select>
+            <button class="btn" id="btn-trace-reload">刷新轨迹</button>
+          </div>
+        </div>
+        <div id="trace-list" class="scroll-box"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      activeTab: 'overview',
+      overview: null,
+      memories: [],
+      users: [],
+      selectedUserId: null,
+      chats: [],
+      selectedChatId: null,
+      traces: [],
+      timer: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtTime(ts) {
+      if (!ts || ts <= 0) return '-';
+      const d = new Date(ts * 1000);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    function fmtRel(ts, nowSec) {
+      if (!ts || ts <= 0) return '-';
+      const diff = Math.max(0, (nowSec || Date.now() / 1000) - ts);
+      if (diff < 60) return `${Math.floor(diff)}秒前`;
+      if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+      if (diff < 86400) return `${(diff / 3600).toFixed(1)}小时前`;
+      return `${(diff / 86400).toFixed(1)}天前`;
+    }
+
+    function fmtDur(sec) {
+      if (sec == null || isNaN(sec)) return '-';
+      if (sec < 60) return `${sec.toFixed(1)}s`;
+      if (sec < 3600) return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
+      return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+    }
+
+    async function api(url) {
+      const resp = await fetch(url, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return await resp.json();
+    }
+
+    function energyColor(pct) {
+      if (pct >= 65) return 'var(--green)';
+      if (pct >= 35) return 'var(--amber)';
+      return 'var(--red)';
+    }
+
+    function renderOverview(data) {
+      state.overview = data;
+      const now = data.now;
+      const r = data.psyche.rhythm;
+      const h = data.psyche.homeostasis;
+      const counts = data.counts;
+
+      $('hdr-version').textContent = `v${data.meta.version}`;
+      $('hdr-meta').textContent = `${data.meta.bot_name} · 运行 ${fmtDur(data.meta.uptime_sec)} · 更新于 ${fmtTime(now)}`;
+
+      const rBadge = $('hdr-rhythm');
+      if (r.state === 'active') {
+        rBadge.className = 'badge b-green';
+        rBadge.innerHTML = '<span class="dot pulse"></span> ACTIVE 活跃期';
+      } else if (r.state === 'sleeping') {
+        rBadge.className = 'badge b-purple';
+        rBadge.innerHTML = '<span class="dot"></span> SLEEPING 深夜休眠';
+      } else {
+        rBadge.className = 'badge b-amber';
+        rBadge.innerHTML = '<span class="dot"></span> RESTING 休息期';
+      }
+
+      const lBadge = $('hdr-lock');
+      if (data.runtime.session_active) {
+        lBadge.className = 'badge b-blue';
+        lBadge.innerHTML = '<span class="dot pulse"></span> Session 运行中';
+      } else {
+        lBadge.className = 'badge b-muted';
+        lBadge.textContent = '单意识锁空闲';
+      }
+
+      // Top KPIs
+      $('kpi-row').innerHTML = `
+        <div class="card">
+          <div class="kpi-label">精力值 / 社交电量</div>
+          <div class="kpi-value" style="color:${energyColor(h.energy_pct)}">${h.energy_pct}%</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${h.energy_pct}%;background:${energyColor(h.energy_pct)}"></div></div>
+          <div class="kpi-sub">fatigue = <span class="mono">${h.fatigue >= 0 ? '+' : ''}${h.fatigue}</span> · 静默 ${h.quiet_minutes >= 900 ? '刚上线' : h.quiet_minutes + ' min'}</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">近期发言与活跃占比</div>
+          <div class="kpi-value">${h.msgs_15m} <span style="font-size:14px;color:var(--muted)">/ 15m</span></div>
+          <div class="kpi-sub">60m 发言 <span class="mono">${h.msgs_60m}</span> 句 · 30m 活跃占比 <span class="mono">${(h.active_ratio_30m * 100).toFixed(1)}%</span></div>
+          <div class="kpi-sub" style="margin-top:4px">非活跃配额 <span class="mono">${h.effective_max_messages_rest}</span> 句 · 活跃配额 <span class="mono">${h.effective_max_messages_active}</span> 句</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">长期记忆与人物档案</div>
+          <div class="kpi-value">${counts.memories} <span style="font-size:14px;color:var(--muted)">条记忆</span></div>
+          <div class="kpi-sub">认识的用户 <span class="mono">${counts.user_profiles}</span> 人 · 待办计划 <span class="mono">${data.plans.pending.length}</span> 条</div>
+          <div class="kpi-sub" style="margin-top:4px">Embedding: <span class="mono">${esc(data.meta.models.embedding)}</span></div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">消息蓄水池与会话</div>
+          <div class="kpi-value">${counts.messages} <span style="font-size:14px;color:var(--muted)">条消息</span></div>
+          <div class="kpi-sub">会话数 <span class="mono">${counts.chats}</span> · 速览缓存 <span class="mono">${counts.skim_cache}</span> 条</div>
+          <div class="kpi-sub" style="margin-top:4px">当前 @ 全局冷却 <span class="mono">${data.runtime.current_at_cooldown_sec}s</span></div>
+        </div>
+      `;
+
+      // Psyche detail
+      $('ov-psyche-badge').textContent = r.state.toUpperCase();
+      $('ov-psyche-body').innerHTML = `
+        <div style="margin-bottom:10px;color:#cbd8ee">${esc(h.state_label)}</div>
+        <div class="kv-grid">
+          <div class="kv"><div class="k">生物节律</div><div class="v">${esc(r.state_label)}</div></div>
+          <div class="kv"><div class="k">是否深夜睡眠时段</div><div class="v">${r.is_sleep_hour ? '是 (' + data.meta.rhythm_cfg.sleep_start_hour + ':00-' + data.meta.rhythm_cfg.sleep_end_hour + ':00)' : '否'}</div></div>
+          <div class="kv"><div class="k">活跃已持续 / 上限</div><div class="v">${fmtDur(r.active_elapsed_sec)} / ${fmtDur(data.meta.rhythm_cfg.active_max_duration_sec)}</div></div>
+          <div class="kv"><div class="k">距上次互动 / 空闲衰减</div><div class="v">${r.idle_sec != null ? fmtDur(r.idle_sec) : '-'} / ${fmtDur(data.meta.rhythm_cfg.active_idle_decay_sec)}</div></div>
+          <div class="kv"><div class="k">ACTIVE 心跳 / 短歇(active_soon)</div><div class="v">${data.meta.rhythm_cfg.active_tick_min_sec}-${data.meta.rhythm_cfg.active_tick_max_sec}s / ${data.meta.rhythm_cfg.active_brief_rest_min_sec}-${data.meta.rhythm_cfg.active_brief_rest_max_sec}s</div></div>
+          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃)</div><div class="v">${h.min_unread_to_wake_rest} 条 / ${h.min_unread_to_wake_active} 条</div></div>
+          <div class="kv"><div class="k">单轮发言配额 (休息 / 活跃)</div><div class="v">${h.effective_max_messages_rest} 句 / ${h.effective_max_messages_active} 句</div></div>
+          <div class="kv"><div class="k">步数上限 (休息 / 活跃) & 倍率</div><div class="v">${h.effective_max_steps_rest} / ${h.effective_max_steps_active} · tick×${h.tick_multiplier}</div></div>
+        </div>
+      `;
+
+      // Last Wake
+      const lw = data.short_term.last_wake;
+      if (lw) {
+        $('ov-wake-badge').textContent = lw.session_id || 'recorded';
+        $('ov-last-wake').innerHTML = `
+          <div class="kv-grid">
+            <div class="kv"><div class="k">唤醒原因</div><div class="v">${esc(lw.wake_reason)}</div></div>
+            <div class="kv"><div class="k">退场方式 & next_mode</div><div class="v">${esc(lw.close_reason)} · ${esc(lw.next_wake_hint)}</div></div>
+            <div class="kv"><div class="k">步数 / 发言数 / 耗时</div><div class="v">${lw.steps} 步 / ${lw.messages_sent} 句 / ${fmtDur(lw.duration_sec)}</div></div>
+            <div class="kv"><div class="k">聚焦会话</div><div class="v">${esc(lw.focus_chat_name || lw.focus_chat_id || '-')}</div></div>
+            <div class="kv"><div class="k">结束时间</div><div class="v">${fmtTime(lw.ended_at)} (${fmtRel(lw.ended_at, now)})</div></div>
+            <div class="kv"><div class="k">唤醒摘要</div><div class="v">${esc(lw.wake_summary || '-')}</div></div>
+          </div>
+        `;
+      } else {
+        $('ov-wake-badge').textContent = '暂无记录';
+        $('ov-last-wake').innerHTML = '<div class="empty">尚未记录过唤醒行为（下一次 Session 结束后自动写入）。</div>';
+      }
+
+      // Short-term handoff
+      const ho = data.short_term.handoff;
+      $('ov-mood-badge').textContent = `心情：${ho.mood || '平静'}`;
+      const tailHtml = (ho.verbatim_tail && ho.verbatim_tail.length)
+        ? ho.verbatim_tail.map((t) => `
+            <div class="tail-item ${t.is_self ? 'self' : ''}">
+              <span class="muted mono">[${fmtTime(t.created_at).slice(6)}]</span>
+              <strong>${esc(t.sender)}</strong>: ${esc(t.content)}
+            </div>
+          `).join('')
+        : '<div class="empty">暂无原文尾巴</div>';
+      $('ov-handoff').innerHTML = `
+        <div class="kv" style="margin-bottom:10px">
+          <div class="k">宏观交接备忘 · ${esc(ho.last_focus_chat_name || ho.last_focus_chat_id || '无聚焦会话')} · ${fmtRel(ho.updated_at, now)}</div>
+          <div style="margin-top:4px">${esc(ho.short_term_memo || '(空)')}</div>
+        </div>
+        <div class="kpi-label" style="margin-bottom:6px">最后原话截断（${(ho.verbatim_tail || []).length} 条）</div>
+        <div class="tail-list">${tailHtml}</div>
+      `;
+
+      // Plans
+      const pend = data.plans.pending || [];
+      const hist = data.plans.history || [];
+      $('ov-plans-count').textContent = `${pend.length} 待办`;
+      let plansHtml = '';
+      if (pend.length) {
+        plansHtml += pend.map((p) => {
+          let dueTxt = '无定时';
+          if (p.due_at) {
+            dueTxt = p.due_at <= now ? '已到点' : `${Math.ceil((p.due_at - now) / 60)} 分钟后 (${fmtTime(p.due_at)})`;
+          }
+          return `
+            <div class="mem-card">
+              <div class="row">
+                <strong>#${p.id} ${esc(p.content)}</strong>
+                <span class="badge ${p.due_at && p.due_at <= now ? 'b-red' : 'b-amber'}">${esc(dueTxt)}</span>
+              </div>
+              <div class="muted" style="font-size:12px;margin-top:4px">关联会话: ${esc(p.chat_id || '-')} · 创建于 ${fmtRel(p.created_at, now)}</div>
+            </div>
+          `;
+        }).join('');
+      } else {
+        plansHtml += '<div class="empty" style="padding:12px">当前无待办小计划</div>';
+      }
+      if (hist.length) {
+        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期已完成/取消</div>` + hist.slice(0, 6).map((p) => `
+          <div class="tail-item">
+            <span class="badge b-muted">${esc(p.status)}</span> #${p.id} ${esc(p.content)}
+          </div>
+        `).join('');
+      }
+      $('ov-plans').innerHTML = plansHtml;
+
+      // Recent sessions
+      const sess = h.recent_sessions || [];
+      if (sess.length) {
+        $('ov-recent-sessions').innerHTML = `
+          <table>
+            <thead><tr><th>结束时间</th><th>时长</th><th>发言数</th></tr></thead>
+            <tbody>
+              ${sess.map((s) => `
+                <tr>
+                  <td class="mono">${fmtTime(s.end)} <span class="muted">(${fmtRel(s.end, now)})</span></td>
+                  <td class="mono">${fmtDur(Math.max(0, s.end - s.start))}</td>
+                  <td class="mono">${Math.round(s.sent)} 句</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      } else {
+        $('ov-recent-sessions').innerHTML = '<div class="empty">近 2 小时内暂无 Session 运行记录</div>';
+      }
+
+      // System meta
+      $('ov-pack-badge').textContent = `Pack: ${data.meta.prompt_pack}`;
+      $('ov-system-meta').innerHTML = `
+        <div class="kv-grid" style="margin-bottom:10px">
+          <div class="kv"><div class="k">主模型 / 速览 / 记忆模型</div><div class="v">${esc(data.meta.models.main)} / ${esc(data.meta.models.skim)} / ${esc(data.meta.models.memory)}</div></div>
+          <div class="kv"><div class="k">提示词继承链</div><div class="v">${esc((data.meta.prompt_chain || []).join(' → '))}</div></div>
+          <div class="kv"><div class="k">listen_chat 等待 (默认 / 上限)</div><div class="v">${data.meta.session_cfg.default_listen_wait_sec}s / ${data.meta.session_cfg.max_listen_wait_sec}s</div></div>
+          <div class="kv"><div class="k">单轮时长上限 (休息 / 活跃)</div><div class="v">${data.meta.session_cfg.max_duration_sec}s / ${data.meta.session_cfg.active_max_duration_sec}s</div></div>
+          <div class="kv"><div class="k">翻阅视野基线 (近景 / 中景)</div><div class="v">${data.meta.horizon_cfg.near_max_messages}条(${Math.round(data.meta.horizon_cfg.near_max_age_sec/3600)}h) / ${data.meta.horizon_cfg.mid_max_messages}条(${Math.round(data.meta.horizon_cfg.mid_max_age_sec/86400)}d)</div></div>
+          <div class="kv"><div class="k">当前未读/久歇步数补偿</div><div class="v">+${data.runtime.catchup_bonus.extra_steps} 步 / +${data.runtime.catchup_bonus.extra_duration_sec}s (未读 ${data.runtime.catchup_bonus.total_unread} · 距上次醒 ${fmtDur(data.runtime.catchup_bonus.since_last_wake_sec)})</div></div>
+        </div>
+        <div class="kpi-label" style="margin-bottom:6px">已注册按需 Skills（${data.meta.skills.length}）</div>
+        ${data.meta.skills.map((s) => `
+          <div class="tail-item">
+            <strong>${esc(s.name)}</strong>
+            ${s.tools.length ? `<span class="badge b-purple" style="margin-left:6px">tools: ${esc(s.tools.join(', '))}</span>` : ''}
+            <div class="muted" style="font-size:12px">${esc(s.description)}</div>
+          </div>
+        `).join('')}
+      `;
+    }
+
+    // ---------- TAB 2: Memories & RAG ----------
+    function renderMemoryCard(m, scoreMeta = null) {
+      const retPct = Math.min(100, Math.round((m.retention || 0) * 100));
+      const scopeCls = m.scope_type === 'user' ? 'b-purple' : (m.scope_type === 'group' ? 'b-blue' : 'b-muted');
+      const scoreHtml = scoreMeta ? `
+        <div class="row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);font-size:12px">
+          <span class="badge b-green">综合分 ${scoreMeta.final_score.toFixed(4)}</span>
+          <span class="mono muted">相关性 ${scoreMeta.relevance_score.toFixed(4)}</span>
+          <span class="mono muted">留存分 ${scoreMeta.retention_score.toFixed(4)}</span>
+          <span class="mono muted">FTS排名 ${scoreMeta.fts_rank ?? '-'}${scoreMeta.fts_rel != null ? ` (${scoreMeta.fts_rel.toFixed(3)})` : ''}</span>
+          <span class="mono muted">向量排名 ${scoreMeta.vec_rank ?? '-'}${scoreMeta.vec_sim != null ? ` (cos=${scoreMeta.vec_sim.toFixed(3)})` : ''}</span>
+        </div>
+      ` : '';
+      return `
+        <div class="mem-card">
+          <div class="row" style="margin-bottom:6px">
+            <div class="row" style="gap:6px">
+              <span class="mono muted">#${m.id}</span>
+              <span class="badge ${scopeCls}">${esc(m.scope_type)}:${esc(m.scope_id)}</span>
+              <span class="badge b-muted">${esc(m.category)}</span>
+              <span class="badge ${m.has_embedding ? 'b-green' : 'b-amber'}">${m.has_embedding ? 'VEC' : 'FTS'}</span>
+              ${m.status !== 'active' ? `<span class="badge b-red">${esc(m.status)}</span>` : ''}
+            </div>
+            <div class="mono muted" style="font-size:12px">
+              imp=${m.importance} · conf=${m.confidence} · hits=${m.access_count} · ${fmtRel(m.created_at)}
+            </div>
+          </div>
+          <div style="font-size:14px">${esc(m.content)}</div>
+          ${m.keywords ? `<div class="muted" style="font-size:12px;margin-top:4px">关键词：${esc(m.keywords)}</div>` : ''}
+          <div class="bar-track" style="height:6px;margin-top:7px"><div class="bar-fill" style="width:${retPct}%;background:var(--accent)"></div></div>
+          <div class="row muted" style="font-size:11.5px">
+            <span>留存强度 retention = <span class="mono">${m.retention}</span></span>
+            <span>最近命中: ${fmtTime(m.last_accessed_at)}</span>
+          </div>
+          ${scoreHtml}
+        </div>
+      `;
+    }
+
+    async function loadMemories() {
+      const status = $('mem-status').value;
+      const scope = $('mem-scope').value;
+      const cat = $('mem-category').value;
+      const data = await api(`/api/memories?status=${encodeURIComponent(status)}&scope=${encodeURIComponent(scope)}&category=${encodeURIComponent(cat)}&limit=200`);
+      state.memories = data.items || [];
+      renderMemoryList();
+    }
+
+    function renderMemoryList() {
+      const kw = ($('mem-filter').value || '').trim().toLowerCase();
+      const list = state.memories.filter((m) => !kw || (m.content + ' ' + m.keywords + ' ' + m.scope_id).toLowerCase().includes(kw));
+      $('mem-count-badge').textContent = `${list.length} 条`;
+      $('mem-list').innerHTML = list.length ? list.map((m) => renderMemoryCard(m)).join('') : '<div class="empty">没有符合条件的长期记忆</div>';
+    }
+
+    async function runRagSearch() {
+      const q = ($('rag-query').value || '').trim();
+      const topK = parseInt($('rag-topk').value || '8', 10);
+      if (!q) {
+        $('rag-results').innerHTML = '<div class="empty">请输入要检索的关键词或问题</div>';
+        return;
+      }
+      $('rag-mode-badge').className = 'badge b-amber';
+      $('rag-mode-badge').textContent = '检索中...';
+      try {
+        const data = await api(`/api/memories/search?q=${encodeURIComponent(q)}&top_k=${topK}`);
+        const badge = $('rag-mode-badge');
+        if (data.mode === 'hybrid_rrf') {
+          badge.className = 'badge b-green';
+          badge.textContent = `混合 RRF (FTS5 + Embedding) · 命中 ${data.hits.length}`;
+        } else {
+          badge.className = 'badge b-amber';
+          badge.textContent = `纯 FTS5 降级 · 命中 ${data.hits.length}`;
+        }
+        $('rag-results').innerHTML = data.hits.length
+          ? data.hits.map((h) => renderMemoryCard(h.item, h)).join('')
+          : '<div class="empty">模型在该查询下未能召回相关长期记忆。</div>';
+      } catch (e) {
+        $('rag-mode-badge').className = 'badge b-red';
+        $('rag-mode-badge').textContent = '检索失败';
+        $('rag-results').innerHTML = `<div class="empty">检索出错：${esc(e.message)}</div>`;
+      }
+    }
+
+    // ---------- TAB 3: Users ----------
+    function renderBipolar(affinity) {
+      const val = Math.max(-1, Math.min(1, affinity || 0));
+      const width = Math.abs(val) * 50;
+      const left = val >= 0 ? 50 : 50 - width;
+      const color = val >= 0 ? 'var(--green)' : 'var(--red)';
+      return `
+        <div class="bipolar-wrap">
+          <div class="bipolar-center"></div>
+          <div class="bipolar-fill" style="left:${left}%;width:${width}%;background:${color}"></div>
+        </div>
+      `;
+    }
+
+    async function loadUsers() {
+      const data = await api('/api/users');
+      state.users = data.users || [];
+      renderUsersList();
+      if (state.selectedUserId) {
+        await loadUserDetail(state.selectedUserId);
+      } else if (state.users.length) {
+        state.selectedUserId = state.users[0].user_id;
+        renderUsersList();
+        await loadUserDetail(state.selectedUserId);
+      }
+    }
+
+    function renderUsersList() {
+      const kw = ($('user-filter').value || '').trim().toLowerCase();
+      const list = state.users.filter((u) => !kw || (u.canonical_name + ' ' + u.last_nickname + ' ' + u.user_id + ' ' + u.aliases.join(' ')).toLowerCase().includes(kw));
+      $('users-count-badge').textContent = `${list.length} 人`;
+      if (!list.length) {
+        $('users-list').innerHTML = '<div class="empty">暂无匹配用户</div>';
+        return;
+      }
+      $('users-list').innerHTML = list.map((u) => {
+        const g = u.at_gate;
+        const probPct = Math.round(g.accept_prob * 100);
+        const sel = u.user_id === state.selectedUserId ? 'selected' : '';
+        const diffNick = u.last_nickname && u.last_nickname.toLowerCase() !== u.canonical_name.toLowerCase();
+        return `
+          <div class="list-item ${sel}" data-uid="${esc(u.user_id)}">
+            <div class="row">
+              <div>
+                <strong>${esc(u.canonical_name)}</strong>
+                ${diffNick ? `<span class="muted" style="font-size:12px"> (现:${esc(u.last_nickname)})</span>` : ''}
+              </div>
+              <span class="badge ${g.exempt ? 'b-purple' : (probPct >= 45 ? 'b-green' : (probPct >= 25 ? 'b-amber' : 'b-red'))}">
+                ${g.exempt ? '豁免 100%' : `@响应 ${probPct}%`}
+              </span>
+            </div>
+            <div class="row muted" style="font-size:12px;margin-top:4px">
+              <span class="mono">QQ: ${esc(u.user_id)}</span>
+              <span>${esc(u.familiarity)} · 好感 <span class="mono">${u.affinity >= 0 ? '+' : ''}${u.affinity.toFixed(2)}</span></span>
+            </div>
+            ${renderBipolar(u.affinity)}
+          </div>
+        `;
+      }).join('');
+      $('users-list').querySelectorAll('.list-item').forEach((el) => {
+        el.onclick = () => {
+          state.selectedUserId = el.dataset.uid;
+          renderUsersList();
+          loadUserDetail(state.selectedUserId);
+        };
+      });
+    }
+
+    async function loadUserDetail(uid) {
+      try {
+        const data = await api(`/api/users/${encodeURIComponent(uid)}`);
+        const u = data.user;
+        const g = u.at_gate;
+        const now = data.now;
+        $('user-detail-badge').className = g.exempt ? 'badge b-purple' : 'badge b-blue';
+        $('user-detail-badge').textContent = `${u.canonical_name} (QQ:${u.user_id})`;
+
+        const formulaHtml = g.exempt
+          ? `<div class="formula-box">特殊豁免对象（开发者/特别私聊）→ P_accept = 100% | 忽略概率 = 0%</div>`
+          : `<div class="formula-box">
+              P_accept = clip(P0 × F_rate × F_spam × exp(β·affinity), P_min, P_max)<br/>
+              = clip(${g.base_prob} × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong>)
+              = <strong style="color:var(--green)">${(g.accept_prob * 100).toFixed(1)}%</strong>
+              （当前 @ 忽略概率 <strong style="color:var(--red)">${(g.ignore_prob * 100).toFixed(1)}%</strong>）
+            </div>`;
+
+        const scopedHtml = (data.scoped_memories || []).length
+          ? data.scoped_memories.map((m) => renderMemoryCard(m)).join('')
+          : '<div class="empty" style="padding:10px">暂无该用户专属作用域记忆 (user:' + esc(u.user_id) + ')</div>';
+
+        const relHtml = (data.related_memories || []).length
+          ? data.related_memories.map((h) => renderMemoryCard(h.item, { final_score: h.final_score, relevance_score: 0, retention_score: h.item.retention, fts_rank: null, fts_rel: null, vec_rank: null, vec_sim: null })).join('')
+          : '';
+
+        $('user-detail').innerHTML = `
+          <div class="kv-grid" style="margin-bottom:12px">
+            <div class="kv"><div class="k">全局唯一固定称呼 (canonical_name)</div><div class="v">${esc(u.canonical_name)}</div></div>
+            <div class="kv"><div class="k">当前群名片/昵称 & 熟络度</div><div class="v">${esc(u.last_nickname || '-')} · ${esc(u.familiarity)}</div></div>
+            <div class="kv"><div class="k">曾用昵称/外号 (aliases)</div><div class="v">${esc((u.aliases || []).join('、') || '-')}</div></div>
+            <div class="kv"><div class="k">好感度 affinity ∈ [-1, +1]</div><div class="v">${u.affinity >= 0 ? '+' : ''}${u.affinity.toFixed(3)} ${renderBipolar(u.affinity)}</div></div>
+          </div>
+
+          <div class="kv" style="margin-bottom:12px">
+            <div class="k">Bot 对此人的口语印象</div>
+            <div style="margin-top:4px">${esc(u.impression || '(暂无特别印象)')}</div>
+          </div>
+
+          <div class="kpi-label" style="margin-bottom:6px">@ 触发概率与惩罚因子拆解</div>
+          ${formulaHtml}
+          <div class="kv-grid" style="margin-bottom:12px">
+            <div class="kv"><div class="k">F_rate 频率惩罚 (1h 成功@ / 稳态目标 T)</div><div class="v">${g.rate_factor} (${g.success_60m} / ${g.target_per_hour} 次/h)</div></div>
+            <div class="kv"><div class="k">F_spam 连刷惩罚 (15m 总@尝试)</div><div class="v">${g.spam_factor} (${g.attempts_15m} 次)</div></div>
+            <div class="kv"><div class="k">好感修正倍数 exp(β·affinity)</div><div class="v">×${g.affinity_mult}</div></div>
+            <div class="kv"><div class="k">近 60 分钟正常发言条数（对数加成）</div><div class="v">${g.normal_msgs_60m} 条</div></div>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:12px">
+            <div class="kv">
+              <div class="k">近期 @ 尝试时间（含被忽略，最新在前）</div>
+              <div class="v" style="font-size:12px">${(u.at_attempt_ts || []).length ? u.at_attempt_ts.slice(0, 8).map((t) => `${fmtTime(t)} (${fmtRel(t, now)})`).join('<br/>') : '近 60 分钟无记录'}</div>
+            </div>
+            <div class="kv">
+              <div class="k">近期成功 @ 醒时间（最新在前）</div>
+              <div class="v" style="font-size:12px">${(u.at_success_ts || []).length ? u.at_success_ts.slice(0, 8).map((t) => `${fmtTime(t)} (${fmtRel(t, now)})`).join('<br/>') : '近 60 分钟无记录'}</div>
+            </div>
+          </div>
+
+          <div class="kpi-label" style="margin-bottom:6px">该用户专属长期记忆（${(data.scoped_memories || []).length} 条）</div>
+          ${scopedHtml}
+          ${relHtml ? `<div class="kpi-label" style="margin:12px 0 6px">RAG 关联提及记忆</div>${relHtml}` : ''}
+        `;
+      } catch (e) {
+        $('user-detail').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    // ---------- TAB 4: Chats & Cursors ----------
+    async function loadChats() {
+      const data = await api('/api/chats');
+      state.chats = data.chats || [];
+      $('chats-count-badge').textContent = `${state.chats.length} 个会话`;
+      renderChatsList();
+      if (state.selectedChatId) {
+        await loadChatDetail(state.selectedChatId);
+      } else if (state.chats.length) {
+        state.selectedChatId = state.chats[0].chat_id;
+        renderChatsList();
+        await loadChatDetail(state.selectedChatId);
+      }
+    }
+
+    function renderChatsList() {
+      if (!state.chats.length) {
+        $('chats-list').innerHTML = '<div class="empty">暂无会话记录</div>';
+        return;
+      }
+      $('chats-list').innerHTML = state.chats.map((c) => {
+        const sel = c.chat_id === state.selectedChatId ? 'selected' : '';
+        return `
+          <div class="list-item ${sel}" data-cid="${esc(c.chat_id)}">
+            <div class="row">
+              <div>
+                <strong>${esc(c.name)}</strong>
+                <span class="badge ${c.status === 'active' ? 'b-blue' : 'b-red'}" style="margin-left:4px">${c.chat_type === 'group' ? '群' : '私'}${c.status === 'left' ? '·已退' : ''}</span>
+              </div>
+              ${c.unread_count > 0 ? `<span class="badge ${c.has_at_bot ? 'b-red' : 'b-amber'}">${c.unread_count} 未读${c.has_at_bot ? ' @' : ''}</span>` : '<span class="badge b-green">已读</span>'}
+            </div>
+            <div class="row muted mono" style="font-size:12px;margin-top:5px">
+              <span>${esc(c.chat_id)}</span>
+              <span>游标 #${c.last_read_seq} / #${c.latest_seq}</span>
+            </div>
+            <div class="row muted" style="font-size:11.5px;margin-top:3px">
+              <span>总消息 ${c.total_messages} · 速览缓存 ${c.skim_count}</span>
+              <span>活跃于 ${fmtRel(c.last_active_at)}</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+      $('chats-list').querySelectorAll('.list-item').forEach((el) => {
+        el.onclick = () => {
+          state.selectedChatId = el.dataset.cid;
+          renderChatsList();
+          loadChatDetail(state.selectedChatId);
+        };
+      });
+    }
+
+    async function loadChatDetail(cid) {
+      try {
+        const data = await api(`/api/chats/${encodeURIComponent(cid)}/messages?limit=50`);
+        const ch = data.chat;
+        $('chat-cursor-badge').className = 'badge b-blue';
+        $('chat-cursor-badge').textContent = `last_read_seq = #${ch.last_read_seq} / latest = #${ch.latest_seq}`;
+
+        let dividerInserted = false;
+        let msgHtml = '';
+        for (const m of data.messages) {
+          if (!dividerInserted && m.is_unread) {
+            dividerInserted = true;
+            msgHtml += `<div class="cursor-divider">已读游标分界线 (last_read_seq = #${ch.last_read_seq}) · 以下为未读</div>`;
+          }
+          msgHtml += `
+            <div class="tail-item ${m.is_self ? 'self' : (m.is_unread ? 'unread' : '')}">
+              <span class="muted mono">#${m.seq} [${fmtTime(m.created_at).slice(6)}]</span>
+              <strong>${esc(m.speaker_label)}</strong>
+              ${m.is_at_bot ? '<span class="badge b-red" style="margin-left:4px">@你</span>' : ''}:
+              ${esc(m.content)}
+            </div>
+          `;
+        }
+        if (!msgHtml) msgHtml = '<div class="empty">该会话暂无消息</div>';
+
+        const skims = data.skim_cache || [];
+        const skimHtml = skims.length ? `
+          <div class="kpi-label" style="margin:14px 0 6px">Skim 速览缓存（${skims.length} 段）</div>
+          ${skims.map((s) => `
+            <div class="mem-card">
+              <div class="row muted mono" style="font-size:12px">
+                <span>区间 seq #${s.start_seq} ~ #${s.end_seq}</span>
+                <span>${fmtTime(s.created_at)}</span>
+              </div>
+              <div style="margin-top:4px">${esc(s.impression)}</div>
+            </div>
+          `).join('')}
+        ` : '';
+
+        $('chat-detail').innerHTML = `
+          <div class="tail-list" style="max-height:52vh">${msgHtml}</div>
+          ${skimHtml}
+        `;
+      } catch (e) {
+        $('chat-detail').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    // ---------- TAB 5: Traces ----------
+    async function loadTraces() {
+      const data = await api('/api/traces?limit=160');
+      state.traces = data.traces || [];
+      renderTraces();
+    }
+
+    function renderTraces() {
+      const f = $('trace-filter').value;
+      const list = state.traces.filter((t) => {
+        if (f === 'cot') return t.kind === 'cot' || t.kind === 'thought';
+        if (f === 'tool') return t.kind === 'tool_call' || t.kind === 'tool_result';
+        if (f === 'session') return t.kind === 'session_start' || t.kind === 'session_end';
+        return true;
+      }).slice().reverse();
+      $('trace-list').innerHTML = list.length
+        ? list.map((t) => `<div class="trace-line trace-${esc(t.kind)}"><span class="muted">[${fmtTime(t.ts)}]</span> ${esc(t.text)}</div>`).join('')
+        : '<div class="empty">当前进程启动后尚未产生 Session 轨迹</div>';
+    }
+
+    // ---------- Refresh & Navigation ----------
+    async function refreshActiveTab() {
+      try {
+        const ov = await api('/api/overview');
+        renderOverview(ov);
+        if (state.activeTab === 'memories') await loadMemories();
+        else if (state.activeTab === 'users') await loadUsers();
+        else if (state.activeTab === 'chats') await loadChats();
+        else if (state.activeTab === 'traces') await loadTraces();
+      } catch (e) {
+        $('hdr-meta').textContent = `刷新失败: ${e.message}`;
+      }
+    }
+
+    function setupTimer() {
+      if (state.timer) clearInterval(state.timer);
+      if ($('auto-refresh').checked) {
+        state.timer = setInterval(refreshActiveTab, 5000);
+      }
+    }
+
+    $('tabs').querySelectorAll('.tab').forEach((btn) => {
+      btn.onclick = () => {
+        state.activeTab = btn.dataset.tab;
+        $('tabs').querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${state.activeTab}`));
+        refreshActiveTab();
+      };
+    });
+
+    $('btn-refresh').onclick = refreshActiveTab;
+    $('auto-refresh').onchange = setupTimer;
+    $('btn-rag-search').onclick = runRagSearch;
+    $('rag-query').onkeydown = (e) => { if (e.key === 'Enter') runRagSearch(); };
+    $('btn-rag-clear').onclick = () => {
+      $('rag-query').value = '';
+      $('rag-results').innerHTML = '';
+      $('rag-mode-badge').className = 'badge b-muted';
+      $('rag-mode-badge').textContent = '待搜索';
+    };
+    $('mem-status').onchange = loadMemories;
+    $('mem-scope').onchange = loadMemories;
+    $('mem-category').onchange = loadMemories;
+    $('mem-filter').oninput = renderMemoryList;
+    $('btn-mem-reload').onclick = loadMemories;
+    $('user-filter').oninput = renderUsersList;
+    $('trace-filter').onchange = renderTraces;
+    $('btn-trace-reload').onclick = loadTraces;
+
+    refreshActiveTab();
+    setupTimer();
+  </script>
+</body>
+</html>

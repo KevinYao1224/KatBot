@@ -193,14 +193,16 @@ class LLMConfig:
 class RhythmConfig:
     """节律状态机配置（ACTIVE / RESTING / SLEEPING）。"""
 
-    active_tick_min_sec: float = 10.0
-    active_tick_max_sec: float = 18.0
+    active_tick_min_sec: float = 28.0  # 活跃期心跳默认约 30 秒（28-32s 微抖动）
+    active_tick_max_sec: float = 32.0
+    active_brief_rest_min_sec: float = 12.0  # 活跃连聊结束后选择“歇十几秒再来一轮”的短间隔
+    active_brief_rest_max_sec: float = 18.0
     rest_tick_min_sec: float = 240.0  # 非活跃期最低 4 分钟瞥一眼，主要判断是否变活跃
     rest_tick_max_sec: float = 600.0
     sleep_tick_min_sec: float = 1200.0
     sleep_tick_max_sec: float = 3000.0
-    active_idle_decay_sec: float = 45.0  # 活跃期无互动超过 45 秒滑回休息期
-    active_max_duration_sec: float = 90.0  # 单轮活跃期最长持续 90 秒，防止持续连聊变话痨
+    active_idle_decay_sec: float = 120.0  # 活跃期连续无互动超过 120 秒（约 4 个 30s 心跳）滑回休息期
+    active_max_duration_sec: float = 420.0  # 单轮活跃期累计最长 7 分钟硬上限，防止无限连环话痨
     at_wake_cooldown_sec: float = 45.0  # 非管理员 @Bot 的强唤醒冷却时间（防连环 @ 刷 Token）
     ignore_at_during_sleep: bool = True  # 深夜睡眠期忽略普通群友 @ 强唤醒（仅管理员可吵醒）
     message_debounce_sec: float = 3.5  # 收到普通消息后的最小静默防抖时间
@@ -211,27 +213,34 @@ class RhythmConfig:
 
 @dataclass(slots=True)
 class HorizonConfig:
-    """三层视野分辨率与交接原文配置。"""
+    """三层视野分辨率与交接原文配置（支持与上次唤醒间隔及未读条数动态挂钩）。"""
 
     handoff_tail_count: int = 8  # 两次唤醒交接自动附带的最后 5-10 句原文
     open_chat_latest_count: int = 8  # 进群默认展示的最新原文条数
     scroll_page_size: int = 12  # 相对向上翻一屏的条数
-    near_max_messages: int = 60  # 近景高清原文最大回溯条数
-    near_max_age_sec: int = 2 * 3600  # 近景高清原文最大回溯时间（2小时）
-    mid_max_messages: int = 400  # 中景模糊速览最大回溯条数（超过进入远景“翻不到”）
-    mid_max_age_sec: int = 3 * 86400  # 中景模糊速览最大回溯时间（3天）
+    near_max_messages: int = 100  # 近景高清原文基础回溯条数（动态最高可扩展至 2.5x = 250 条）
+    near_max_age_sec: int = 4 * 3600  # 近景高清原文基础回溯时间（4小时，动态最高可扩展至 3x = 12 小时）
+    mid_max_messages: int = 800  # 中景模糊速览基础回溯条数（动态最高可扩展至 2x = 1600 条）
+    mid_max_age_sec: int = 5 * 86400  # 中景模糊速览基础回溯时间（5天，动态最高可扩展至 2x = 10 天）
+    dynamic_unread_near_ratio: float = 1.0  # 未读条数拉升近景上限的权重（0 表示关闭动态扩界）
+    dynamic_near_max_mult: float = 2.5  # 动态近景条数上限相对基线的最大倍率
+    dynamic_near_age_max_mult: float = 3.0  # 动态近景时间上限相对基线的最大倍率（覆盖整晚睡眠）
+    dynamic_mid_max_mult: float = 2.0  # 动态中景上限相对基线的最大倍率
 
 
 @dataclass(slots=True)
 class SessionConfig:
-    """单次 Agent Session 的预算护栏与连聊参数。"""
+    """单次 Agent Session 的预算护栏与连聊参数（区分非活跃轻聊与 ACTIVE 连续发言监听）。"""
 
-    max_duration_sec: float = 90.0  # 单次清醒/连聊最长持续时间（90 秒）
-    max_steps: int = 8  # 单次 Session 最大工具/思考步数
+    max_duration_sec: float = 90.0  # 非活跃期单次清醒最长时长（90 秒）
+    max_steps: int = 8  # 非活跃期单次 Session 最大步数
     soft_limit_ratio: float = 0.8  # 达到预算 80% 注入温和收尾提醒
-    max_messages_sent: int = 2  # 单次 Session 最大发送消息条数（严格控制话痨）
-    default_listen_wait_sec: float = 12.0  # listen_chat 默认等待回复时间
-    max_listen_wait_sec: float = 20.0  # listen_chat 允许的最大单次等待时间
+    max_messages_sent: int = 2  # 非活跃期单次 Session 最大发送消息条数（随口回一两句不进 ACTIVE）
+    active_max_duration_sec: float = 180.0  # ACTIVE 活跃连聊单次 Session 最长时长（3 分钟）
+    active_max_steps: int = 20  # ACTIVE 活跃连聊单次 Session 最大步数
+    active_max_messages_sent: int = 8  # ACTIVE 活跃连聊单次允许连续发言 7-8 条
+    default_listen_wait_sec: float = 18.0  # listen_chat 默认等待回复时间
+    max_listen_wait_sec: float = 35.0  # listen_chat 允许的最大单次等待时间
     listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
     stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
 
@@ -301,6 +310,15 @@ class PromptsConfig:
 
 
 @dataclass(slots=True)
+class WebUIConfig:
+    """内置只读状态观测 WebUI 配置（默认仅监听本机回环，推荐 SSH 隧道拉回本地访问）。"""
+
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 3090
+
+
+@dataclass(slots=True)
 class KatBotConfig:
     """KatBot 顶层配置聚合对象。"""
 
@@ -317,6 +335,7 @@ class KatBotConfig:
     horizon: HorizonConfig = field(default_factory=HorizonConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    webui: WebUIConfig = field(default_factory=WebUIConfig)
 
     @property
     def db_path(self) -> Path:
@@ -386,6 +405,7 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     _merge_dataclass(cfg.horizon, raw.get("horizon"))
     _merge_dataclass(cfg.session, raw.get("session"))
     _merge_dataclass(cfg.memory, raw.get("memory"))
+    _merge_dataclass(cfg.webui, raw.get("webui"))
 
     llm_raw = raw.get("llm") or {}
     if "provider" in llm_raw:

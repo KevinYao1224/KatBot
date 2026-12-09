@@ -2,9 +2,9 @@
 
 核心设计：
 1. System Prompt 保持静态稳定（最大化命中 LLM Prefix KV Cache），明确行为去工具化准则；
-2. Wake 初始包（第一条 User Observation）轻盈注入：
-   - 唤醒原因与当前时间节律；
-   - 上一世交接备忘 + 自动附带的最后 5-10 句真实原文尾巴（强语感锚点）；
+2. Wake 初始包（第一条 User Observation）统一从 `BotState.build_wake_snapshot()` 获取全部内部状态：
+   - 身心状态（节律 + 社交电量）；
+   - 上一次唤醒行为 + 短期记忆截断（交接备忘 + 最后 5-10 句原文尾巴）；
    - 当前计划栈 + 非紧急唤醒时的随机联想火花；
    - 极简未读红点栏 + Skill 索引（正文与历史全部由模型按需调 Tool 拉取）。
 """
@@ -15,38 +15,32 @@ import datetime
 import time
 
 from ..config import KatBotConfig
-from ..memory.manager import MemoryManager
 from ..prompts.manager import PromptManager
 from ..skills.manager import SkillManager
+from ..state.manager import BotState
 from ..store.db import KatBotDB
 from ..store.models import WakeReason, WakeSignal
-from ..utils import format_clock_time, format_relative_time
-from .homeostasis import HomeostasisMonitor
-from .rhythm import RhythmEngine
+from ..utils import format_relative_time
 
 _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
 class WakeContextBuilder:
-    """为每次 Agent Session 构建 System Prompt 与初始 Wake 观测包（全部走 PromptManager 渲染）。"""
+    """为每次 Agent Session 构建 System Prompt 与初始 Wake 观测包（内部状态全部经由 BotState 获取）。"""
 
     def __init__(
         self,
         cfg: KatBotConfig,
         db: KatBotDB,
-        memory: MemoryManager,
+        state: BotState,
         skills: SkillManager,
-        rhythm: RhythmEngine,
         prompts: PromptManager,
-        homeostasis: HomeostasisMonitor | None = None,
     ) -> None:
         self._cfg = cfg
         self._db = db
-        self._memory = memory
+        self._state = state
         self._skills = skills
-        self._rhythm = rhythm
         self._prompts = prompts
-        self._homeostasis = homeostasis
 
     def build_system_prompt(self) -> str:
         """从配置的提示词包渲染 System Prompt（支持 {other.md} 递归引用、{{bot_name}} 与 {{admins_section}}）。"""
@@ -71,11 +65,15 @@ class WakeContextBuilder:
         weekday = _WEEKDAYS_CN[dt.weekday()]
         time_str = f"{dt.strftime('%Y-%m-%d %H:%M')} ({weekday})"
 
+        # 一次性从统一状态模块采集全部 6 大状态域快照
+        snap = self._state.build_wake_snapshot(signal, now)
+
         heartbeat_desc = (
-            "休息期例行瞥一眼手机（主要判断有没有真正值得插嘴的话题决定要不要变得活跃；"
-            "若只是普通闲聊，看完直接 close_session 继续潜水，不要为了说话而硬接）"
-            if self._rhythm.state.value == "resting"
-            else "活跃期顺手再看一眼手机（见好就收，聊完随时 close_session 休息）"
+            "休息期例行瞥一眼手机（你可以只看一眼直接潜水，也可以随口回一两句后选 next_mode='rest' 保持休息不进活跃期；"
+            "仅当真遇到想连续对聊的话题时，才通过 enter_active=true 或 next_mode='active'/'active_soon' 主动进入 ACTIVE）"
+            if snap.psyche.rhythm_state.value == "resting"
+            else "活跃期巡检（当前处于 ACTIVE，单轮允许连续发言约 7-8 条并配合 listen_chat 持续连聊；"
+            "这轮聊完可在 close_session 中选 next_mode='rest' 退出活跃期，或选 'active_soon' 歇十几秒再来一轮）"
         )
         reason_map = {
             WakeReason.HEARTBEAT: heartbeat_desc,
@@ -89,60 +87,11 @@ class WakeContextBuilder:
         if signal.summary:
             reason_desc += f"（{signal.summary}）"
 
-        # 1. 上一世短期交接备忘 + 最后 5-10 句原文直接引用
-        handoff = self._memory.load_handoff()
-        handoff_lines: list[str] = []
-        if handoff.short_term_memo:
-            gap = format_relative_time(handoff.updated_at, now)
-            handoff_lines.append(
-                f"上一阵子（{gap}，心情：{handoff.mood}）：{handoff.short_term_memo}"
-            )
-        if handoff.verbatim_tail:
-            chat_tag = handoff.last_focus_chat_name or handoff.last_focus_chat_id or "上次会话"
-            handoff_lines.append(f"当时最后几句原话（{chat_tag}）：")
-            for item in handoff.verbatim_tail:
-                clock = format_clock_time(float(item.get("created_at", now)))
-                handoff_lines.append(
-                    f"  [{clock}] {item.get('sender', '?')}: {item.get('content', '')}"
-                )
-        handoff_section = (
-            "【短期记忆交接】\n" + "\n".join(handoff_lines) if handoff_lines else ""
-        )
-
-        # 2. 计划栈
-        plans = self._db.list_pending_plans(limit=6)
-        plans_section = ""
-        if plans:
-            plan_lines = []
-            for p in plans:
-                due_tag = ""
-                if p.due_at:
-                    if p.due_at <= now:
-                        due_tag = " [已到点]"
-                    else:
-                        due_tag = f" [约{int((p.due_at - now) // 60) + 1}分钟后]"
-                plan_lines.append(f"- #{p.id} {p.content}{due_tag}")
-            plans_section = "【脑子里记着的小计划】\n" + "\n".join(plan_lines)
-
-        # 3. 随机联想火花（仅在非紧急心跳/计划唤醒时抽样，避免打断紧急对话）
-        serendipity_section = ""
-        if signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE):
-            sparks = self._memory.sample_serendipity()
-            if sparks:
-                spark_lines = [
-                    f"- ({format_relative_time(s.created_at, now)}) {s.content}"
-                    for s in sparks
-                ]
-                serendipity_section = (
-                    "【脑海里随机飘过的零星联想（纯属走神念头，不必强行使用）】\n"
-                    + "\n".join(spark_lines)
-                )
-
-        # 4. 源码扩展注入的额外状态块
+        # 源码扩展注入的额外状态块
         cleaned_extras = [b.strip() for b in (extra_blocks or []) if b.strip()]
         extra_blocks_section = "\n\n".join(cleaned_extras)
 
-        # 5. 极简未读红点栏（不含消息正文，引导模型按需调用 open_chat）
+        # 极简未读红点栏（不含消息正文，引导模型按需调用 open_chat）
         unreads = self._db.get_unread_summaries()
         if unreads:
             unread_lines = []
@@ -163,7 +112,7 @@ class WakeContextBuilder:
         else:
             unread_section = "【QQ 消息列表红点】\n目前没有未读红点。"
 
-        # 6. Skill 极简一行目录（渐进式披露）
+        # Skill 极简一行目录（渐进式披露）
         skill_index = self._skills.format_index()
         skills_section = (
             "【可按需启用的技能目录（需要时调用 load_skill）】\n" + skill_index
@@ -171,23 +120,16 @@ class WakeContextBuilder:
             else ""
         )
 
-        rhythm_line = self._rhythm.state_label()
-        if self._homeostasis is not None:
-            snap = self._homeostasis.evaluate(
-                now, is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE)
-            )
-            rhythm_line += f" | 社交电量：{snap.state_label}"
-
         return self._prompts.render(
             "wake_observation",
             {
                 "bot_name": self._cfg.bot.name,
                 "time_str": time_str,
-                "rhythm_state": rhythm_line,
+                "rhythm_state": snap.rhythm_line,
                 "wake_reason": reason_desc,
-                "handoff_section": handoff_section,
-                "plans_section": plans_section,
-                "serendipity_section": serendipity_section,
+                "handoff_section": snap.handoff_section,
+                "plans_section": snap.plans_section,
+                "serendipity_section": snap.serendipity_section,
                 "extra_blocks_section": extra_blocks_section,
                 "unread_section": unread_section,
                 "skills_section": skills_section,

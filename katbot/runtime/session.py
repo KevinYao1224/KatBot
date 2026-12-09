@@ -3,8 +3,8 @@
 特点：
 - 仅使用一个统一的 while 循环同时支持“自由漫游多群”和“`listen_chat` 连续专注对话”；
 - 模型普通输出文本与 reasoning_content 仅视为内部思维链（CoT），通过可选 trace 回调观测，绝不直接发送；
-- 内置两段式退出护栏（达到 85% 预算温和提醒收尾，100% 预算强制兜底退场）；
-- 结束时同步写入 Handoff + 自动截取最后 5-10 句原文尾巴，并异步抛出 SessionClosedEvent。
+- 内置两段式退出护栏（达到 80% 预算温和提醒收尾，100% 预算强制兜底退场）；
+- 生命周期起止（配额裁定、短期交接截断、上次唤醒行为、社交电量遥测）统一委托给 `BotState`。
 """
 
 from __future__ import annotations
@@ -20,12 +20,11 @@ from typing import Any
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
 from ..llm.base import BaseLLMClient
-from ..memory.manager import MemoryManager
 from ..prompts.manager import PromptManager
+from ..state.manager import BotState
 from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
 from ..tools.registry import ToolBroker, ToolExecutionContext
 from .context import WakeContextBuilder
-from .homeostasis import HomeostasisMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +44,7 @@ class SessionOutcome:
 
 
 class AgentSessionRunner:
-    """单次清醒会话执行器（由 CognitiveScheduler 在单意识锁内调用）。"""
+    """单次清醒会话执行器（由 CognitiveScheduler 在单意识锁内调用，状态读写统一经由 BotState）。"""
 
     def __init__(
         self,
@@ -54,20 +53,18 @@ class AgentSessionRunner:
         llm: BaseLLMClient,
         broker: ToolBroker,
         context_builder: WakeContextBuilder,
-        memory: MemoryManager,
+        state: BotState,
         bus: AsyncEventBus,
         prompts: PromptManager | None = None,
-        homeostasis: HomeostasisMonitor | None = None,
         on_trace: TraceCallback | None = None,
     ) -> None:
         self._cfg = cfg
         self._llm = llm
         self._broker = broker
         self._context_builder = context_builder
-        self._memory = memory
+        self._state = state
         self._bus = bus
         self._prompts = prompts
-        self._homeostasis = homeostasis
         self._on_trace = on_trace
 
     def _trace(self, kind: str, text: str) -> None:
@@ -84,7 +81,6 @@ class AgentSessionRunner:
         started_at = time.time()
         ctx = ToolExecutionContext(session_id=session_id, started_at=started_at)
 
-        # 清空上一次残留的过期旁路提醒
         self._bus.pop_notices()
 
         system_prompt = self._context_builder.build_system_prompt()
@@ -96,37 +92,33 @@ class AgentSessionRunner:
             {"role": "user", "content": wake_obs},
         ]
 
-        max_steps = self._cfg.session.max_steps
-        max_dur = self._cfg.session.max_duration_sec
+        # 由 BotState（身心稳态）统一裁定本轮预算（支持对话中主动切入 ACTIVE 时动态升级）
+        budget = self._state.begin_session(signal, started_at)
+        ctx.is_admin_wake = signal.reason == WakeReason.ADMIN_MESSAGE
+        ctx.session_active_mode = budget.is_active
+        ctx.max_messages_override = budget.max_messages
+        ctx.max_steps_override = budget.max_steps
+        ctx.max_duration_override = budget.max_duration
         soft_ratio = self._cfg.session.soft_limit_ratio
-
-        # 由稳态负反馈控制器动态决定本轮的发言配额与最大步数
-        snap_desc = ""
-        if self._homeostasis is not None:
-            snap = self._homeostasis.evaluate(
-                started_at, is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE)
-            )
-            ctx.max_messages_override = snap.effective_max_messages
-            max_steps = snap.effective_max_steps
-            snap_desc = (
-                f", fatigue={snap.fatigue:+.2f}, quota={snap.effective_max_messages}, "
-                f"m15={snap.msgs_15m}, act30={snap.active_ratio_30m:.0%}"
-            )
 
         self._trace(
             "session_start",
-            f"=== Session {session_id} 唤醒 ({signal.reason.value}{snap_desc}) ===",
+            f"=== Session {session_id} 唤醒 ({signal.reason.value}{budget.trace_summary}) ===",
         )
 
         steps = 0
         soft_reminded = False
         idle_text_turns = 0
         close_reason = "completed"
+        focus_chat_id: str | None = None
+        next_wake_hint = "rest"
 
         try:
-            while steps < max_steps:
+            while steps < (ctx.max_steps_override or self._cfg.session.max_steps):
+                cur_max_steps = ctx.max_steps_override or self._cfg.session.max_steps
+                cur_max_dur = ctx.max_duration_override or self._cfg.session.max_duration_sec
                 elapsed = time.time() - started_at
-                if elapsed >= max_dur:
+                if elapsed >= cur_max_dur:
                     close_reason = "max_duration_reached"
                     break
 
@@ -139,7 +131,6 @@ class AgentSessionRunner:
                 if resp.content:
                     self._trace("thought", f"[内心] {resp.content.strip()}")
 
-                # 构造标准 assistant 消息回写对话历史
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content or ""}
                 if resp.tool_calls:
                     assistant_msg["tool_calls"] = [
@@ -155,7 +146,6 @@ class AgentSessionRunner:
                     ]
                 messages.append(assistant_msg)
 
-                # 若模型本轮只吐了内心思考、没有调用任何工具：轻柔提醒一次，连续两次则自动收尾
                 if not resp.tool_calls:
                     idle_text_turns += 1
                     if idle_text_turns >= 2:
@@ -181,7 +171,6 @@ class AgentSessionRunner:
 
                 idle_text_turns = 0
 
-                # 顺序执行本轮全部工具调用，并将旁路提醒与预算软提示附着在最后一条结果后
                 for idx, tc in enumerate(resp.tool_calls):
                     self._trace(
                         "tool_call",
@@ -197,9 +186,11 @@ class AgentSessionRunner:
                             extra_notes.append("[旁路新动态]\n" + "\n".join(f"- {n}" for n in notices))
 
                         cur_elapsed = time.time() - started_at
+                        live_max_steps = ctx.max_steps_override or self._cfg.session.max_steps
+                        live_max_dur = ctx.max_duration_override or self._cfg.session.max_duration_sec
                         if not soft_reminded and (
-                            steps >= int(max_steps * soft_ratio)
-                            or cur_elapsed >= max_dur * soft_ratio
+                            steps >= int(live_max_steps * soft_ratio)
+                            or cur_elapsed >= live_max_dur * soft_ratio
                         ):
                             soft_reminded = True
                             soft_hint = (
@@ -234,30 +225,22 @@ class AgentSessionRunner:
             close_reason = "error"
         finally:
             ended_at = time.time()
-            # 0. 向自我统计稳态控制器登记本轮运行耗时与实际发言时间戳
-            if self._homeostasis is not None:
-                self._homeostasis.record_session(
-                    started_at=started_at,
-                    ended_at=ended_at,
-                    sent_timestamps=[m.created_at for m in ctx.sent_messages],
-                )
-
-            # 1. 同步写入交接备忘 + 自动截取最后聚焦会话的最后 5-10 句原文尾巴
-            prev_handoff = self._memory.load_handoff()
-            focus_chat_id = ctx.focus_chat_id or prev_handoff.last_focus_chat_id
-            memo = ctx.close_payload.get("short_term_memo") or (
-                f"本轮因 {close_reason} 结束，共互动 {ctx.messages_sent_count} 条消息。"
+            # 1. 经由 BotState 同步落盘：社交电量遥测 + 短期交接截断 + 上一次唤醒行为记录
+            handoff, last_wake = self._state.finish_session(
+                session_id=session_id,
+                signal=signal,
+                started_at=started_at,
+                ended_at=ended_at,
+                steps=steps,
+                close_reason=close_reason,
+                focus_chat_id=ctx.focus_chat_id,
+                sent_messages=ctx.sent_messages,
+                close_payload=ctx.close_payload,
             )
-            mood = ctx.close_payload.get("mood") or prev_handoff.mood or "平静"
-            next_wake_hint = ctx.close_payload.get("next_wake_hint") or "normal"
+            focus_chat_id = handoff.last_focus_chat_id
+            next_wake_hint = last_wake.next_wake_hint
 
-            self._memory.build_and_save_handoff(
-                short_term_memo=memo,
-                mood=mood,
-                last_focus_chat_id=focus_chat_id,
-            )
-
-            # 2. 异步抛出 SessionClosedEvent（仅附带本轮实际观察到的消息区间，供后台巩固长期记忆）
+            # 2. 异步抛出 SessionClosedEvent（仅附带本轮实际观察到的消息区间，供后台巩固长期记忆与人物印象）
             self._bus.emit_session_closed(
                 SessionClosedEvent(
                     session_id=session_id,
@@ -266,7 +249,7 @@ class AgentSessionRunner:
                     close_reason=close_reason,
                     observed_spans=list(ctx.observed_spans),
                     sent_messages=list(ctx.sent_messages),
-                    short_term_memo=memo,
+                    short_term_memo=handoff.short_term_memo,
                 )
             )
             self._trace(

@@ -32,6 +32,7 @@ class ChatViewport:
     bottom_seq: int  # 当前屏幕能看到的最新一条消息 seq
     earlier_unread_start_seq: int = 0  # 进群时跳过的更早未读起点
     earlier_unread_end_seq: int = 0  # 进群时跳过的更早未读终点
+    initial_unread_count: int = 0  # 本次进群瞬间累计的未读条数（供动态翻阅上限计算）
 
 
 @dataclass(slots=True)
@@ -46,7 +47,11 @@ class ToolExecutionContext:
     observed_spans: list[ObservedSpan] = field(default_factory=list)
     active_dynamic_tools: set[str] = field(default_factory=set)
     messages_sent_count: int = 0
-    max_messages_override: int | None = None  # 由 Homeostasis 稳态控制器动态覆盖的本轮发言配额
+    max_messages_override: int | None = None  # 由 BotState 动态裁定的本轮发言配额（切入 ACTIVE 时可实时升级）
+    max_steps_override: int | None = None  # 由 BotState 动态裁定的本轮最大步数
+    max_duration_override: float | None = None  # 由 BotState 动态裁定的本轮最长持续秒数
+    session_active_mode: bool = False  # 当前 Session 是否已处于 ACTIVE 活跃连聊模式
+    is_admin_wake: bool = False  # 本次唤醒是否来自开发者消息
     sent_messages: list[Message] = field(default_factory=list)
     last_send_ts: float = 0.0
     should_close: bool = False

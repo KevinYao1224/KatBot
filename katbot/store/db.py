@@ -10,7 +10,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .models import ChatInfo, HandoffState, MemoryItem, Message, PlanItem, UnreadSummary, UserProfile
+from .models import (
+    ChatInfo,
+    HandoffState,
+    LastWakeRecord,
+    MemoryItem,
+    Message,
+    PlanItem,
+    UnreadSummary,
+    UserProfile,
+)
 
 
 def pack_embedding(vector: list[float] | None) -> bytes | None:
@@ -644,6 +653,102 @@ class KatBotDB:
         )
         self._conn.commit()
 
+    def list_skim_cache(self, chat_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """列出指定会话已缓存的中景速览印象（按最新区间倒序）。"""
+        rows = self._conn.execute(
+            """
+            SELECT start_seq, end_seq, impression, created_at
+            FROM skim_cache
+            WHERE chat_id = ?
+            ORDER BY end_seq DESC
+            LIMIT ?
+            """,
+            (chat_id, limit),
+        ).fetchall()
+        return [
+            {
+                "start_seq": int(r["start_seq"]),
+                "end_seq": int(r["end_seq"]),
+                "impression": str(r["impression"]),
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def list_chat_cursor_stats(self, limit: int = 100) -> list[dict[str, Any]]:
+        """汇总所有会话（含 active/left）的消息流游标、未读数与速览缓存统计（供 WebUI 观测）。"""
+        rows = self._conn.execute(
+            """
+            SELECT
+                c.chat_id,
+                c.chat_type,
+                c.name,
+                c.status,
+                c.last_active_at,
+                COALESCE(cur.last_read_seq, 0) AS last_read_seq,
+                COALESCE(cur.updated_at, 0.0) AS cursor_updated_at,
+                COALESCE(ms.latest_seq, 0) AS latest_seq,
+                COALESCE(ms.total_messages, 0) AS total_messages,
+                COALESCE(ms.unread_count, 0) AS unread_count,
+                COALESCE(ms.has_at_bot, 0) AS has_at_bot,
+                COALESCE(sk.skim_count, 0) AS skim_count
+            FROM chats c
+            LEFT JOIN chat_cursors cur ON cur.chat_id = c.chat_id
+            LEFT JOIN (
+                SELECT
+                    m.chat_id,
+                    MAX(m.seq) AS latest_seq,
+                    COUNT(m.seq) AS total_messages,
+                    SUM(CASE WHEN m.is_self = 0 AND m.seq > COALESCE(cu.last_read_seq, 0) THEN 1 ELSE 0 END) AS unread_count,
+                    MAX(CASE WHEN m.is_self = 0 AND m.seq > COALESCE(cu.last_read_seq, 0) THEN m.is_at_bot ELSE 0 END) AS has_at_bot
+                FROM messages m
+                LEFT JOIN chat_cursors cu ON cu.chat_id = m.chat_id
+                GROUP BY m.chat_id
+            ) ms ON ms.chat_id = c.chat_id
+            LEFT JOIN (
+                SELECT chat_id, COUNT(*) AS skim_count FROM skim_cache GROUP BY chat_id
+            ) sk ON sk.chat_id = c.chat_id
+            ORDER BY CASE WHEN c.status = 'active' THEN 0 ELSE 1 END ASC, c.last_active_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "chat_id": str(r["chat_id"]),
+                "chat_type": str(r["chat_type"]),
+                "name": str(r["name"]),
+                "status": str(r["status"]),
+                "last_active_at": float(r["last_active_at"]),
+                "last_read_seq": int(r["last_read_seq"]),
+                "cursor_updated_at": float(r["cursor_updated_at"]),
+                "latest_seq": int(r["latest_seq"]),
+                "total_messages": int(r["total_messages"]),
+                "unread_count": int(r["unread_count"]),
+                "has_at_bot": bool(r["has_at_bot"]),
+                "skim_count": int(r["skim_count"]),
+            }
+            for r in rows
+        ]
+
+    def list_memories_by_scope(
+        self, scope_type: str, scope_id: str, *, limit: int = 50
+    ) -> list[tuple[MemoryItem, bool]]:
+        """按作用域列出活跃记忆（含是否具备 embedding 向量标志）。"""
+        now = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE scope_type = ? AND scope_id = ?
+              AND status = 'active'
+              AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY importance DESC, last_accessed_at DESC
+            LIMIT ?
+            """,
+            (scope_type, scope_id, now, limit),
+        ).fetchall()
+        return [(self._row_to_memory(r), r["embedding"] is not None) for r in rows]
+
     # ------------------------------------------------------------------
     # 长期记忆（SQLite + FTS5）
     # ------------------------------------------------------------------
@@ -887,7 +992,7 @@ class KatBotDB:
 
     def clear_handoff(self) -> int:
         cnt = self.get_table_counts()["handoff"]
-        self._conn.execute("DELETE FROM runtime_state WHERE key = 'handoff'")
+        self._conn.execute("DELETE FROM runtime_state WHERE key IN ('handoff', 'last_wake')")
         self._conn.commit()
         return cnt
 
@@ -1075,6 +1180,42 @@ class KatBotDB:
                 "last_focus_chat_name": handoff.last_focus_chat_name,
                 "verbatim_tail": handoff.verbatim_tail,
                 "updated_at": handoff.updated_at,
+            },
+        )
+
+    def load_last_wake(self) -> LastWakeRecord | None:
+        raw = self.get_state("last_wake")
+        if not raw:
+            return None
+        return LastWakeRecord(
+            session_id=str(raw.get("session_id") or ""),
+            wake_reason=str(raw.get("wake_reason") or ""),
+            wake_summary=str(raw.get("wake_summary") or ""),
+            close_reason=str(raw.get("close_reason") or ""),
+            steps=int(raw.get("steps") or 0),
+            messages_sent=int(raw.get("messages_sent") or 0),
+            focus_chat_id=raw.get("focus_chat_id"),
+            focus_chat_name=str(raw.get("focus_chat_name") or ""),
+            next_wake_hint=str(raw.get("next_wake_hint") or "normal"),
+            started_at=float(raw.get("started_at") or 0.0),
+            ended_at=float(raw.get("ended_at") or 0.0),
+        )
+
+    def save_last_wake(self, record: LastWakeRecord) -> None:
+        self.set_state(
+            "last_wake",
+            {
+                "session_id": record.session_id,
+                "wake_reason": record.wake_reason,
+                "wake_summary": record.wake_summary,
+                "close_reason": record.close_reason,
+                "steps": record.steps,
+                "messages_sent": record.messages_sent,
+                "focus_chat_id": record.focus_chat_id,
+                "focus_chat_name": record.focus_chat_name,
+                "next_wake_hint": record.next_wake_hint,
+                "started_at": record.started_at,
+                "ended_at": record.ended_at,
             },
         )
 

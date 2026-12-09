@@ -1,4 +1,4 @@
-"""KatBot 顶层应用装配器（KatBotApp）：将 Plane 1 与 Plane 2 清晰粘合在一起。"""
+"""KatBot 顶层应用装配器（KatBotApp）：将 Plane 1、统一状态模块（BotState）与 Plane 2 清晰粘合。"""
 
 from __future__ import annotations
 
@@ -13,23 +13,24 @@ from .config import KatBotConfig
 from .llm.base import BaseLLMClient
 from .llm.mock_llm import MockLLMClient
 from .llm.openai_client import OpenAICompatibleLLMClient
-from .memory.manager import MemoryManager
-from .memory.profiles import UserProfileManager
 from .prompts.manager import PromptManager
 from .runtime.context import WakeContextBuilder
-from .runtime.homeostasis import HomeostasisMonitor
-from .runtime.rhythm import RhythmEngine
 from .runtime.scheduler import CognitiveScheduler
 from .runtime.session import AgentSessionRunner, SessionOutcome, TraceCallback
 from .skills.manager import SkillManager
+from .state.long_term import LongTermMemoryState
+from .state.manager import BotState
+from .state.people import PeopleStateManager
+from .state.psyche import HomeostasisMonitor, RhythmEngine
 from .store.db import KatBotDB
 from .store.models import Message, WakeReason, WakeSignal
 from .tools.builtin_chat import register_chat_tools
-from .tools.builtin_memory import register_memory_and_skill_tools
+from .tools.builtin_memory import register_skill_tool
 from .tools.registry import ToolBroker
 from .transport.base import BaseTransport
 from .transport.mock import MockTransport
 from .transport.onebot_ws import OneBotReverseWSTransport
+from .webui.server import WebUIServer, WebUITraceBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ class KatBotApp:
     ) -> None:
         self.cfg = cfg
 
-        # ---------- Plane 1：底座与能力层 ----------
+        # ---------- Plane 1：底座与统一状态层 ----------
         self.db = KatBotDB(cfg.db_path)
         self.bus = AsyncEventBus()
         self.prompts = PromptManager(cfg.prompts)
@@ -62,21 +63,19 @@ class KatBotApp:
 
         self.llm: BaseLLMClient = llm or self._build_llm(cfg)
         self.transport: BaseTransport = transport or self._build_transport(cfg)
-        self.profiles = UserProfileManager(self.db, cfg.profiles, cfg.bot)
-        self.memory = MemoryManager(
-            self.db,
-            self.llm,
-            cfg.memory,
-            cfg.horizon,
-            prompts=self.prompts,
-            bot_cfg=self.cfg.bot,
-            profiles=self.profiles,
-        )
         self.skills = SkillManager(cfg.skills_dir)
         self.broker = ToolBroker()
         self.capabilities: list[Capability] = []
 
-        # 注册内置核心工具（聊天视野 / 连聊 / 退场 / 记忆 / 人物档案 / 计划 / Skill）
+        # 独立统一状态模块：收口短期截断、上次唤醒、计划栈、长期记忆、人物档案与身心/社交电量
+        self.state = BotState(
+            cfg=self.cfg,
+            db=self.db,
+            llm=self.llm,
+            prompts=self.prompts,
+        )
+
+        # 注册工具：聊天视野工具 + 状态模块工具 + Skill 按需加载工具
         register_chat_tools(
             self.broker,
             cfg=self.cfg,
@@ -85,52 +84,59 @@ class KatBotApp:
             llm=self.llm,
             bus=self.bus,
             prompts=self.prompts,
-            profiles=self.profiles,
+            state=self.state,
         )
-        register_memory_and_skill_tools(
-            self.broker,
-            db=self.db,
-            memory=self.memory,
-            skills=self.skills,
-            profiles=self.profiles,
-        )
+        self.state.register_tools(self.broker)
+        register_skill_tool(self.broker, skills=self.skills)
 
         # 默认挂载内置源码扩展，也可由外部完全自定义传入
         default_caps: list[Capability] = [FunDiceCapability(), SelfOverviewCapability()]
         for cap in (capabilities if capabilities is not None else default_caps):
             self.register_capability(cap)
 
-        # ---------- Plane 2：调度与认知会话层 ----------
-        self.rhythm = RhythmEngine(cfg.rhythm)
-        self.homeostasis = HomeostasisMonitor(self.db, cfg.homeostasis, cfg.session)
+        # 独立状态观测 WebUI 与实时 Trace 环形缓冲区
+        self.trace_buffer = WebUITraceBuffer(maxlen=250)
+
+        def _combined_trace(kind: str, text: str) -> None:
+            self.trace_buffer.append(kind, text)
+            if on_trace is not None:
+                on_trace(kind, text)
+
+        self.webui: WebUIServer | None = (
+            WebUIServer(
+                self,
+                host=self.cfg.webui.host,
+                port=self.cfg.webui.port,
+                trace_buffer=self.trace_buffer,
+            )
+            if self.cfg.webui.enabled
+            else None
+        )
+
+        # ---------- Plane 2：调度与认知会话层（全部经由 self.state 获取/更新内部状态） ----------
         self.context_builder = WakeContextBuilder(
             cfg=self.cfg,
             db=self.db,
-            memory=self.memory,
+            state=self.state,
             skills=self.skills,
-            rhythm=self.rhythm,
             prompts=self.prompts,
-            homeostasis=self.homeostasis,
         )
         self.session_runner = AgentSessionRunner(
             cfg=self.cfg,
             llm=self.llm,
             broker=self.broker,
             context_builder=self.context_builder,
-            memory=self.memory,
+            state=self.state,
             bus=self.bus,
             prompts=self.prompts,
-            homeostasis=self.homeostasis,
-            on_trace=on_trace,
+            on_trace=_combined_trace,
         )
         self.scheduler = CognitiveScheduler(
             cfg=self.cfg,
             db=self.db,
             bus=self.bus,
-            rhythm=self.rhythm,
+            state=self.state,
             runner=self.session_runner,
-            memory=self.memory,
-            homeostasis=self.homeostasis,
             wake_blocks_provider=self._collect_capability_wake_blocks,
             rest_maintenance_hook=self._run_capability_rest_ticks,
         )
@@ -140,8 +146,28 @@ class KatBotApp:
         self.transport.set_on_message(self._handle_incoming_message)
         self.transport.set_on_group_event(self._handle_group_event)
         self.transport.set_on_groups_sync(self._handle_groups_sync)
-        # 2) Session 结束 -> 异步交由记忆系统后台沉淀（所见即所记）
-        self.bus.on_session_closed(self.memory.handle_session_closed)
+        # 2) Session 结束 -> 异步交由统一状态模块后台沉淀长期记忆与人物印象（所见即所记）
+        self.bus.on_session_closed(self.state.handle_session_closed)
+
+    # ------------------------------------------------------------------
+    # 向后兼容属性（统一代理至 self.state 内部子域，无额外实例）
+    # ------------------------------------------------------------------
+
+    @property
+    def memory(self) -> LongTermMemoryState:
+        return self.state.long_term
+
+    @property
+    def profiles(self) -> PeopleStateManager:
+        return self.state.people
+
+    @property
+    def rhythm(self) -> RhythmEngine:
+        return self.state.psyche.rhythm
+
+    @property
+    def homeostasis(self) -> HomeostasisMonitor:
+        return self.state.psyche.homeostasis
 
     @staticmethod
     def _build_llm(cfg: KatBotConfig) -> BaseLLMClient:
@@ -181,31 +207,28 @@ class KatBotApp:
     async def _handle_incoming_message(self, msg: Message, chat_name: str) -> None:
         """Plane 1 入站主路径：毫秒级落盘 + 非阻塞派发，绝不等待大模型。"""
         saved = self.db.append_message(msg, chat_name=chat_name)
-        # 通知正在 listen_chat 的连续对话等待器
         self.bus.notify_chat_message(saved)
 
-        # 旁路通知源码扩展（非阻塞异步派发）
         for cap in self.capabilities:
             asyncio.create_task(self._safe_cap_on_message(cap, saved))
 
-        # 判断是否属于需要立即唤醒 / 旁路打断的特殊消息
         is_admin = self.cfg.bot.is_admin(saved.sender_id)
         is_special_private = (
             saved.chat_type == "private"
             and saved.sender_id in self.cfg.bot.special_private_ids
         )
-        # 0-Token 首次见面硬编码唯一命名 + 刷新群名片/昵称别名（绝不放到对话 Session 中）
+        # 经由统一状态模块：0-Token 首次见面硬编码唯一命名 + 刷新群名片/昵称别名
         raw_sender = saved.raw.get("sender") if isinstance(saved.raw, dict) else None
         raw_card = str(raw_sender.get("card") or "") if isinstance(raw_sender, dict) else ""
         raw_nick = str(raw_sender.get("nickname") or "") if isinstance(raw_sender, dict) else ""
-        self.profiles.observe_sender(
+        self.state.observe_incoming_sender(
             saved.sender_id,
             saved.sender_name,
             card=raw_card,
             raw_nickname=raw_nick,
             is_admin=is_admin,
         )
-        speaker_label = self.profiles.format_speaker_label(saved.sender_id, saved.sender_name)
+        speaker_label = self.state.format_speaker_label(saved.sender_id, saved.sender_name)
 
         if is_admin:
             dm_hint = "（开发者私聊，请必然回应）" if saved.chat_type == "private" else ""
@@ -229,8 +252,7 @@ class KatBotApp:
                 )
             )
         elif saved.is_at_bot:
-            # 普通群友 @ 走个体硬性概率门控（默认 50% 忽略 + 单人频率负反馈 + 好感修正）
-            accepted, ev = self.profiles.roll_at_acceptance(
+            accepted, ev = self.state.roll_at_acceptance(
                 saved.sender_id, now=saved.created_at
             )
             if not accepted:
@@ -259,8 +281,7 @@ class KatBotApp:
                 )
             )
             if submitted:
-                self.profiles.record_at_success(saved.sender_id, now=saved.created_at)
-        # 其他普通群聊/普通私聊消息仅静默留在蓄水池中，等待节律心跳自然查阅
+                self.state.record_at_success(saved.sender_id, now=saved.created_at)
 
     async def _handle_groups_sync(self, groups: list[tuple[str, str]]) -> None:
         """启动连上 LLBot 后同步当前在群列表，自动对齐离线期间的进/退群。"""
@@ -323,10 +344,14 @@ class KatBotApp:
 
     async def start(self) -> None:
         await self.transport.start()
+        if self.webui is not None:
+            await self.webui.start()
         await self.scheduler.start()
 
     async def stop(self) -> None:
         await self.scheduler.stop()
+        if self.webui is not None:
+            await self.webui.stop()
         await self.transport.stop()
         await self.bus.wait_background_tasks(timeout=5.0)
         await self.llm.close()

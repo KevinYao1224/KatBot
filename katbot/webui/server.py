@@ -1,0 +1,737 @@
+"""KatBot 独立只读状态观测 WebUI HTTP 服务（纯标准库 asyncio，默认监听 127.0.0.1:3090）。
+
+设计原则：
+1. 零重型依赖（不引入 FastAPI/Flask/aiohttp），复用主事件循环，常驻额外内存 < 1 MB；
+2. 严格只读 + 脱敏：不修改业务状态（RAG 手动搜索传 touch=False 不污染访问计数），绝不输出 API Key / Token；
+3. 与模型搜索行为 100% 同源：RAG 检索直接调用 `app.state.long_term.recall_detailed(..., touch=False)`；
+4. 默认仅绑定回环地址 `127.0.0.1:3090`，适合通过 SSH 端口转发拉回本地浏览器检查。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import deque
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .. import __version__
+from ..store.models import MemoryItem, UserProfile
+
+if TYPE_CHECKING:
+    from ..app import KatBotApp
+
+logger = logging.getLogger(__name__)
+
+_DASHBOARD_PATH = Path(__file__).resolve().parent / "dashboard.html"
+
+_STATUS_TEXT = {
+    200: "OK",
+    400: "Bad Request",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    500: "Internal Server Error",
+}
+
+
+class WebUITraceBuffer:
+    """轻量内存环形日志缓冲区（保存最近 N 条 Session CoT / Tool 轨迹，零磁盘开销）。"""
+
+    def __init__(self, maxlen: int = 250) -> None:
+        self._items: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq: int = 0
+
+    def append(self, kind: str, text: str) -> None:
+        self._seq += 1
+        self._items.append(
+            {
+                "id": self._seq,
+                "ts": time.time(),
+                "kind": str(kind or "info"),
+                "text": str(text or ""),
+            }
+        )
+
+    def list_recent(self, limit: int = 120) -> list[dict[str, Any]]:
+        n = max(1, min(250, limit))
+        items = list(self._items)
+        return items[-n:]
+
+
+def _serialize_memory_item(
+    item: MemoryItem,
+    *,
+    retention: float,
+    has_embedding: bool,
+) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "scope_type": item.scope_type,
+        "scope_id": item.scope_id,
+        "category": item.category,
+        "content": item.content,
+        "keywords": item.keywords,
+        "importance": round(item.importance, 3),
+        "confidence": round(item.confidence, 3),
+        "retention": round(retention, 4),
+        "access_count": item.access_count,
+        "created_at": item.created_at,
+        "last_accessed_at": item.last_accessed_at,
+        "expires_at": item.expires_at,
+        "status": item.status,
+        "has_embedding": has_embedding,
+    }
+
+
+def _serialize_at_gate(ev: Any) -> dict[str, Any]:
+    return {
+        "user_id": ev.user_id,
+        "exempt": ev.exempt,
+        "accept_prob": ev.accept_prob,
+        "ignore_prob": ev.ignore_prob,
+        "base_prob": ev.base_prob,
+        "rate_factor": ev.rate_factor,
+        "spam_factor": ev.spam_factor,
+        "affinity_mult": ev.affinity_mult,
+        "success_60m": ev.success_60m,
+        "attempts_15m": ev.attempts_15m,
+        "normal_msgs_60m": ev.normal_msgs_60m,
+        "target_per_hour": ev.target_per_hour,
+        "affinity": ev.affinity,
+    }
+
+
+def _serialize_user_summary(
+    prof: UserProfile,
+    ev: Any,
+    *,
+    is_admin: bool,
+    is_special: bool,
+) -> dict[str, Any]:
+    return {
+        "user_id": prof.user_id,
+        "canonical_name": prof.canonical_name or prof.last_nickname or prof.user_id,
+        "last_nickname": prof.last_nickname,
+        "aliases": list(prof.aliases),
+        "impression": prof.impression,
+        "familiarity": prof.familiarity,
+        "affinity": round(prof.affinity, 3),
+        "is_admin": is_admin,
+        "is_special": is_special,
+        "updated_at": prof.updated_at,
+        "at_gate": _serialize_at_gate(ev),
+    }
+
+
+class WebUIServer:
+    """纯 asyncio 异步只读观测 WebUI 服务器。"""
+
+    def __init__(
+        self,
+        app: KatBotApp,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 3090,
+        trace_buffer: WebUITraceBuffer | None = None,
+    ) -> None:
+        self._app = app
+        self._host = host
+        self._port = int(port)
+        self._trace_buffer = trace_buffer or WebUITraceBuffer()
+        self._server: asyncio.AbstractServer | None = None
+        self._started_at: float = time.time()
+        self._bound_port: int = self._port
+
+    @property
+    def bound_port(self) -> int:
+        return self._bound_port
+
+    @property
+    def url(self) -> str:
+        return f"http://{self._host}:{self._bound_port}"
+
+    async def start(self) -> None:
+        if self._server is not None:
+            return
+        self._started_at = time.time()
+        self._server = await asyncio.start_server(
+            self._handle_client,
+            host=self._host,
+            port=self._port,
+        )
+        sockets = self._server.sockets or []
+        if sockets:
+            self._bound_port = int(sockets[0].getsockname()[1])
+        logger.info("状态观测 WebUI 已启动: http://%s:%d", self._host, self._bound_port)
+
+    async def stop(self) -> None:
+        if self._server is None:
+            return
+        self._server.close()
+        await self._server.wait_closed()
+        self._server = None
+        logger.info("状态观测 WebUI 已停止")
+
+    # ------------------------------------------------------------------
+    # HTTP/1.1 轻量解析与响应发送
+    # ------------------------------------------------------------------
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not raw_line:
+                return
+            req_line = raw_line.decode("latin-1", errors="replace").strip()
+            parts = req_line.split(" ", 2)
+            if len(parts) < 2:
+                await self._write_json(writer, 400, {"error": "Malformed HTTP request"})
+                return
+            method, target = parts[0].upper(), parts[1]
+
+            # 消费请求头（限制最大行数防异常连接）
+            for _ in range(64):
+                hdr = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+
+            if method not in ("GET", "HEAD"):
+                await self._write_json(writer, 405, {"error": "Read-only WebUI: only GET is allowed"})
+                return
+
+            parsed = urlsplit(target)
+            path = parsed.path or "/"
+            query = parse_qs(parsed.query, keep_blank_values=True)
+
+            await self._dispatch(writer, method, path, query)
+        except asyncio.TimeoutError:
+            pass
+        except Exception as exc:
+            logger.exception("WebUI 处理请求异常: %s", exc)
+            try:
+                await self._write_json(writer, 500, {"error": f"Internal error: {exc}"})
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _write_response(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        content_type: str,
+        body: bytes,
+        *,
+        head_only: bool = False,
+    ) -> None:
+        reason = _STATUS_TEXT.get(status, "OK")
+        headers = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+        writer.write(headers)
+        if not head_only and body:
+            writer.write(body)
+        await writer.drain()
+
+    async def _write_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        payload: Any,
+        *,
+        head_only: bool = False,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        await self._write_response(
+            writer, status, "application/json; charset=utf-8", body, head_only=head_only
+        )
+
+    # ------------------------------------------------------------------
+    # 路由分发
+    # ------------------------------------------------------------------
+
+    async def _dispatch(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+    ) -> None:
+        head_only = method == "HEAD"
+
+        if path in ("/", "/index.html"):
+            html_bytes = _DASHBOARD_PATH.read_bytes()
+            await self._write_response(
+                writer, 200, "text/html; charset=utf-8", html_bytes, head_only=head_only
+            )
+            return
+
+        if path == "/api/overview":
+            await self._write_json(writer, 200, self._build_overview(), head_only=head_only)
+            return
+
+        if path == "/api/chats":
+            await self._write_json(writer, 200, self._build_chats(), head_only=head_only)
+            return
+
+        if path.startswith("/api/chats/") and path.endswith("/messages"):
+            raw_cid = path[len("/api/chats/") : -len("/messages")]
+            chat_id = unquote(raw_cid)
+            limit = self._parse_int(query, "limit", default=40, lo=1, hi=200)
+            data = self._build_chat_messages(chat_id, limit=limit)
+            if data is None:
+                await self._write_json(writer, 404, {"error": f"Chat not found: {chat_id}"})
+                return
+            await self._write_json(writer, 200, data, head_only=head_only)
+            return
+
+        if path == "/api/memories":
+            status = (query.get("status") or ["active"])[0].strip().lower() or "active"
+            if status not in ("active", "archived", "invalidated", "all"):
+                status = "active"
+            scope = (query.get("scope") or [""])[0].strip().lower()
+            category = (query.get("category") or [""])[0].strip().lower()
+            limit = self._parse_int(query, "limit", default=120, lo=1, hi=500)
+            await self._write_json(
+                writer,
+                200,
+                self._build_memories(status=status, scope=scope, category=category, limit=limit),
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/memories/search":
+            q = (query.get("q") or [""])[0].strip()
+            top_k = self._parse_int(
+                query, "top_k", default=self._app.cfg.memory.recall_default_top_k, lo=1, hi=30
+            )
+            data = await self._build_memory_search(q, top_k=top_k)
+            await self._write_json(writer, 200, data, head_only=head_only)
+            return
+
+        if path == "/api/users":
+            await self._write_json(writer, 200, self._build_users(), head_only=head_only)
+            return
+
+        if path.startswith("/api/users/"):
+            user_id = unquote(path[len("/api/users/") :]).strip("/")
+            data = await self._build_user_detail(user_id)
+            if data is None:
+                await self._write_json(writer, 404, {"error": f"User profile not found: {user_id}"})
+                return
+            await self._write_json(writer, 200, data, head_only=head_only)
+            return
+
+        if path == "/api/traces":
+            limit = self._parse_int(query, "limit", default=120, lo=1, hi=250)
+            await self._write_json(
+                writer,
+                200,
+                {"now": time.time(), "traces": self._trace_buffer.list_recent(limit=limit)},
+                head_only=head_only,
+            )
+            return
+
+        await self._write_json(writer, 404, {"error": f"Not found: {path}"})
+
+    @staticmethod
+    def _parse_int(
+        query: dict[str, list[str]], key: str, *, default: int, lo: int, hi: int
+    ) -> int:
+        raw = (query.get(key) or [""])[0].strip()
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return default
+        return max(lo, min(hi, val))
+
+    # ------------------------------------------------------------------
+    # 各接口数据聚合（全部经由 app.state 与 app.db 只读读取，绝不泄露密钥）
+    # ------------------------------------------------------------------
+
+    def _build_overview(self) -> dict[str, Any]:
+        app = self._app
+        now = time.time()
+        state = app.state
+        rhythm = state.psyche.rhythm
+        rhythm.maybe_decay(now)
+
+        # 同时计算非活跃态与活跃态两套稳态配额，方便开发者一眼对比
+        h_rest = state.psyche.homeostasis.evaluate(now, is_active=False)
+        h_active = state.psyche.homeostasis.evaluate(now, is_active=True)
+        h_cur = h_active if rhythm.state.value == "active" else h_rest
+
+        # 将 fatigue ∈ [-0.4, 1.0] 映射为直观的精力值 0~100%（fatigue=-0.4 -> 100%, 0 -> 75%, 1.0 -> 0%）
+        energy_pct = round(max(0.0, min(100.0, (1.0 - h_cur.fatigue) / 1.4 * 100.0)), 1)
+
+        handoff = state.short_term.load_handoff()
+        last_wake = state.short_term.load_last_wake()
+        all_plans = state.plans.list_all(limit=100)
+        pending_plans = [p for p in all_plans if p.status == "pending"]
+        other_plans = [p for p in reversed(all_plans) if p.status != "pending"][:15]
+
+        emb_cfg = app.cfg.llm.resolve_embedding()
+        models_info = {
+            "provider": app.cfg.llm.provider,
+            "main": app.cfg.llm.route("main").model,
+            "skim": app.cfg.llm.route("skim").model,
+            "memory": app.cfg.llm.route("memory").model,
+            "embedding": emb_cfg.model if emb_cfg else "(未启用 / 纯 FTS5)",
+        }
+
+        recent_sessions = state.psyche.homeostasis.get_recent_sessions(now)
+        recent_sessions.sort(key=lambda s: s["end"], reverse=True)
+
+        return {
+            "now": now,
+            "meta": {
+                "version": __version__,
+                "bot_name": app.cfg.bot.name,
+                "self_id": app.cfg.bot.self_id,
+                "uptime_sec": round(max(0.0, now - self._started_at), 1),
+                "prompt_pack": app.cfg.prompts.pack,
+                "prompt_chain": app.prompts.get_pack_chain(),
+                "skills": [
+                    {"name": s.name, "description": s.description, "tools": list(s.tools)}
+                    for s in app.skills.list_skills()
+                ],
+                "models": models_info,
+                "rhythm_cfg": {
+                    "active_tick_min_sec": app.cfg.rhythm.active_tick_min_sec,
+                    "active_tick_max_sec": app.cfg.rhythm.active_tick_max_sec,
+                    "active_brief_rest_min_sec": app.cfg.rhythm.active_brief_rest_min_sec,
+                    "active_brief_rest_max_sec": app.cfg.rhythm.active_brief_rest_max_sec,
+                    "rest_tick_min_sec": app.cfg.rhythm.rest_tick_min_sec,
+                    "rest_tick_max_sec": app.cfg.rhythm.rest_tick_max_sec,
+                    "active_idle_decay_sec": app.cfg.rhythm.active_idle_decay_sec,
+                    "active_max_duration_sec": app.cfg.rhythm.active_max_duration_sec,
+                    "sleep_start_hour": app.cfg.rhythm.sleep_start_hour,
+                    "sleep_end_hour": app.cfg.rhythm.sleep_end_hour,
+                    "at_wake_cooldown_sec": app.cfg.rhythm.at_wake_cooldown_sec,
+                },
+                "session_cfg": {
+                    "max_messages_sent": app.cfg.session.max_messages_sent,
+                    "max_steps": app.cfg.session.max_steps,
+                    "max_duration_sec": app.cfg.session.max_duration_sec,
+                    "active_max_messages_sent": app.cfg.session.active_max_messages_sent,
+                    "active_max_steps": app.cfg.session.active_max_steps,
+                    "active_max_duration_sec": app.cfg.session.active_max_duration_sec,
+                    "default_listen_wait_sec": app.cfg.session.default_listen_wait_sec,
+                    "max_listen_wait_sec": app.cfg.session.max_listen_wait_sec,
+                },
+                "horizon_cfg": {
+                    "open_chat_latest_count": app.cfg.horizon.open_chat_latest_count,
+                    "scroll_page_size": app.cfg.horizon.scroll_page_size,
+                    "near_max_messages": app.cfg.horizon.near_max_messages,
+                    "near_max_age_sec": app.cfg.horizon.near_max_age_sec,
+                    "mid_max_messages": app.cfg.horizon.mid_max_messages,
+                    "mid_max_age_sec": app.cfg.horizon.mid_max_age_sec,
+                    "dynamic_near_max_mult": app.cfg.horizon.dynamic_near_max_mult,
+                    "dynamic_near_age_max_mult": app.cfg.horizon.dynamic_near_age_max_mult,
+                    "dynamic_mid_max_mult": app.cfg.horizon.dynamic_mid_max_mult,
+                },
+            },
+            "counts": app.db.get_table_counts(),
+            "runtime": {
+                "session_active": app.scheduler.is_session_active,
+                "last_at_wake_at": app.scheduler._last_at_wake_at,
+                "current_at_cooldown_sec": round(state.compute_at_cooldown(now), 1),
+                "catchup_bonus": state.compute_catchup_bonus(now),
+            },
+            "psyche": {
+                "rhythm": {
+                    "state": rhythm.state.value,
+                    "state_label": rhythm.state_label(),
+                    "is_sleep_hour": rhythm.is_sleep_hour(now),
+                    "active_since": rhythm.active_since,
+                    "active_elapsed_sec": (
+                        round(max(0.0, now - rhythm.active_since), 1)
+                        if rhythm.active_since > 0 and rhythm.state.value == "active"
+                        else 0.0
+                    ),
+                    "last_interaction_at": rhythm.last_interaction_at,
+                    "idle_sec": (
+                        round(max(0.0, now - rhythm.last_interaction_at), 1)
+                        if rhythm.last_interaction_at > 0
+                        else None
+                    ),
+                    "has_brief_rest_override": rhythm.has_one_shot_override,
+                },
+                "homeostasis": {
+                    "enabled": app.cfg.homeostasis.enabled,
+                    "energy_pct": energy_pct,
+                    "fatigue": h_cur.fatigue,
+                    "state_label": h_cur.state_label,
+                    "msgs_15m": h_cur.msgs_15m,
+                    "msgs_60m": h_cur.msgs_60m,
+                    "active_ratio_30m": round(h_cur.active_ratio_30m, 4),
+                    "quiet_minutes": round(h_cur.quiet_minutes, 1),
+                    "min_unread_to_wake_rest": h_rest.min_unread_to_wake,
+                    "min_unread_to_wake_active": h_active.min_unread_to_wake,
+                    "tick_multiplier": h_cur.tick_multiplier,
+                    "at_cooldown_multiplier": h_cur.at_cooldown_multiplier,
+                    "effective_max_messages_rest": h_rest.effective_max_messages,
+                    "effective_max_messages_active": h_active.effective_max_messages,
+                    "effective_max_steps_rest": h_rest.effective_max_steps,
+                    "effective_max_steps_active": h_active.effective_max_steps,
+                    "recent_sessions": recent_sessions[:25],
+                },
+            },
+            "short_term": {
+                "handoff": {
+                    "short_term_memo": handoff.short_term_memo,
+                    "mood": handoff.mood,
+                    "last_focus_chat_id": handoff.last_focus_chat_id,
+                    "last_focus_chat_name": handoff.last_focus_chat_name,
+                    "verbatim_tail": handoff.verbatim_tail,
+                    "updated_at": handoff.updated_at,
+                },
+                "last_wake": (
+                    {
+                        "session_id": last_wake.session_id,
+                        "wake_reason": last_wake.wake_reason,
+                        "wake_summary": last_wake.wake_summary,
+                        "close_reason": last_wake.close_reason,
+                        "steps": last_wake.steps,
+                        "messages_sent": last_wake.messages_sent,
+                        "focus_chat_id": last_wake.focus_chat_id,
+                        "focus_chat_name": last_wake.focus_chat_name,
+                        "next_wake_hint": last_wake.next_wake_hint,
+                        "started_at": last_wake.started_at,
+                        "ended_at": last_wake.ended_at,
+                        "duration_sec": round(max(0.0, last_wake.ended_at - last_wake.started_at), 2),
+                    }
+                    if last_wake is not None
+                    else None
+                ),
+            },
+            "plans": {
+                "pending": [
+                    {
+                        "id": p.id,
+                        "content": p.content,
+                        "due_at": p.due_at,
+                        "chat_id": p.chat_id,
+                        "status": p.status,
+                        "created_at": p.created_at,
+                    }
+                    for p in pending_plans
+                ],
+                "history": [
+                    {
+                        "id": p.id,
+                        "content": p.content,
+                        "due_at": p.due_at,
+                        "chat_id": p.chat_id,
+                        "status": p.status,
+                        "created_at": p.created_at,
+                    }
+                    for p in other_plans
+                ],
+            },
+        }
+
+    def _build_chats(self) -> dict[str, Any]:
+        return {
+            "now": time.time(),
+            "chats": self._app.db.list_chat_cursor_stats(limit=100),
+        }
+
+    def _build_chat_messages(self, chat_id: str, *, limit: int = 40) -> dict[str, Any] | None:
+        chat = self._app.db.get_chat(chat_id)
+        if chat is None:
+            return None
+        cursor_seq = self._app.db.get_read_cursor(chat_id)
+        latest_seq = self._app.db.get_latest_seq(chat_id)
+        msgs = self._app.db.get_latest_messages(chat_id, limit=limit)
+        formatted = []
+        for m in msgs:
+            speaker = (
+                f"我 ({self._app.cfg.bot.name})"
+                if m.is_self
+                else self._app.state.format_speaker_label(m.sender_id, m.sender_name)
+            )
+            formatted.append(
+                {
+                    "seq": m.seq,
+                    "sender_id": m.sender_id,
+                    "sender_name": m.sender_name,
+                    "speaker_label": speaker,
+                    "is_self": m.is_self,
+                    "is_at_bot": m.is_at_bot,
+                    "content": m.content,
+                    "created_at": m.created_at,
+                    "is_unread": (not m.is_self) and (m.seq > cursor_seq),
+                }
+            )
+        return {
+            "now": time.time(),
+            "chat": {
+                "chat_id": chat.chat_id,
+                "chat_type": chat.chat_type,
+                "name": chat.name,
+                "status": chat.status,
+                "last_active_at": chat.last_active_at,
+                "last_read_seq": cursor_seq,
+                "latest_seq": latest_seq,
+            },
+            "messages": formatted,
+            "skim_cache": self._app.db.list_skim_cache(chat_id, limit=20),
+        }
+
+    def _build_memories(
+        self, *, status: str, scope: str, category: str, limit: int
+    ) -> dict[str, Any]:
+        now = time.time()
+        rows = self._app.db.list_memories_with_embeddings(status=status, limit=2000)
+        # 按最近访问/创建倒序呈现，更贴合运维查看习惯
+        rows.sort(key=lambda pair: (pair[0].last_accessed_at, pair[0].id), reverse=True)
+        items: list[dict[str, Any]] = []
+        for item, emb in rows:
+            if scope and item.scope_type.lower() != scope:
+                continue
+            if category and item.category.lower() != category:
+                continue
+            ret = self._app.state.long_term.compute_retention(item, now)
+            items.append(
+                _serialize_memory_item(item, retention=ret, has_embedding=(emb is not None))
+            )
+            if len(items) >= limit:
+                break
+        return {
+            "now": now,
+            "total_returned": len(items),
+            "status": status,
+            "items": items,
+        }
+
+    async def _build_memory_search(self, query: str, *, top_k: int) -> dict[str, Any]:
+        """完全复用模型的 recall_detailed 混合检索通道（touch=False 只读，不污染计数）。"""
+        res = await self._app.state.long_term.recall_detailed(query, top_k=top_k, touch=False)
+        hits_payload = []
+        for hit in res.hits:
+            hits_payload.append(
+                {
+                    "item": _serialize_memory_item(
+                        hit.item,
+                        retention=hit.retention_score,
+                        has_embedding=hit.has_embedding,
+                    ),
+                    "final_score": hit.final_score,
+                    "relevance_score": hit.relevance_score,
+                    "retention_score": hit.retention_score,
+                    "fts_rank": hit.fts_rank,
+                    "fts_rel": hit.fts_rel,
+                    "vec_rank": hit.vec_rank,
+                    "vec_sim": hit.vec_sim,
+                }
+            )
+        return {
+            "now": time.time(),
+            "query": res.query,
+            "mode": res.mode,
+            "embedding_used": res.embedding_used,
+            "top_k": top_k,
+            "hits": hits_payload,
+        }
+
+    def _build_users(self) -> dict[str, Any]:
+        now = time.time()
+        profs = self._app.state.people.list_all(limit=300)
+        users = []
+        for pr in profs:
+            ev = self._app.state.people.evaluate_at_gate(pr.user_id, now)
+            users.append(
+                _serialize_user_summary(
+                    pr,
+                    ev,
+                    is_admin=self._app.cfg.bot.is_admin(pr.user_id),
+                    is_special=(pr.user_id in self._app.cfg.bot.special_private_ids),
+                )
+            )
+        return {
+            "now": now,
+            "profiles_enabled": self._app.cfg.profiles.enabled,
+            "gate_config": {
+                "base_at_accept_prob": self._app.cfg.profiles.base_at_accept_prob,
+                "min_at_accept_prob": self._app.cfg.profiles.min_at_accept_prob,
+                "max_at_accept_prob": self._app.cfg.profiles.max_at_accept_prob,
+                "target_at_success_per_hour": self._app.cfg.profiles.target_at_success_per_hour,
+                "active_talker_bonus_cap": self._app.cfg.profiles.active_talker_bonus_cap,
+                "active_talker_log_weight": self._app.cfg.profiles.active_talker_log_weight,
+                "affinity_weight": self._app.cfg.profiles.affinity_weight,
+            },
+            "users": users,
+        }
+
+    async def _build_user_detail(self, user_id: str) -> dict[str, Any] | None:
+        now = time.time()
+        prof = self._app.state.people.get(user_id) or self._app.state.people.find(user_id)
+        if prof is None:
+            return None
+        ev = self._app.state.people.evaluate_at_gate(prof.user_id, now)
+
+        # 该用户专属作用域记忆
+        scoped_rows = self._app.db.list_memories_by_scope("user", prof.user_id, limit=50)
+        scoped_ids: set[int] = set()
+        scoped_memories = []
+        for item, has_emb in scoped_rows:
+            scoped_ids.add(item.id)
+            ret = self._app.state.long_term.compute_retention(item, now)
+            scoped_memories.append(
+                _serialize_memory_item(item, retention=ret, has_embedding=has_emb)
+            )
+
+        # 顺带执行一次只读 RAG 关联召回（不与专属记忆重复）
+        query_terms = " ".join(
+            dict.fromkeys(
+                t for t in (prof.canonical_name, prof.last_nickname, prof.user_id) if t
+            )
+        )
+        recall_res = await self._app.state.long_term.recall_detailed(
+            query_terms, top_k=6, touch=False
+        )
+        related_memories = []
+        for hit in recall_res.hits:
+            if hit.item.id in scoped_ids:
+                continue
+            related_memories.append(
+                {
+                    "item": _serialize_memory_item(
+                        hit.item,
+                        retention=hit.retention_score,
+                        has_embedding=hit.has_embedding,
+                    ),
+                    "final_score": hit.final_score,
+                }
+            )
+
+        summary = _serialize_user_summary(
+            prof,
+            ev,
+            is_admin=self._app.cfg.bot.is_admin(prof.user_id),
+            is_special=(prof.user_id in self._app.cfg.bot.special_private_ids),
+        )
+        summary["at_attempt_ts"] = list(reversed(prof.at_attempt_ts[-20:]))
+        summary["at_success_ts"] = list(reversed(prof.at_success_ts[-20:]))
+        summary["person_card_text"] = self._app.state.people.format_person_card(prof, now)
+
+        return {
+            "now": now,
+            "user": summary,
+            "scoped_memories": scoped_memories,
+            "related_memories": related_memories,
+        }

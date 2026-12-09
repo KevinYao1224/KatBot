@@ -42,9 +42,11 @@ def _make_test_config(
     cfg.horizon.near_max_age_sec = 3600
     cfg.horizon.mid_max_messages = 25
     cfg.horizon.mid_max_age_sec = 86400
+    cfg.horizon.dynamic_unread_near_ratio = 0.0
     cfg.session.listen_debounce_sec = 0.05
     cfg.session.default_listen_wait_sec = 3.0
     cfg.memory.enable_background_consolidation = False
+    cfg.webui.enabled = False
     return cfg
 
 
@@ -1337,6 +1339,475 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             await app.trigger_manual_wake()
             s2_call = [c for c in llm.call_history if c["role"] == "main"][-1]
             self.assertNotIn("rename_person", tool_names(s2_call))
+        finally:
+            await app.stop()
+
+    async def test_unified_bot_state_module_and_last_wake_record(self) -> None:
+        """验证独立统一状态模块 BotState：聚合 6 大状态域、记录上一次唤醒行为、调度器与 Session 统一经由 BotState 访问。"""
+        from katbot.state import BotState
+        from katbot.state.cli import clear_memory_data, export_memory_data, import_memory_data
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                # Session 1：进群发 1 句，加 1 条计划，主动退出
+                LLMResponse(tool_calls=[ToolCall("u1", "open_chat", {"chat_id": "group:9400"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("u2", "send_message", {"chat_id": "group:9400", "text": "刚看到消息"})
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "u3",
+                            "manage_plan",
+                            {"action": "add", "content": "晚点再看看群里有没有新梗", "delay_minutes": 30},
+                        )
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "u4",
+                            "close_session",
+                            {
+                                "short_term_memo": "回了一句并记了个稍后回群看看的计划。",
+                                "mood": "轻松",
+                                "next_wake_hint": "normal",
+                            },
+                        )
+                    ]
+                ),
+                # Session 2：醒来后立刻关闭，验证 Wake Observation 注入了上次唤醒行为与全部状态快照
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("u5", "close_session", {"short_term_memo": "第二次巡检结束"})
+                    ]
+                ),
+            ]
+        )
+        app, transport = self._build_app(llm)
+        try:
+            # 1. 验证调度器、上下文构建器与 Session 执行器均统一依赖唯一的 BotState 实例
+            self.assertIsInstance(app.state, BotState)
+            self.assertIs(app.scheduler._state, app.state)
+            self.assertIs(app.context_builder._state, app.state)
+            self.assertIs(app.session_runner._state, app.state)
+
+            await transport.inject_message(
+                chat_id="group:9400",
+                chat_name="状态测试群",
+                sender_id="40001",
+                sender_name="阿强",
+                content="有人在吗",
+            )
+            await app.state.long_term.anote_impression(
+                content="阿强喜欢半夜分享冷门独立游戏",
+                scope_type="user",
+                scope_id="40001",
+                category="preference",
+                keywords="阿强 独立游戏",
+                importance=0.8,
+            )
+
+            # Session 1 执行
+            outcome1 = await app.trigger_manual_wake(
+                reason=WakeReason.AT_BOT,
+                summary="阿强在状态测试群 @ 了你",
+                chat_id="group:9400",
+            )
+            self.assertEqual(outcome1.messages_sent, 1)
+
+            # 2. 验证 LastWakeRecord（上一次唤醒行为）已持久化到 BotState.short_term
+            lw = app.state.short_term.load_last_wake()
+            self.assertIsNotNone(lw)
+            self.assertEqual(lw.session_id, outcome1.session_id)
+            self.assertEqual(lw.wake_reason, WakeReason.AT_BOT.value)
+            self.assertEqual(lw.messages_sent, 1)
+            self.assertEqual(lw.close_reason, "model_closed")
+            self.assertEqual(lw.focus_chat_id, "group:9400")
+            self.assertEqual(lw.focus_chat_name, "状态测试群")
+
+            # 3. 验证 BotState.build_wake_snapshot 一次性聚合 6 大状态域
+            snap = app.state.build_wake_snapshot(
+                WakeSignal(reason=WakeReason.HEARTBEAT, summary="巡检")
+            )
+            self.assertEqual(snap.handoff.mood, "轻松")
+            self.assertIsNotNone(snap.last_wake)
+            self.assertEqual(len(snap.pending_plans), 1)
+            self.assertGreaterEqual(len(snap.serendipity_sparks), 1)
+            self.assertIn("社交电量", snap.rhythm_line)
+            self.assertIn("上次唤醒行为", snap.handoff_section)
+            self.assertIn("发了 1 句", snap.handoff_section)
+            self.assertIn("状态测试群", snap.handoff_section)
+
+            # 4. Session 2 醒来时，Wake Observation 中真实包含上次唤醒行为、短期截断、计划与随机联想
+            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="二次巡检")
+            s2_wake_msg = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"][1]["content"]
+            self.assertIn("上次唤醒行为", s2_wake_msg)
+            self.assertIn("被群友@醒", s2_wake_msg)
+            self.assertIn("晚点再看看群里有没有新梗", s2_wake_msg)
+            self.assertIn("冷门独立游戏", s2_wake_msg)
+        finally:
+            await app.stop()
+
+        # 5. 验证 CLI 导出/清空/导入完整保留 last_wake 记录
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        backup = self._tmp_dir / "state_backup.json"
+        export_memory_data(cfg, backup, fmt="json")
+        clear_memory_data(cfg, scope="handoff")
+        await import_memory_data(cfg, backup, replace=False)
+
+        from katbot.store.db import KatBotDB
+
+        db_check = KatBotDB(cfg.db_path)
+        try:
+            restored_lw = db_check.load_last_wake()
+            self.assertIsNotNone(restored_lw)
+            self.assertEqual(restored_lw.wake_reason, WakeReason.HEARTBEAT.value)
+            self.assertEqual(restored_lw.close_reason, "model_closed")
+        finally:
+            db_check.close()
+
+    async def test_decoupled_active_mode_higher_cap_brief_rest_and_30s_heartbeat(self) -> None:
+        """验证：回复消息与进入 ACTIVE 解耦、ACTIVE 允许连续发 7-8 条、结束后可选退出 ACTIVE / 歇十几秒再来一轮 / 按 30s 心跳巡检。"""
+        scripted: list[LLMResponse] = [
+            # Session 1 (RESTING): 回复 1 句，但显式选 next_mode='rest' -> 保持 RESTING，不进入 ACTIVE！
+            LLMResponse(tool_calls=[ToolCall("d1", "open_chat", {"chat_id": "group:9500"})]),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall("d2", "send_message", {"chat_id": "group:9500", "text": "随口回一句就撤"})
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "d3",
+                        "close_session",
+                        {"short_term_memo": "随口回了一句不想进活跃期", "next_mode": "rest"},
+                    )
+                ]
+            ),
+            # Session 2 (RESTING -> 主动 enter_active=True 切入 ACTIVE): 连续发 7 条消息，收尾选 active_soon（歇十几秒再来一轮）
+            LLMResponse(tool_calls=[ToolCall("d4", "open_chat", {"chat_id": "group:9500"})]),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        "d5",
+                        "send_message",
+                        {"chat_id": "group:9500", "text": "聊到兴头上了第1句", "enter_active": True},
+                    )
+                ]
+            ),
+        ]
+        for idx in range(2, 8):
+            scripted.append(
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            f"d_msg_{idx}",
+                            "send_message",
+                            {"chat_id": "group:9500", "text": f"活跃连聊第{idx}句"},
+                        )
+                    ]
+                )
+            )
+        scripted.extend(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "d_close2",
+                            "close_session",
+                            {"short_term_memo": "连发了7句，歇十几秒再看一轮", "next_mode": "active_soon"},
+                        )
+                    ]
+                ),
+                # Session 3 (已在 ACTIVE): 发 1 句后选择 next_mode='active'（继续保持 30s 活跃心跳）
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("d_s3_1", "send_message", {"chat_id": "group:9500", "text": "歇完十几秒回来补一句"})
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "d_s3_2",
+                            "close_session",
+                            {"short_term_memo": "先挂在活跃期30s巡检", "next_mode": "active"},
+                        )
+                    ]
+                ),
+                # Session 4 (已在 ACTIVE): 主动选 next_mode='rest' 退出 ACTIVE
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "d_s4_1",
+                            "close_session",
+                            {"short_term_memo": "聊完了退出活跃期", "next_mode": "rest"},
+                        )
+                    ]
+                ),
+            ]
+        )
+
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        llm = MockLLMClient(scripted_responses=scripted)
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            await transport.inject_message(
+                chat_id="group:9500",
+                chat_name="活跃连聊测试群",
+                sender_id="40010",
+                sender_name="阿乐",
+                content="今晚聊个大的",
+            )
+
+            # 1. Session 1: 回复了 1 条消息，但选择 next_mode='rest' -> 依然保持 RESTING！
+            out1 = await app.trigger_manual_wake()
+            self.assertEqual(out1.messages_sent, 1)
+            self.assertEqual(app.state.psyche.rhythm.state, RhythmState.RESTING)
+
+            # 2. Session 2: 主动 enter_active=True 切入 ACTIVE -> 突破非活跃 2 条限制，顺利连发 7 条！
+            out2 = await app.trigger_manual_wake()
+            self.assertEqual(out2.messages_sent, 7)
+            self.assertEqual(app.state.psyche.rhythm.state, RhythmState.ACTIVE)
+
+            # 结束时选了 active_soon -> 下次唤醒延迟应落在“休息十几秒”（12~18s）内，不被疲劳拉伸
+            brief_delay = app.state.compute_next_tick_delay()
+            self.assertGreaterEqual(brief_delay, cfg.rhythm.active_brief_rest_min_sec)
+            self.assertLessEqual(brief_delay, cfg.rhythm.active_brief_rest_max_sec)
+
+            # 3. Session 3: 选 next_mode='active' -> 保持 ACTIVE，且常规心跳间隔约 30s（28~32s）
+            out3 = await app.trigger_manual_wake()
+            self.assertEqual(out3.messages_sent, 1)
+            self.assertEqual(app.state.psyche.rhythm.state, RhythmState.ACTIVE)
+            active_delay = app.state.compute_next_tick_delay()
+            self.assertGreaterEqual(active_delay, cfg.rhythm.active_tick_min_sec)
+            self.assertLessEqual(active_delay, cfg.rhythm.active_tick_max_sec)
+
+            # 4. Session 4: 主动选 next_mode='rest' -> 退出 ACTIVE 回到 RESTING
+            await app.trigger_manual_wake()
+            self.assertEqual(app.state.psyche.rhythm.state, RhythmState.RESTING)
+        finally:
+            await app.stop()
+
+    async def test_dynamic_horizon_and_catchup_steps_from_unread_and_wake_gap(self) -> None:
+        """验证：未读较多与距上次唤醒间隔较长时，自动提升本轮工具调用步数上限并动态放宽可翻阅历史视野。"""
+        from katbot.store.models import LastWakeRecord
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(tool_calls=[ToolCall("dh1", "open_chat", {"chat_id": "group:9600"})]),
+                # 往上翻 4 屏（每屏 5 条 = 20 条，加上进群 5 条 = 25 条 > 基础 near_max_messages=12 且时间跨越 5h > 基础 1h）
+                LLMResponse(
+                    tool_calls=[ToolCall("dh2", "scroll_up", {"chat_id": "group:9600", "steps": 4})]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("dh3", "close_session", {"short_term_memo": "翻完了睡醒后的积压消息"})
+                    ]
+                ),
+            ]
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.horizon.open_chat_latest_count = 5
+        cfg.horizon.scroll_page_size = 5
+        cfg.horizon.near_max_messages = 12
+        cfg.horizon.near_max_age_sec = 3600  # 1 小时基线
+        cfg.horizon.mid_max_messages = 60
+        cfg.horizon.mid_max_age_sec = 86400
+        cfg.horizon.dynamic_unread_near_ratio = 1.0
+        cfg.horizon.dynamic_near_max_mult = 3.0  # 动态最高 36 条
+        cfg.horizon.dynamic_near_age_max_mult = 8.0  # 动态最高 8 小时
+
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            now = time.time()
+            # 模拟上一次唤醒结束于 5 小时前
+            app.db.save_last_wake(
+                LastWakeRecord(
+                    session_id="sess_old",
+                    wake_reason="heartbeat",
+                    close_reason="model_closed",
+                    steps=2,
+                    messages_sent=0,
+                    started_at=now - 5 * 3600 - 20,
+                    ended_at=now - 5 * 3600,
+                )
+            )
+            # 灌入过去 4.5 小时内积累的 30 条未读消息
+            for i in range(1, 31):
+                await transport.inject_message(
+                    chat_id="group:9600",
+                    chat_name="久别重逢群",
+                    sender_id=f"4100{i % 3}",
+                    sender_name=f"夜猫{i % 3}",
+                    content=f"积压消息 #{i}",
+                    created_at=now - 4.5 * 3600 + i * 500,
+                )
+
+            # 1. 验证 BotState.compute_catchup_bonus 确实给出了步数与时长补偿
+            bonus = app.state.compute_catchup_bonus(now)
+            self.assertEqual(bonus["total_unread"], 30)
+            self.assertGreaterEqual(bonus["extra_steps"], 5)  # 30//12=2 + 5h cap=4 -> +6
+            self.assertGreater(bonus["extra_duration_sec"], 0.0)
+
+            budget = app.state.begin_session(WakeSignal(reason=WakeReason.HEARTBEAT), now)
+            self.assertGreater(budget.max_steps, cfg.session.max_steps)
+            self.assertGreater(budget.max_duration, cfg.session.max_duration_sec)
+
+            # 2. 验证 scroll_up(steps=4) 在动态放宽视野后能直接高清翻出原文（不会在基线 12 条 / 1 小时处被拦）
+            await app.trigger_manual_wake()
+            last_msgs = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"]
+            tool_outputs = [m["content"] for m in last_msgs if m["role"] == "tool"]
+            self.assertIn("往上翻了一屏（20 条更早消息）", tool_outputs[1])
+            self.assertIn("积压消息 #6", tool_outputs[1])
+        finally:
+            await app.stop()
+
+    async def test_webui_dashboard_and_rag_search_endpoints(self) -> None:
+        """验证独立 WebUI 模块（127.0.0.1）：总览/精力/游标/RAG同源搜索(不污染计数)/用户惩罚拆解/实时Trace。"""
+        import httpx
+
+        # 自定义带确定性语义向量的 MockLLMClient，验证 WebUI RAG 与模型 recall 完全一致
+        class _RagMockLLM(MockLLMClient):
+            async def embed(self, texts: list[str]) -> list[list[float]] | None:
+                vecs: list[list[float]] = []
+                for t in texts:
+                    if any(k in t for k in ("火锅", "麻辣", "川菜")):
+                        vecs.append([0.95, 0.1, 0.0])
+                    else:
+                        vecs.append([0.05, 0.95, 0.0])
+                return vecs
+
+        llm = _RagMockLLM(
+            scripted_responses=[
+                LLMResponse(
+                    content="看看群里聊啥",
+                    tool_calls=[ToolCall("w1", "open_chat", {"chat_id": "group:9700"})],
+                ),
+                LLMResponse(
+                    content="潜水结束",
+                    tool_calls=[
+                        ToolCall(
+                            "w2",
+                            "close_session",
+                            {"short_term_memo": "瞄了一眼火锅群", "mood": "馋", "next_mode": "rest"},
+                        )
+                    ],
+                ),
+            ]
+        )
+        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
+        cfg.data_dir = self._tmp_dir
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0  # 由操作系统分配空闲端口，避免并发测试冲突
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        await app.start()
+        try:
+            assert app.webui is not None
+            base_url = app.webui.url
+
+            # 注入消息、人物印象、计划与带向量的长期记忆
+            await transport.inject_message(
+                chat_id="group:9700",
+                chat_name="吃货群",
+                sender_id="42001",
+                sender_name="老饕",
+                content="今晚去吃毛肚火锅",
+            )
+            await app.trigger_manual_wake()
+            # 醒后再来一条新未读，验证游标分界
+            await transport.inject_message(
+                chat_id="group:9700",
+                chat_name="吃货群",
+                sender_id="42001",
+                sender_name="老饕",
+                content="再点一份虾滑",
+            )
+            app.state.people.update_impression(
+                "42001", impression="超爱吃辣的美食家", familiarity="熟络", affinity_delta=-0.20
+            )
+            app.state.people.record_at_success("42001")
+            app.state.plans.add("明天问老饕火锅店名", delay_minutes=60, chat_id="group:9700")
+            m_hotpot = await app.state.long_term.anote_impression(
+                content="老饕最爱吃九宫格牛油麻辣火锅",
+                scope_type="user",
+                scope_id="42001",
+                category="preference",
+                keywords="老饕 麻辣 火锅",
+                importance=0.9,
+            )
+            await app.state.long_term.anote_impression(
+                content="周末准备去修自行车",
+                scope_type="self",
+                scope_id="global",
+                category="episode",
+                keywords="自行车",
+                importance=0.4,
+            )
+
+            async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+                # 1. 首页 HTML
+                r_home = await client.get("/")
+                self.assertEqual(r_home.status_code, 200)
+                self.assertIn("KatBot 状态观测台", r_home.text)
+
+                # 2. /api/overview
+                ov = (await client.get("/api/overview")).json()
+                self.assertIn("energy_pct", ov["psyche"]["homeostasis"])
+                self.assertEqual(ov["short_term"]["handoff"]["mood"], "馋")
+                self.assertIsNotNone(ov["short_term"]["last_wake"])
+                self.assertEqual(len(ov["plans"]["pending"]), 1)
+                self.assertIn("catchup_bonus", ov["runtime"])
+
+                # 3. /api/chats & /api/chats/<id>/messages（验证游标与未读分界）
+                chats_data = (await client.get("/api/chats")).json()
+                self.assertEqual(len(chats_data["chats"]), 1)
+                self.assertEqual(chats_data["chats"][0]["unread_count"], 1)
+
+                chat_msgs = (await client.get("/api/chats/group%3A9700/messages")).json()
+                self.assertEqual(len(chat_msgs["messages"]), 2)
+                self.assertFalse(chat_msgs["messages"][0]["is_unread"])
+                self.assertTrue(chat_msgs["messages"][1]["is_unread"])
+
+                # 4. /api/memories/search（RAG 同源搜索 + touch=False 不污染 access_count）
+                rag = (await client.get("/api/memories/search", params={"q": "川菜推荐", "top_k": 5})).json()
+                self.assertEqual(rag["mode"], "hybrid_rrf")
+                self.assertTrue(rag["embedding_used"])
+                self.assertGreaterEqual(len(rag["hits"]), 1)
+                self.assertEqual(rag["hits"][0]["item"]["id"], m_hotpot.id)
+                self.assertGreater(rag["hits"][0]["vec_sim"], 0.9)
+                # 确认 WebUI 搜索没有污染数据库里的 access_count
+                mem_after = [m for m in app.db.list_active_memories() if m.id == m_hotpot.id][0]
+                self.assertEqual(mem_after.access_count, 0)
+
+                # 5. /api/users & /api/users/<uid>（好感度、@ 触发惩罚因子与专属记忆）
+                users_data = (await client.get("/api/users")).json()
+                self.assertEqual(len(users_data["users"]), 1)
+                u_detail = (await client.get("/api/users/42001")).json()
+                self.assertEqual(u_detail["user"]["canonical_name"], "老饕")
+                self.assertAlmostEqual(u_detail["user"]["affinity"], -0.20, places=3)
+                gate = u_detail["user"]["at_gate"]
+                self.assertEqual(gate["success_60m"], 1)
+                self.assertLess(gate["rate_factor"], 1.0)
+                self.assertLess(gate["affinity_mult"], 1.0)
+                self.assertEqual(len(u_detail["scoped_memories"]), 1)
+
+                # 6. /api/traces（内存环形缓冲捕获到了刚才的 Session 轨迹）
+                traces = (await client.get("/api/traces")).json()["traces"]
+                self.assertTrue(any(t["kind"] == "session_start" for t in traces))
+                self.assertTrue(any("open_chat" in t["text"] for t in traces))
         finally:
             await app.stop()
 

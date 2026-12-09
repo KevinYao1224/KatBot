@@ -127,14 +127,21 @@ async def run_cli_simulator(
 
             if text == "/status":
                 unreads = app.db.get_unread_summaries()
-                plans = app.db.list_pending_plans()
-                print(f"节律状态: {app.rhythm.state_label()} | Session活跃={app.scheduler.is_session_active}")
+                plans = app.state.plans.list_pending()
+                psyche = app.state.evaluate_psyche()
+                lw = app.state.short_term.load_last_wake()
+                print(f"身心状态: {psyche.combined_label} | Session活跃={app.scheduler.is_session_active}")
+                if lw is not None:
+                    print(
+                        f"上次唤醒: reason={lw.wake_reason}, steps={lw.steps}, "
+                        f"sent={lw.messages_sent}, close={lw.close_reason}"
+                    )
                 print("未读红点:", [(u.chat_name, u.chat_id, u.unread_count, u.has_at_bot) for u in unreads])
                 print("待办计划:", [(p.id, p.content) for p in plans])
                 continue
 
             if text == "/handoff":
-                h = app.memory.load_handoff()
+                h = app.state.short_term.load_handoff()
                 print(f"交接备忘 ({h.mood}): {h.short_term_memo or '(空)'}")
                 print(f"最后聚焦: {h.last_focus_chat_name} ({h.last_focus_chat_id})")
                 for item in h.verbatim_tail:
@@ -144,10 +151,10 @@ async def run_cli_simulator(
             if text.startswith("/mem"):
                 q = text[4:].strip()
                 if q:
-                    items = await app.memory.recall(q)
+                    items = await app.state.long_term.recall(q)
                 else:
-                    items = app.db.list_active_memories(limit=15)
-                print(app.memory.format_memories_as_impressions(items))
+                    items = app.state.long_term.list_active(limit=15)
+                print(app.state.long_term.format_memories_as_impressions(items))
                 continue
 
             is_at = text.startswith("@")

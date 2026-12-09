@@ -1,4 +1,4 @@
-# KatBot v1.1.1 — Agent 开发交接与项目总览
+# KatBot v1.2.0 — Agent 开发交接与项目总览
 
 > **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前已落地范围及后续计划。具体架构图、表结构与实现细节请直接阅读 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
 
@@ -37,21 +37,19 @@
 
 ---
 
-## 3. v1.1.1 已开发完成的内容清单
+## 3. v1.2.0 已开发完成的内容清单
 
 | 模块 | 关键路径 | 当前已实现能力 |
 | :--- | :--- | :--- |
 | **配置与多源模型路由** | `katbot/config.py`, `models.example.toml`, `config.example.toml` | `models.toml` 独立管理 `[sources.<name>]` 密钥；`main` / `skim` / `memory` / `embedding` 按名引用；支持 `admin_labels` 开发者称呼映射、`[homeostasis]` 稳态与 `[profiles]` 人物档案/@概率门控配置 |
 | **底层通讯与群态感知** | `katbot/transport/onebot_ws.py`, `mock.py` | OneBot v11 反向 WS（对接 LuckyLilliaBot）；连接时 `get_group_list` 对齐在群状态；实时感知自身进群/退群；支持发消息、引用、贴表情、戳一戳；多模态暂做文本占位折叠 |
 | **单文件存储** | `katbot/store/db.py`, `models.py` | SQLite WAL + 自动列迁移；Append-Only 消息流与游标；中英文 unigram+bigram FTS5；`float32 BLOB` 向量存储；`user_profiles` 群成员档案表；Skim 区间缓存；计划栈；交接状态；会话 `active/left` 状态 |
-| **双平面异步总线与调度** | `katbot/bus.py`, `katbot/runtime/rhythm.py`, `homeostasis.py`, `scheduler.py` | `ACTIVE / RESTING / SLEEPING` 节律状态机（含 `active_max_duration_sec`、非管理员 `@` 冷却与深夜静默）；`HomeostasisMonitor` 自我统计与社交电量负反馈（动态调门槛/冷却/配额与久静补偿）；单意识锁 + 旁路打断；计划到点触发 |
-| **Agent Session 与交接** | `katbot/runtime/session.py`, `context.py` | 统一 Think-Act 主循环；`listen_chat` 连续专注对话 + 连发防抖；80% 软提醒 / 100% 硬收尾；双轨交接（宏观备忘 + 自动附带最后 5–10 句原文尾巴）；开发者私聊必回与全链路身份标注 |
-| **群成员档案与个体 @ 门控** | `katbot/memory/profiles.py`, `skills/person_naming.md` | `UserProfileManager` 0-Token 首次见面硬编码分配全局唯一 `canonical_name`（撞名回退备用昵称或 `#2/#3`）并自动跟踪改名与别名；按需 `person_naming` Skill 解锁隐藏工具 `rename_person`；`open_chat` 附带极简 `[眼熟的发言人]`；硬性个体 `@` 忽略概率门控（开发者/特殊私聊 `p=0` 必然豁免，普通群友默认 `p=50%`），内置单用户负反馈稳态（与正常发言频率对数关联）及 `affinity ∈ [-1, 1]` 指数修正 |
-| **三层视野与核心工具** | `katbot/tools/registry.py`, `builtin_chat.py`, `builtin_memory.py` | Core / On-Demand 两级工具可见性；`open_chat` / `scroll_up` / `skim_chat`（独立 Skim Subagent）/ `glance_keyword` / `list_chats` / `send_message`（含过时检测与退群拦截）/ `react_or_poke` / `listen_chat` / `close_session` / `recall_memory` / `note_impression` / `check_person` / `update_person_impression` / `manage_plan` / `load_skill` |
-| **长期记忆与 CLI 管理** | `katbot/memory/manager.py`, `cli.py` | FTS5 + 远程 Embedding 内存余弦 RRF 混合检索（失败静默降级纯 FTS5）；分类艾宾浩斯衰减 + 访问强化；0-Token 随机联想；所见即所记后台巩固（同步顺带更新 `profile_updates`）；`memory list/profiles/export/import/clear` CLI |
+| **独立统一状态模块（`BotState`）** | `katbot/state/` (`manager.py`, `short_term.py`, `plans.py`, `long_term.py`, `people.py`, `psyche.py`, `tools.py`, `cli.py`) | 收口全部 6 大内部状态域：短期记忆截断（`HandoffState`）、上一次唤醒行为（`LastWakeRecord`）、计划栈、长期记忆库（FTS5+Embedding RRF 同源 `recall_detailed`、衰减、随机联想、所见即所记巩固）、人物印象档案（首次硬编码唯一称呼 + 隐藏工具 `rename_person` + 个体 `@` 概率门控与惩罚因子拆解）、拟人身心状态（节律状态机 + `HomeostasisMonitor` 社交电量）；调度器、Wake Context、Session 与 Tool 统一经 `BotState` 访问 |
+| **双平面总线、自主 ACTIVE 与动态视野** | `katbot/bus.py`, `katbot/runtime/scheduler.py`, `session.py`, `context.py`, `katbot/tools/builtin_chat.py` | 回复消息与进入 `ACTIVE` 彻底解耦（支持回完即 `next_mode="rest"`、对话中 `enter_active=true` 升级活跃连聊发 7–8 条、结束后选 `rest`/`active_soon` 歇 12–18s/`active` 30s 心跳）；单意识锁 + 旁路打断；未读较多或距上次唤醒间隔较长时自动提升步数/时长预算并动态放宽可翻阅历史视野 |
+| **内置只读观测 WebUI** | `katbot/webui/` (`server.py`, `dashboard.html`) | 纯标准库 `asyncio` HTTP 服务，默认监听 `127.0.0.1:3090`（SSH 转发拉回本地），展示身心节律与精力值、上次唤醒、短期交接与原文尾巴、计划栈、会话消息游标分界与速览缓存、长期记忆浏览与同源 RAG 搜索（`touch=False` 不污染计数）、用户画像与 `@` 惩罚公式拆解、内存环形实时 CoT/Tool 轨迹 |
 | **包式提示词体系** | `katbot/prompts/manager.py`, `prompts/Basic/`, `prompts/SleepyCat/` | `Basic` 基础包 + 扩展包自动回退；可选 `pack.toml` 多级 `extends`；`{other.md}` 动态覆盖与 `{Basic/...}` 显式跨包 `super()` 引用；循环检测、热重载、断链自检与内置兜底 |
-| **Skill 与源码扩展** | `katbot/skills/manager.py`, `skills/`, `katbot/capabilities/` | 渐进式披露 Skill；内置 `casual_games`（`FunDiceCapability`）与 `self_architecture`（`SelfOverviewCapability` 只读查阅项目总览） |
-| **仿真与测试** | `katbot/cli_sim.py`, `tests/test_katbot_core.py` | 离线交互式 CLI 仿真器（`--sim` / `--real-llm`）；16 项端到端异步测试全部通过 |
+| **Skill 与源码扩展** | `katbot/skills/manager.py`, `skills/`, `katbot/capabilities/` | 渐进式披露 Skill；内置 `casual_games`（`FunDiceCapability`）、`self_architecture`（`SelfOverviewCapability`）与 `person_naming`（解锁隐藏改名工具 `rename_person`） |
+| **仿真与测试** | `katbot/cli_sim.py`, `tests/test_katbot_core.py` | 离线交互式 CLI 仿真器（`--sim` / `--real-llm`）；20 项端到端异步测试全部通过 |
 
 **当前线上基线**：部署于云主机 `~/QQBot/katbot`（systemd 用户服务 `qqbot-katbot.service`，GitHub `git pull --ff-only` 同步代码，私有 `config.toml`/`models.toml` 留存本机），主/速览/记忆模型为 `qwen3.8-flash`，Embedding 为硅基流动 `BAAI/bge-m3`。
 
@@ -83,7 +81,7 @@
 ## 5. 给后续 Agent 的快速上手命令
 
 ```bash
-# 运行全部 16 项端到端异步测试（零外部网络依赖）
+# 运行全部 20 项端到端异步测试（零外部网络依赖）
 python -m unittest discover -s tests -v
 
 # 启动离线 CLI 仿真器（--real-llm 可接真实 API）
