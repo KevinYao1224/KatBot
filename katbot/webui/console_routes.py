@@ -110,6 +110,10 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
                 return None
             return float(v)
 
+        raw_rech = payload.get("recharging")
+        recharging_val: bool | None = (
+            None if raw_rech in (None, "") else bool(raw_rech)
+        )
         res = console.adjust_energy(
             mode=str(payload.get("mode") or "set"),
             hour_val=_opt_float("hour_val"),
@@ -118,6 +122,7 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
             month_val=_opt_float("month_val"),
             refill_all=bool(payload.get("refill_all", False)),
             clear_chatter=bool(payload.get("clear_chatter", False)),
+            recharging=recharging_val,
             energy_ema=_opt_float("energy_ema"),
             tick_pace_mult=_opt_float("tick_pace_mult"),
             at_willingness_mult=_opt_float("at_willingness_mult"),

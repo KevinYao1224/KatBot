@@ -654,6 +654,17 @@ class WebUIServer:
             )
             return
 
+        if path == "/api/analytics":
+            hours = self._parse_int(query, "hours", default=24, lo=1, hi=720)
+            limit = self._parse_int(query, "limit", default=15, lo=1, hi=50)
+            await self._write_json(
+                writer,
+                200,
+                self._build_analytics(hours=hours, limit=limit),
+                head_only=head_only,
+            )
+            return
+
         if path == "/api/config":
             await self._write_json(writer, 200, self._build_config_state(), head_only=head_only)
             return
@@ -1152,6 +1163,10 @@ class WebUIServer:
                     "effective_max_messages_active": e_active.effective_max_messages,
                     "effective_max_steps_rest": e_rest.effective_max_steps,
                     "effective_max_steps_active": e_active.effective_max_steps,
+                    "recharging": e_cur.recharging,
+                    "recharge_enter_pct": e_cur.recharge_enter_pct,
+                    "recharge_exit_pct": e_cur.recharge_exit_pct,
+                    "recharge_effective_exit_pct": e_cur.recharge_effective_exit_pct,
                 },
                 # 兼容字段别名，指向同源 energy 数据
                 "homeostasis": {
@@ -1371,6 +1386,47 @@ class WebUIServer:
             "embedding_used": res.embedding_used,
             "top_k": top_k,
             "hits": hits_payload,
+        }
+
+    def _build_analytics(self, *, hours: int = 24, limit: int = 15) -> dict[str, Any]:
+        """构建 WebUI 监控台「开销归因与思考统计」面板数据。"""
+        now = time.time()
+        since_ts = now - max(1, int(hours)) * 3600.0
+        raw = self._app.db.get_token_analytics(since_ts=since_ts, limit_sessions=limit)
+        llm_cfg = self._app.cfg.llm
+
+        def _fmt_cost(model: str, role: str, p_tok: int, c_tok: int, o_tok: int) -> str | None:
+            pricing = llm_cfg.resolve_pricing(model, role=role)
+            if pricing is None:
+                return None
+            cost = pricing.compute_cost(
+                prompt_tokens=p_tok, cached_tokens=c_tok, completion_tokens=o_tok
+            )
+            return format_money(cost, pricing.currency)
+
+        for rb in raw.get("by_role", []):
+            rb["cost_formatted"] = _fmt_cost(
+                str(rb.get("model") or ""),
+                str(rb.get("role") or "main"),
+                int(rb.get("prompt_tokens") or 0),
+                int(rb.get("cached_tokens") or 0),
+                int(rb.get("completion_tokens") or 0),
+            )
+        for sb in raw.get("recent_sessions", []):
+            sb["cost_formatted"] = _fmt_cost(
+                str(sb.get("model") or ""),
+                "main",
+                int(sb.get("prompt_tokens") or 0),
+                int(sb.get("cached_tokens") or 0),
+                int(sb.get("completion_tokens") or 0),
+            )
+        return {
+            "now": now,
+            "hours": int(hours),
+            "rolling_compact_enabled": bool(self._app.cfg.session.rolling_compact_enabled),
+            "compact_max_chars": int(self._app.cfg.session.compact_max_chars),
+            "dynamic_thinking_enabled": bool(self._app.cfg.session.dynamic_thinking_enabled),
+            **raw,
         }
 
     def _build_users(self) -> dict[str, Any]:

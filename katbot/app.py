@@ -268,11 +268,13 @@ class KatBotApp:
             return
 
         if is_special:
-            # 二等权限（特别关注对象）：私聊与群内 @ 完全等价 —— 豁免概率门控/冷却/睡眠，仅电量告急(critical)时暂缓保电
+            # 二等权限（特别关注对象）：私聊与群内 @ 完全等价 —— 豁免概率门控/冷却/睡眠，仅电量告急(critical)或休整充电锁时暂缓保电
             e_snap = self.state.psyche.energy_engine.evaluate(saved.created_at)
-            if e_snap.tier == "critical":
+            if e_snap.tier == "critical" or e_snap.recharging:
                 logger.info(
-                    "电量告急(critical, %.0f%%)，暂缓特别关注对象强唤醒（已留存未读池）: user=%s(%s)",
+                    "电量告急或休整充电中(tier=%s, recharging=%s, %.0f%%)，暂缓特别关注对象强唤醒（已留存未读池）: user=%s(%s)",
+                    e_snap.tier,
+                    e_snap.recharging,
                     e_snap.energy_pct,
                     speaker_label,
                     saved.sender_id,

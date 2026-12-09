@@ -315,6 +315,25 @@ class KatBotDB:
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_pid ON messages(chat_id, platform_msg_id)"
         )
 
+        # 兼容旧库：自动补充 token_usage 细粒度归因与思考统计列（v1.8.0）
+        tu_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(token_usage)").fetchall()
+        }
+        for col_name, col_def in (
+            ("session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("wake_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("step_index", "INTEGER NOT NULL DEFAULT 0"),
+            ("thinking_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("thinking_requested", "INTEGER NOT NULL DEFAULT 0"),
+            ("compact_chars", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in tu_cols:
+                self._conn.execute(f"ALTER TABLE token_usage ADD COLUMN {col_name} {col_def}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id)"
+        )
+
         # 升级旧版 memories_au 触发器，仅在 search_tokens 变更时维护 FTS5（避免 touch/归档写放大）
         trig_row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_au'"
@@ -1681,13 +1700,21 @@ class KatBotDB:
         completion_tokens: int,
         reasoning_tokens: int,
         effective_tokens: float,
+        session_id: str = "",
+        wake_reason: str = "",
+        step_index: int = 0,
+        thinking_enabled: bool = False,
+        thinking_requested: bool = False,
+        compact_chars: int = 0,
     ) -> None:
         self._conn.execute(
             """
             INSERT INTO token_usage(
                 ts, day_key, role, model, prompt_tokens, cached_tokens,
-                completion_tokens, reasoning_tokens, effective_tokens
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                completion_tokens, reasoning_tokens, effective_tokens,
+                session_id, wake_reason, step_index, thinking_enabled,
+                thinking_requested, compact_chars
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -1699,9 +1726,338 @@ class KatBotDB:
                 int(completion_tokens),
                 int(reasoning_tokens),
                 float(effective_tokens),
+                str(session_id or ""),
+                str(wake_reason or ""),
+                int(step_index or 0),
+                1 if thinking_enabled else 0,
+                1 if thinking_requested else 0,
+                int(compact_chars or 0),
             ),
         )
         self._maybe_commit()
+
+    def count_recent_unread_in_window(self, since_ts: float) -> dict[str, int]:
+        """统计每个活跃群聊在最近窗口内且位于已读游标之后的新增未读条数（用于热聊触发 ACTIVE 水群）。"""
+        rows = self._conn.execute(
+            """
+            SELECT m.chat_id, COUNT(*) AS cnt
+            FROM messages m
+            JOIN chats c ON c.chat_id = m.chat_id
+            LEFT JOIN chat_cursors rc ON rc.chat_id = m.chat_id
+            WHERE c.status = 'active'
+              AND c.chat_type = 'group'
+              AND m.is_self = 0
+              AND m.created_at >= ?
+              AND m.seq > COALESCE(rc.last_read_seq, 0)
+            GROUP BY m.chat_id
+            """,
+            (float(since_ts),),
+        ).fetchall()
+        return {str(r["chat_id"]): int(r["cnt"]) for r in rows}
+
+    def get_token_analytics(
+        self,
+        *,
+        since_ts: float,
+        limit_sessions: int = 15,
+    ) -> dict[str, Any]:
+        """汇总指定时间窗内的细粒度 Token 开销归因、模型 Thinking 开启率、Compact 健康度与最近唤醒账单。"""
+        rows = self._conn.execute(
+            """
+            SELECT
+                id, ts, role, model, prompt_tokens, cached_tokens,
+                completion_tokens, reasoning_tokens, effective_tokens,
+                session_id, wake_reason, step_index, thinking_enabled,
+                thinking_requested, compact_chars
+            FROM token_usage
+            WHERE ts >= ?
+            ORDER BY ts ASC, id ASC
+            """,
+            (float(since_ts),),
+        ).fetchall()
+
+        total_calls = len(rows)
+        tot_prompt = 0
+        tot_cached = 0
+        tot_comp = 0
+        tot_reas = 0
+        tot_eff = 0.0
+
+        # 按角色细分（main 再拆为开启思考 / 不思考）
+        by_role: dict[str, dict[str, Any]] = {}
+        # 按唤醒原因细分
+        by_wake: dict[str, dict[str, Any]] = {}
+        # Thinking 统计（仅针对主对话，尤其是 step >= 2 可选思考步）
+        eligible_steps = 0
+        requested_steps = 0
+        enabled_main_steps = 0
+        main_total_steps = 0
+        think_on_eff: list[float] = []
+        think_off_eff: list[float] = []
+        think_on_out: list[int] = []
+        think_off_out: list[int] = []
+        think_on_reas: list[int] = []
+        compact_samples: list[int] = []
+        main_prompt_samples: list[int] = []
+
+        # 按 session_id 聚合最近唤醒账单（兼容旧记录无 session_id 时按 90s 间隔分桶）
+        sessions_map: dict[str, dict[str, Any]] = {}
+        legacy_bucket_idx = 0
+        last_legacy_ts = 0.0
+
+        for r in rows:
+            role = str(r["role"] or "main")
+            model = str(r["model"] or "")
+            p_tok = int(r["prompt_tokens"] or 0)
+            c_tok = int(r["cached_tokens"] or 0)
+            o_tok = int(r["completion_tokens"] or 0)
+            r_tok = int(r["reasoning_tokens"] or 0)
+            eff = float(r["effective_tokens"] or 0.0)
+            sid = str(r["session_id"] or "")
+            w_reason = str(r["wake_reason"] or "")
+            step_idx = int(r["step_index"] or 0)
+            th_en = bool(int(r["thinking_enabled"] or 0) or (r_tok > 0 and role == "main"))
+            th_req = bool(int(r["thinking_requested"] or 0))
+            c_chars = int(r["compact_chars"] or 0)
+            ts_val = float(r["ts"] or 0.0)
+
+            tot_prompt += p_tok
+            tot_cached += c_tok
+            tot_comp += o_tok
+            tot_reas += r_tok
+            tot_eff += eff
+
+            role_bucket = (
+                ("main_think" if th_en else "main_fast")
+                if role == "main"
+                else role
+            )
+            rb = by_role.setdefault(
+                role_bucket,
+                {
+                    "bucket": role_bucket,
+                    "role": role,
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "completion_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "effective_tokens": 0.0,
+                    "models": {},
+                },
+            )
+            rb["calls"] += 1
+            rb["prompt_tokens"] += p_tok
+            rb["cached_tokens"] += c_tok
+            rb["completion_tokens"] += o_tok
+            rb["reasoning_tokens"] += r_tok
+            rb["effective_tokens"] += eff
+            if model:
+                rb["models"][model] = rb["models"].get(model, 0) + 1
+
+            if role == "main":
+                main_total_steps += 1
+                main_prompt_samples.append(p_tok)
+                if c_chars > 0:
+                    compact_samples.append(c_chars)
+                if step_idx >= 2:
+                    eligible_steps += 1
+                    if th_req or th_en:
+                        requested_steps += 1
+                if th_en:
+                    enabled_main_steps += 1
+                    think_on_eff.append(eff)
+                    think_on_out.append(o_tok)
+                    think_on_reas.append(r_tok)
+                else:
+                    think_off_eff.append(eff)
+                    think_off_out.append(o_tok)
+
+            # 归并到 Session 账单（跳过纯后台零散 embedding，但保留带 session_id 的 memory/skim）
+            if sid:
+                sess_key = sid
+            elif role in ("main", "skim", "memory"):
+                if last_legacy_ts <= 0 or (ts_val - last_legacy_ts) > 90.0:
+                    legacy_bucket_idx += 1
+                last_legacy_ts = ts_val
+                sess_key = f"legacy_{legacy_bucket_idx}"
+            else:
+                sess_key = ""
+
+            if sess_key:
+                sb = sessions_map.setdefault(
+                    sess_key,
+                    {
+                        "session_id": sess_key,
+                        "started_at": ts_val,
+                        "ended_at": ts_val,
+                        "wake_reason": w_reason or "unknown",
+                        "model": model,
+                        "main_steps": 0,
+                        "thinking_steps": 0,
+                        "eligible_steps": 0,
+                        "sub_calls": 0,
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "completion_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "effective_tokens": 0.0,
+                        "compact_chars_sum": 0,
+                        "compact_chars_cnt": 0,
+                    },
+                )
+                sb["ended_at"] = max(sb["ended_at"], ts_val)
+                if w_reason and sb["wake_reason"] == "unknown":
+                    sb["wake_reason"] = w_reason
+                if model and role == "main":
+                    sb["model"] = model
+                sb["prompt_tokens"] += p_tok
+                sb["cached_tokens"] += c_tok
+                sb["completion_tokens"] += o_tok
+                sb["reasoning_tokens"] += r_tok
+                sb["effective_tokens"] += eff
+                if role == "main":
+                    sb["main_steps"] += 1
+                    if step_idx >= 2:
+                        sb["eligible_steps"] += 1
+                    if th_en:
+                        sb["thinking_steps"] += 1
+                    if c_chars > 0:
+                        sb["compact_chars_sum"] += c_chars
+                        sb["compact_chars_cnt"] += 1
+                else:
+                    sb["sub_calls"] += 1
+
+        # 按唤醒原因汇总
+        for sb in sessions_map.values():
+            wk = sb["wake_reason"] or "unknown"
+            wb = by_wake.setdefault(
+                wk,
+                {
+                    "wake_reason": wk,
+                    "sessions": 0,
+                    "main_steps": 0,
+                    "thinking_steps": 0,
+                    "eligible_steps": 0,
+                    "effective_tokens": 0.0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "completion_tokens": 0,
+                },
+            )
+            wb["sessions"] += 1
+            wb["main_steps"] += sb["main_steps"]
+            wb["thinking_steps"] += sb["thinking_steps"]
+            wb["eligible_steps"] += sb["eligible_steps"]
+            wb["effective_tokens"] += sb["effective_tokens"]
+            wb["prompt_tokens"] += sb["prompt_tokens"]
+            wb["cached_tokens"] += sb["cached_tokens"]
+            wb["completion_tokens"] += sb["completion_tokens"]
+
+        role_list = []
+        for rb in sorted(by_role.values(), key=lambda x: x["effective_tokens"], reverse=True):
+            top_model = max(rb["models"].items(), key=lambda kv: kv[1])[0] if rb["models"] else ""
+            role_list.append(
+                {
+                    "bucket": rb["bucket"],
+                    "role": rb["role"],
+                    "model": top_model,
+                    "calls": rb["calls"],
+                    "prompt_tokens": rb["prompt_tokens"],
+                    "cached_tokens": rb["cached_tokens"],
+                    "completion_tokens": rb["completion_tokens"],
+                    "reasoning_tokens": rb["reasoning_tokens"],
+                    "effective_tokens": round(rb["effective_tokens"], 1),
+                    "share_pct": round((rb["effective_tokens"] / tot_eff * 100.0) if tot_eff > 0 else 0.0, 1),
+                }
+            )
+
+        wake_list = []
+        for wb in sorted(by_wake.values(), key=lambda x: x["effective_tokens"], reverse=True):
+            sc = max(1, wb["sessions"])
+            el = wb["eligible_steps"]
+            wake_list.append(
+                {
+                    "wake_reason": wb["wake_reason"],
+                    "sessions": wb["sessions"],
+                    "main_steps": wb["main_steps"],
+                    "thinking_steps": wb["thinking_steps"],
+                    "eligible_steps": el,
+                    "thinking_rate": round((wb["thinking_steps"] / el) if el > 0 else 0.0, 3),
+                    "effective_tokens": round(wb["effective_tokens"], 1),
+                    "avg_eff_per_session": round(wb["effective_tokens"] / sc, 1),
+                    "share_pct": round((wb["effective_tokens"] / tot_eff * 100.0) if tot_eff > 0 else 0.0, 1),
+                }
+            )
+
+        recent_sessions = []
+        for sb in sorted(sessions_map.values(), key=lambda x: x["started_at"], reverse=True)[
+            : max(1, int(limit_sessions))
+        ]:
+            p_sum = sb["prompt_tokens"]
+            recent_sessions.append(
+                {
+                    "session_id": sb["session_id"],
+                    "started_at": sb["started_at"],
+                    "duration_sec": round(max(0.0, sb["ended_at"] - sb["started_at"]), 1),
+                    "wake_reason": sb["wake_reason"],
+                    "model": sb["model"],
+                    "main_steps": sb["main_steps"],
+                    "thinking_steps": sb["thinking_steps"],
+                    "sub_calls": sb["sub_calls"],
+                    "prompt_tokens": p_sum,
+                    "cached_tokens": sb["cached_tokens"],
+                    "cache_hit_rate": round((sb["cached_tokens"] / p_sum) if p_sum > 0 else 0.0, 3),
+                    "completion_tokens": sb["completion_tokens"],
+                    "reasoning_tokens": sb["reasoning_tokens"],
+                    "effective_tokens": round(sb["effective_tokens"], 1),
+                    "avg_compact_chars": (
+                        round(sb["compact_chars_sum"] / sb["compact_chars_cnt"], 1)
+                        if sb["compact_chars_cnt"] > 0
+                        else 0.0
+                    ),
+                }
+            )
+
+        return {
+            "totals": {
+                "calls": total_calls,
+                "sessions": len(sessions_map),
+                "prompt_tokens": tot_prompt,
+                "cached_tokens": tot_cached,
+                "cache_hit_rate": round((tot_cached / tot_prompt) if tot_prompt > 0 else 0.0, 3),
+                "completion_tokens": tot_comp,
+                "reasoning_tokens": tot_reas,
+                "effective_tokens": round(tot_eff, 1),
+            },
+            "thinking": {
+                "main_total_steps": main_total_steps,
+                "eligible_steps": eligible_steps,
+                "requested_steps": requested_steps,
+                "enabled_steps": enabled_main_steps,
+                "request_rate": round((requested_steps / eligible_steps) if eligible_steps > 0 else 0.0, 3),
+                "overall_rate": round((enabled_main_steps / main_total_steps) if main_total_steps > 0 else 0.0, 3),
+                "on_avg_eff": round(sum(think_on_eff) / len(think_on_eff), 1) if think_on_eff else 0.0,
+                "off_avg_eff": round(sum(think_off_eff) / len(think_off_eff), 1) if think_off_eff else 0.0,
+                "on_avg_out": round(sum(think_on_out) / len(think_on_out), 1) if think_on_out else 0.0,
+                "off_avg_out": round(sum(think_off_out) / len(think_off_out), 1) if think_off_out else 0.0,
+                "on_avg_reasoning": round(sum(think_on_reas) / len(think_on_reas), 1) if think_on_reas else 0.0,
+            },
+            "compact": {
+                "avg_compact_chars": (
+                    round(sum(compact_samples) / len(compact_samples), 1) if compact_samples else 0.0
+                ),
+                "avg_step_prompt_tokens": (
+                    round(sum(main_prompt_samples) / len(main_prompt_samples), 1)
+                    if main_prompt_samples
+                    else 0.0
+                ),
+                "cache_hit_rate": round((tot_cached / tot_prompt) if tot_prompt > 0 else 0.0, 3),
+            },
+            "by_role": role_list,
+            "by_wake_reason": wake_list,
+            "recent_sessions": recent_sessions,
+        }
 
     def sum_effective_tokens_since(self, since_ts: float) -> float:
         row = self._conn.execute(

@@ -105,6 +105,10 @@ class WakeContextBuilder:
                 "难得有点闲且精力心情不错，突然想主动去群里冒个泡、随口挑个有意思的话头"
                 "（千万别强行尬聊、别编造虚假人类生活经历，如果点进去发现实在没啥想说的也可以直接 close_session 潜水）"
             ),
+            WakeReason.ACTIVE_CYCLE: (
+                "休息够了精力充沛，自然上线刷刷群水一会儿（当前已切入 ACTIVE 活跃模式，可以痛快连聊或串群逛逛；"
+                "聊尽兴或群里冷场时在 close_session 选 next_mode='rest' 自然下线蓄电即可）"
+            ),
             WakeReason.CUSTOM_HOOK: "外部触发事件唤醒",
         }
         reason_desc = reason_map.get(signal.reason, signal.reason.value)

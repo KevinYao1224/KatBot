@@ -52,8 +52,18 @@ class MockLLMClient(BaseLLMClient):
         role: str = "main",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        enable_thinking: bool | None = None,
+        usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
-        self.call_history.append({"role": role, "messages": messages, "tools": tools})
+        self.call_history.append(
+            {
+                "role": role,
+                "messages": list(messages),
+                "tools": tools,
+                "enable_thinking": enable_thinking,
+                "usage_meta": dict(usage_meta or {}),
+            }
+        )
 
         if role == "skim":
             # 模拟 Skim Subagent：返回口语化的模糊印象
@@ -76,6 +86,9 @@ class MockLLMClient(BaseLLMClient):
         if self._script:
             resp = self._script.popleft()
             if resp.usage:
+                meta_out = dict(usage_meta or {})
+                if "thinking_enabled" not in meta_out:
+                    meta_out["thinking_enabled"] = bool(enable_thinking)
                 self._emit_usage(
                     role=role,
                     model="mock-llm",
@@ -83,6 +96,7 @@ class MockLLMClient(BaseLLMClient):
                     cached_tokens=int(resp.usage.get("cached_tokens") or 0),
                     completion_tokens=int(resp.usage.get("completion_tokens") or 0),
                     reasoning_tokens=int(resp.usage.get("reasoning_tokens") or 0),
+                    meta=meta_out,
                 )
             return resp
 
@@ -95,10 +109,15 @@ class MockLLMClient(BaseLLMClient):
         target_chat: str | None = None
 
         for m in messages:
-            if m.get("role") == "assistant" and m.get("tool_calls"):
-                for tc in m["tool_calls"]:
-                    fn = tc.get("function") or {}
-                    tool_names_called.append(str(fn.get("name") or ""))
+            if m.get("role") == "assistant":
+                content_str = str(m.get("content") or "")
+                for known in ("open_chat", "read_chat", "skim_chat", "send_message", "listen_chat"):
+                    if f"{known}(" in content_str:
+                        tool_names_called.append(known)
+                if m.get("tool_calls"):
+                    for tc in m["tool_calls"]:
+                        fn = tc.get("function") or {}
+                        tool_names_called.append(str(fn.get("name") or ""))
             if m.get("role") == "tool":
                 last_tool_result = str(m.get("content") or "")
             if m.get("role") == "user" and target_chat is None:

@@ -142,6 +142,36 @@ class RhythmEngine:
         self.last_interaction_at: float = 0.0
         self.last_maintenance_at: float = time.time()
         self._one_shot_override_sec: float | None = None
+        # v1.8.0 拟人化 RESTING ⇄ ACTIVE 水群周期状态
+        self.last_active_cycle_at: float = 0.0
+        self.next_active_cycle_interval_sec: float = self._sample_active_cycle_interval()
+        self.active_idle_heartbeats: int = 0
+
+    def _sample_active_cycle_interval(self) -> float:
+        lo = max(10.0, float(self._cfg.active_cycle_min_interval_min)) * 60.0
+        hi = max(lo, float(self._cfg.active_cycle_max_interval_min)) * 60.0
+        return random.uniform(lo, hi)
+
+    def mark_active_cycle_started(self, now: float | None = None) -> None:
+        ts = now if now is not None else time.time()
+        self.last_active_cycle_at = ts
+        self.next_active_cycle_interval_sec = self._sample_active_cycle_interval()
+        self.active_idle_heartbeats = 0
+        self.enter_active(ts)
+
+    def on_active_heartbeat_check(self, *, has_unread: bool, now: float | None = None) -> bool:
+        """活跃期心跳冷场检测：连续 N 次无未读则自然下线回 RESTING 蓄电，返回 True 表示已自动下线。"""
+        if self.state != RhythmState.ACTIVE:
+            self.active_idle_heartbeats = 0
+            return False
+        if has_unread:
+            self.active_idle_heartbeats = 0
+            return False
+        self.active_idle_heartbeats += 1
+        if self.active_idle_heartbeats >= max(1, int(self._cfg.active_idle_heartbeats_exit)):
+            self.exit_active(now)
+            return True
+        return False
 
     def is_sleep_hour(self, now: float | None = None) -> bool:
         ts = now if now is not None else time.time()
@@ -179,6 +209,7 @@ class RhythmEngine:
         self.state = RhythmState.SLEEPING if self.is_sleep_hour(ts) else RhythmState.RESTING
         self.active_since = 0.0
         self._one_shot_override_sec = None
+        self.active_idle_heartbeats = 0
 
     def on_strong_wake(self, now: float | None = None) -> None:
         self.enter_active(now)
@@ -327,6 +358,11 @@ class EnergySnapshot:
     consolidation_mode: str  # "normal" | "batched" | "deferred" | "paused"
     effective_max_messages: int
     effective_max_steps: int
+    # v1.8.0 小时池滞回充电锁状态（5% 进充电 -> 70% 出关，日/月末自动按上级余量防锁死）
+    recharging: bool = False
+    recharge_enter_pct: float = 5.0
+    recharge_exit_pct: float = 70.0
+    recharge_effective_exit_pct: float = 70.0
 
     @property
     def fatigue(self) -> float:
@@ -1052,6 +1088,34 @@ class TokenEnergyEngine:
             + comp * self._cfg.completion_weight
         )
 
+    _RECHARGE_KEY = "energy_recharging"
+
+    def is_recharging(self) -> bool:
+        raw = self._db.get_state(self._RECHARGE_KEY)
+        return bool(raw.get("active", False)) if isinstance(raw, dict) else False
+
+    def set_recharging(self, active: bool, now: float | None = None) -> None:
+        ts = now if now is not None else time.time()
+        self._db.set_state(self._RECHARGE_KEY, {"active": bool(active), "updated_at": ts})
+
+    def _compute_effective_exit_pct(
+        self,
+        *,
+        b_h: int,
+        rem_day: float,
+        rem_week: float,
+        rem_month: float,
+    ) -> tuple[float, float, float]:
+        enter_pct = max(0.0, min(40.0, float(self._cfg.recharge_enter_pct)))
+        exit_pct = max(enter_pct + 5.0, min(95.0, float(self._cfg.recharge_exit_pct)))
+        upper_rem = min(rem_day, rem_week, rem_month)
+        upper_cap_pct = (max(0.0, upper_rem) / max(1.0, float(b_h))) * 90.0
+        if upper_cap_pct >= enter_pct + 2.0:
+            eff_exit = min(exit_pct, upper_cap_pct)
+        else:
+            eff_exit = max(0.0, min(exit_pct, upper_cap_pct))
+        return enter_pct, exit_pct, round(eff_exit, 1)
+
     def record_usage(
         self,
         *,
@@ -1061,6 +1125,7 @@ class TokenEnergyEngine:
         cached_tokens: int = 0,
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
+        meta: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> float:
         """记录一次 LLM / Embedding 调用的真实 Token 消耗，并同步扣减四池连续余额。"""
@@ -1086,6 +1151,7 @@ class TokenEnergyEngine:
             awake_h=awake_h,
         )
 
+        m = meta or {}
         self._db.record_token_usage(
             ts=ts,
             day_key=local_day_key(ts),
@@ -1096,6 +1162,12 @@ class TokenEnergyEngine:
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
             effective_tokens=eff,
+            session_id=str(m.get("session_id") or ""),
+            wake_reason=str(m.get("wake_reason") or ""),
+            step_index=int(m.get("step_index") or 0),
+            thinking_enabled=bool(m.get("thinking_enabled", False)),
+            thinking_requested=bool(m.get("thinking_requested", False)),
+            compact_chars=int(m.get("compact_chars") or 0),
         )
 
         evolved.month_rem = max(0.0, evolved.month_rem - eff)
@@ -1103,6 +1175,10 @@ class TokenEnergyEngine:
         evolved.day_rem = min(evolved.week_rem, max(0.0, evolved.day_rem - eff))
         evolved.hour_rem = min(evolved.day_rem, max(0.0, evolved.hour_rem - eff))
         self._save_reservoir(evolved)
+        # 检查是否跌破小时池进锁线
+        hour_pct = (evolved.hour_rem / max(1.0, float(b_h))) * 100.0
+        if hour_pct <= float(self._cfg.recharge_enter_pct) and not self.is_recharging():
+            self.set_recharging(True, now=ts)
         return eff
 
     def apply_feed(self, amount: int, now: float | None = None) -> None:
@@ -1272,6 +1348,19 @@ class TokenEnergyEngine:
         month_energy = max(0.0, min(1.0, rem_month / max(1.0, float(monthly_eff_budget))))
         energy = min(hour_energy, day_energy, week_energy, month_energy)
 
+        # v1.8.0 小时池抗锯齿滞回充电锁（5% 进充电 -> 70% 出关；日/月末按上级余量防锁死）
+        hour_pct = hour_energy * 100.0
+        enter_pct, exit_pct, eff_exit_pct = self._compute_effective_exit_pct(
+            b_h=b_h, rem_day=rem_day, rem_week=rem_week, rem_month=rem_month
+        )
+        recharging = self.is_recharging()
+        if not recharging and hour_pct <= enter_pct:
+            recharging = True
+            self.set_recharging(True, now=ts)
+        elif recharging and rem_hour > 0 and hour_pct >= eff_exit_pct:
+            recharging = False
+            self.set_recharging(False, now=ts)
+
         # 四级精力优雅降级
         if energy >= self._cfg.abundant_threshold:
             tier = "abundant"
@@ -1311,16 +1400,29 @@ class TokenEnergyEngine:
             tier_desc = "有些疲惫，省着点聊"
         else:
             tier = "critical"
-            min_unread = 9999  # 冻结普通心跳（仅开发者私聊应急通道豁免）
+            min_unread = 9999  # 冻结普通心跳（仅开发者私聊/群@应急通道豁免）
             tick_mult = 2.5
             at_cd_mult = 2.5
-            at_e_mult = 0.0  # 冻结群聊 @
+            at_e_mult = 0.0  # 冻结普通群聊 @ / 私聊
             allow_active = False
             allow_skim = False  # 仅读 skim_cache 不调子模型
             cons_mode = "paused"
             eff_msgs = 2 if is_admin_wake else 0
             eff_steps = 5 if is_admin_wake else 4
             tier_desc = "电量告急（进入省电休眠，仅响应开发者私聊或群内@）"
+
+        # 处于休整充电锁期间：无论小时池在 5%~70% 之间如何回升，未达出关线前不半死不活冒头
+        if recharging and tier != "critical":
+            min_unread = 9999
+            tick_mult = 2.2
+            at_cd_mult = 2.2
+            at_e_mult = 0.0
+            allow_active = False
+            allow_skim = False
+            cons_mode = "deferred"
+            eff_msgs = 2 if is_admin_wake else 0
+            eff_steps = 5 if is_admin_wake else 4
+            tier_desc = f"休整充电中（时{round(hour_pct):.0f}%→{round(eff_exit_pct):.0f}%出关，仅响应开发者私聊或群内@）"
 
         # 极简 15 分钟防刷屏刹车（与 Token 精力正交，只收紧发言数，不干涉心跳与未读门槛）
         chatter_throttled = False
@@ -1384,6 +1486,10 @@ class TokenEnergyEngine:
             consolidation_mode=cons_mode,
             effective_max_messages=eff_msgs,
             effective_max_steps=eff_steps,
+            recharging=recharging,
+            recharge_enter_pct=enter_pct,
+            recharge_exit_pct=exit_pct,
+            recharge_effective_exit_pct=eff_exit_pct,
         )
 
 
@@ -1497,6 +1603,7 @@ class PsycheStateManager:
         cached_tokens: int = 0,
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
+        meta: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> float:
         return self.energy_engine.record_usage(
@@ -1506,6 +1613,7 @@ class PsycheStateManager:
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
+            meta=meta,
             now=now,
         )
 

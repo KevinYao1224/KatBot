@@ -88,12 +88,13 @@ class AgentSessionRunner:
         wake_obs = self._context_builder.build_wake_observation(
             signal, extra_blocks=extra_wake_blocks
         )
-        messages: list[dict[str, Any]] = [
+        static_prefix: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": wake_obs},
         ]
+        messages: list[dict[str, Any]] = list(static_prefix)
 
-        # 由 BotState（Token 双池精力 + 补课补偿）统一裁定本轮预算
+        # 由 BotState（Token 四池精力 + 补课补偿）统一裁定本轮预算
         budget = self._state.begin_session(signal, started_at)
         ctx.is_admin_wake = signal.reason == WakeReason.ADMIN_MESSAGE
         ctx.session_active_mode = budget.is_active
@@ -101,6 +102,11 @@ class AgentSessionRunner:
         ctx.max_steps_override = budget.max_steps
         ctx.max_duration_override = budget.max_duration
         soft_ratio = self._cfg.session.soft_limit_ratio
+        rolling_compact_on = bool(self._cfg.session.rolling_compact_enabled)
+        compact_max_chars = max(120, int(self._cfg.session.compact_max_chars or 400))
+        breadcrumb_cap = max(2, int(self._cfg.session.compact_breadcrumb_steps or 6))
+        dynamic_thinking_on = bool(self._cfg.session.dynamic_thinking_enabled)
+        active_tok_budget = max(0, int(self._cfg.session.active_window_token_budget or 0))
 
         self._trace(
             "session_start",
@@ -116,6 +122,40 @@ class AgentSessionRunner:
         turn_eff_tokens = 0.0
         cancelled = False
 
+        # v1.8.0 滚动 Compact 工作记忆 + 单步按需 Thinking 状态
+        rolling_compact = ""
+        breadcrumbs: list[str] = []
+        next_step_thinking = False
+        next_step_thinking_requested = False
+
+        def _clip_compact(text: str) -> str:
+            cleaned = " ".join((text or "").strip().split())
+            if len(cleaned) <= compact_max_chars:
+                return cleaned
+            return cleaned[: compact_max_chars - 1].rstrip() + "…"
+
+        def _make_breadcrumb(step_no: int, tool_name: str, args: dict[str, Any], res: str) -> str:
+            key_arg = ""
+            for k in ("action", "chat_id", "target", "skill_name", "text", "query"):
+                v = args.get(k)
+                if v:
+                    vs = str(v).replace("\n", " ").strip()
+                    if len(vs) > 20:
+                        vs = vs[:19] + "…"
+                    key_arg = f"{key_arg},{vs}" if key_arg else vs
+            res_first = (res or "").strip().splitlines()[0] if (res or "").strip() else ""
+            if len(res_first) > 28:
+                res_first = res_first[:27] + "…"
+            return f"S{step_no}: {tool_name}({key_arg}) -> {res_first}"
+
+        def _format_compact_block() -> str:
+            parts: list[str] = []
+            if rolling_compact:
+                parts.append(f"【滚动工作记忆】\n{rolling_compact}")
+            if breadcrumbs:
+                parts.append("【近期动作账本】\n" + "\n".join(breadcrumbs[-breadcrumb_cap:]))
+            return "\n\n".join(parts)
+
         try:
             while steps < (ctx.max_steps_override or self._cfg.session.max_steps):
                 cur_max_steps = ctx.max_steps_override or self._cfg.session.max_steps
@@ -124,10 +164,42 @@ class AgentSessionRunner:
                 if elapsed >= cur_max_dur:
                     close_reason = "max_duration_reached"
                     break
+                if (
+                    ctx.session_active_mode
+                    and not ctx.is_admin_wake
+                    and active_tok_budget > 0
+                    and turn_eff_tokens >= active_tok_budget
+                ):
+                    close_reason = "active_budget_reached"
+                    break
 
                 steps += 1
                 visible_tools = self._broker.get_openai_tools(ctx)
-                resp = await self._llm.chat(messages, tools=visible_tools, role="main")
+                # Step 1 永远关闭 Thinking；Step 2+ 仅在模型上步显式请求 think_next=true 时单步开启并自动复位
+                if dynamic_thinking_on:
+                    step_thinking: bool | None = False if steps == 1 else bool(next_step_thinking)
+                    step_thinking_req = False if steps == 1 else bool(next_step_thinking_requested)
+                else:
+                    step_thinking = None
+                    step_thinking_req = False
+                next_step_thinking = False
+                next_step_thinking_requested = False
+
+                usage_meta = {
+                    "session_id": session_id,
+                    "wake_reason": signal.reason.value,
+                    "step_index": steps,
+                    "thinking_enabled": bool(step_thinking) if step_thinking is not None else False,
+                    "thinking_requested": step_thinking_req,
+                    "compact_chars": len(rolling_compact) if steps >= 2 else 0,
+                }
+                resp = await self._llm.chat_safe(
+                    messages,
+                    tools=visible_tools,
+                    role="main",
+                    enable_thinking=step_thinking,
+                    usage_meta=usage_meta,
+                )
                 if resp.usage:
                     turn_eff_tokens += self._state.psyche.energy_engine.compute_effective_tokens(
                         prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
@@ -139,6 +211,20 @@ class AgentSessionRunner:
                     self._trace("cot", f"[CoT] {resp.reasoning_content.strip()}")
                 if resp.content:
                     self._trace("thought", f"[内心] {resp.content.strip()}")
+
+                # 提取滚动工作记忆（优先级：工具参数 memo > assistant.content > 延续上一轮不失忆）
+                extracted_memo = ""
+                for tc in resp.tool_calls:
+                    m_val = tc.arguments.get("memo")
+                    if isinstance(m_val, str) and m_val.strip():
+                        extracted_memo = m_val.strip()
+                    if bool(tc.arguments.get("think_next", False)):
+                        next_step_thinking = True
+                        next_step_thinking_requested = True
+                if not extracted_memo and (resp.content or "").strip():
+                    extracted_memo = resp.content.strip()
+                if extracted_memo:
+                    rolling_compact = _clip_compact(extracted_memo)
 
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content or ""}
                 if resp.tool_calls:
@@ -153,7 +239,6 @@ class AgentSessionRunner:
                         }
                         for tc in resp.tool_calls
                     ]
-                messages.append(assistant_msg)
 
                 if not resp.tool_calls:
                     idle_text_turns += 1
@@ -170,22 +255,32 @@ class AgentSessionRunner:
                             "如果要说话请调 send_message；如果打算结束本次刷手机，请调用 close_session。）"
                         )
                     )
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": no_tool_msg + notice_txt,
-                        }
-                    )
+                    if rolling_compact_on:
+                        messages = [
+                            *static_prefix,
+                            {"role": "assistant", "content": _format_compact_block() or (resp.content or "（思考中）")},
+                            {"role": "user", "content": no_tool_msg + notice_txt},
+                        ]
+                    else:
+                        messages.append(assistant_msg)
+                        messages.append({"role": "user", "content": no_tool_msg + notice_txt})
                     continue
 
                 idle_text_turns = 0
+                step_tool_msgs: list[dict[str, Any]] = []
 
                 for idx, tc in enumerate(resp.tool_calls):
+                    exec_args = {
+                        k: v for k, v in (tc.arguments or {}).items() if k not in ("memo", "think_next")
+                    }
                     self._trace(
                         "tool_call",
                         f"[Tool->] {tc.name}({json.dumps(tc.arguments, ensure_ascii=False)})",
                     )
-                    result_text = await self._broker.execute(tc.name, tc.arguments, ctx)
+                    result_text = await self._broker.execute(tc.name, exec_args, ctx)
+                    breadcrumbs.append(_make_breadcrumb(steps, tc.name, exec_args, result_text))
+                    if len(breadcrumbs) > breadcrumb_cap * 2:
+                        breadcrumbs = breadcrumbs[-breadcrumb_cap:]
 
                     is_last_call = idx == len(resp.tool_calls) - 1
                     if is_last_call and not ctx.should_close:
@@ -197,9 +292,16 @@ class AgentSessionRunner:
                         cur_elapsed = time.time() - started_at
                         live_max_steps = ctx.max_steps_override or self._cfg.session.max_steps
                         live_max_dur = ctx.max_duration_override or self._cfg.session.max_duration_sec
+                        near_active_budget = (
+                            ctx.session_active_mode
+                            and not ctx.is_admin_wake
+                            and active_tok_budget > 0
+                            and turn_eff_tokens >= active_tok_budget * soft_ratio
+                        )
                         if not soft_reminded and (
                             steps >= int(live_max_steps * soft_ratio)
                             or cur_elapsed >= live_max_dur * soft_ratio
+                            or near_active_budget
                         ):
                             soft_reminded = True
                             soft_hint = (
@@ -216,13 +318,24 @@ class AgentSessionRunner:
                             result_text = result_text + "\n\n" + "\n\n".join(extra_notes)
 
                     self._trace("tool_result", f"[<-Tool] {tc.name}: {result_text[:240]}")
-                    messages.append(
+                    step_tool_msgs.append(
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": result_text,
                         }
                     )
+
+                if rolling_compact_on:
+                    compact_assistant_msg = {
+                        "role": "assistant",
+                        "content": _format_compact_block(),
+                        "tool_calls": assistant_msg["tool_calls"],
+                    }
+                    messages = [*static_prefix, compact_assistant_msg, *step_tool_msgs]
+                else:
+                    messages.append(assistant_msg)
+                    messages.extend(step_tool_msgs)
 
                 if ctx.should_close:
                     close_reason = "model_closed"

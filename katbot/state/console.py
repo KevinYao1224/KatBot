@@ -403,6 +403,7 @@ class DeveloperConsoleManager:
         month_val: float | None = None,
         refill_all: bool = False,
         clear_chatter: bool = False,
+        recharging: bool | None = None,
         energy_ema: float | None = None,
         tick_pace_mult: float | None = None,
         at_willingness_mult: float | None = None,
@@ -484,6 +485,11 @@ class DeveloperConsoleManager:
         if clear_chatter:
             eng._sent_ts = []
             eng._save_chatter()
+
+        if refill_all and recharging is None:
+            eng.set_recharging(False, now=ts)
+        elif recharging is not None:
+            eng.set_recharging(bool(recharging), now=ts)
 
         ea_touched = any(
             x is not None

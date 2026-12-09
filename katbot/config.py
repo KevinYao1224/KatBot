@@ -165,6 +165,10 @@ class LLMRouteConfig:
     max_tokens: int = 1024
     timeout_sec: float | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # 可选思考/推理控制（enable_thinking=None 表示遵循角色默认：main 由动态开关控制，memory/skim 默认关闭）
+    enable_thinking: bool | None = None
+    thinking_budget: int = 1024  # 开启思考时的单步思考 Token 上限（0 表示不限，视供应商支持生效）
+    thinking_param_mode: str = "auto"  # "auto" | "qwen" | "openai" | "none"
     # 可选内联定价覆盖（每百万 Token）；未填写时自动从 models.toml 的 [pricing."<model>"] 查找
     currency: str = ""
     input_per_1m: float | None = None
@@ -251,6 +255,9 @@ class LLMConfig:
             max_tokens=raw.max_tokens,
             timeout_sec=timeout,
             extra_headers=headers,
+            enable_thinking=raw.enable_thinking,
+            thinking_budget=raw.thinking_budget,
+            thinking_param_mode=raw.thinking_param_mode,
             currency=raw.currency,
             input_per_1m=raw.input_per_1m,
             cached_input_per_1m=raw.cached_input_per_1m,
@@ -274,6 +281,9 @@ class LLMConfig:
             dimensions=raw.dimensions,
             timeout_sec=timeout,
             extra_headers=headers,
+            enable_thinking=raw.enable_thinking,
+            thinking_budget=raw.thinking_budget,
+            thinking_param_mode=raw.thinking_param_mode,
             currency=raw.currency,
             input_per_1m=raw.input_per_1m,
             cached_input_per_1m=raw.cached_input_per_1m,
@@ -405,6 +415,14 @@ class RhythmConfig:
     sleep_start_hour: int = 1  # 凌晨 1:00 进入睡眠基线时段
     sleep_end_hour: int = 8  # 早 8:00 退出睡眠基线时段
     rest_maintenance_interval_sec: float = 600.0  # 休息期维护任务间隔
+    # 拟人化 RESTING ⇄ ACTIVE 周期循环（蓄电后自然上线水群，冷场或聊够后下线休整）
+    active_cycle_enabled: bool = True
+    active_cycle_min_energy_pct: float = 60.0  # 小时精力 >= 该值才触发周期上线水群
+    active_cycle_min_interval_min: float = 90.0  # 两次自动水群最小间隔（分钟）
+    active_cycle_max_interval_min: float = 180.0  # 两次自动水群最大间隔（分钟）
+    active_cycle_hot_unread: int = 6  # 单群短时热聊触发上线水群的未读条数门槛
+    active_cycle_hot_window_min: float = 10.0  # 热聊统计时间窗（分钟）
+    active_idle_heartbeats_exit: int = 2  # ACTIVE 连续 N 次心跳无新未读则自然下线回 RESTING
 
 
 @dataclass(slots=True)
@@ -439,6 +457,12 @@ class SessionConfig:
     max_listen_wait_sec: float = 35.0  # listen_chat 允许的最大单次等待时间
     listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
     stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
+    # v1.8.0 滚动 Compact 定长循环 + 模型按需单步 Thinking 控制
+    rolling_compact_enabled: bool = True  # 开启后每步固定 4 消息窗口（静态前缀高缓存 + 滚动 Compact 摘要），O(N^2)->O(N)
+    compact_max_chars: int = 400  # 每步滚动工作记忆字符硬上限（略宽裕，保护语境连贯）
+    compact_breadcrumb_steps: int = 6  # 程序自动维护的近期动作流水最大步数
+    dynamic_thinking_enabled: bool = True  # Step 1 永远关闭 Thinking；Step 2+ 由模型 think_next=true 单步按需开启
+    active_window_token_budget: int = 35_000  # 单次 ACTIVE 水群窗口软预算上限（超额自然收尾回 RESTING）
 
 
 @dataclass(slots=True)
@@ -460,6 +484,9 @@ class EnergyConfig:
     abundant_threshold: float = 0.70
     normal_threshold: float = 0.35
     tired_threshold: float = 0.15
+    # 抗锯齿滞回充电锁（仅盯小时池，日/月末自动按上级余额对齐出关线防锁死）
+    recharge_enter_pct: float = 5.0  # 小时池 <= 5% 进入休整充电锁（仅开发者私聊/群@应急放行）
+    recharge_exit_pct: float = 70.0  # 小时池恢复至 >= 70% 解锁满血出关
     # 极简 15 分钟防刷屏刹车（与 Token 精力正交）
     chatter_soft_msgs_15m: int = 6
     chatter_hard_msgs_15m: int = 10

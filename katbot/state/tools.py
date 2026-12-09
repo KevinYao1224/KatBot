@@ -223,6 +223,8 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
                         "delay_minutes": {"type": "number", "description": "可选提醒分钟"},
                         "promote": {"type": "boolean", "description": "remove转长期"},
                         "about": {"type": "string", "description": "关联群友名"},
+                        "memo": {"type": "string"},
+                        "think_next": {"type": "boolean"},
                     },
                     "required": ["action"],
                 },

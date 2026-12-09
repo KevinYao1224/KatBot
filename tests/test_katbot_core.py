@@ -59,6 +59,16 @@ class _InMemoryKatBotApp(KatBotApp):
         super().__init__(cfg, **kwargs)
 
 
+def _collect_tool_outputs(calls: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    for c in calls:
+        if c.get("role") == "main":
+            for m in c.get("messages", []):
+                if m.get("role") == "tool":
+                    out.append(str(m.get("content") or ""))
+    return out
+
+
 class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp_dir = Path(__file__).resolve().parent / "_tmp_test_data"
@@ -158,8 +168,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.messages_sent, 0)  # 验证允许“已读潜水”
 
             # 检查各步 tool 返回结果是否精准命中三层视野
-            last_main_call = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"]
-            tool_outputs = [m["content"] for m in last_main_call if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(llm.call_history)
 
             self.assertIn("最新 5 条消息", tool_outputs[0])
             self.assertIn("25 条更早的未读", tool_outputs[0])
@@ -313,8 +322,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.messages_sent, 2)
             self.assertEqual(app.rhythm.state, RhythmState.ACTIVE)
             # 验证 listen_chat 防抖聚合了两条连发回复并回到同一个 Session
-            final_msgs = llm.call_history[-1]["messages"]
-            listen_res = [m["content"] for m in final_msgs if m["role"] == "tool"][2]
+            listen_res = _collect_tool_outputs(llm.call_history)[2]
             self.assertIn("公司楼下奶茶店买一送一", listen_res)
             self.assertIn("我直接炫了两杯", listen_res)
         finally:
@@ -381,8 +389,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("随机飘过的零星联想", wake_msg)
             self.assertIn("casual_games", wake_msg)
 
-            final_msgs = llm.call_history[-1]["messages"]
-            tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(llm.call_history)
 
             # 统一记忆池应同时召回 user 与 group 印象
             self.assertIn("拼奶茶", tool_outputs[1])
@@ -440,8 +447,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             await ping_task
 
             self.assertEqual(outcome.close_reason, "model_closed")
-            final_msgs = llm.call_history[-1]["messages"]
-            listen_tool_res = [m["content"] for m in final_msgs if m["role"] == "tool"][1]
+            listen_tool_res = _collect_tool_outputs(llm.call_history)[1]
             self.assertIn("旁路新动态", listen_tool_res)
             self.assertIn("管理员", listen_tool_res)
         finally:
@@ -656,8 +662,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             wake_msg = llm.call_history[0]["messages"][1]["content"]
             self.assertIn("self_architecture", wake_msg)
 
-            final_msgs = llm.call_history[-1]["messages"]
-            tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(llm.call_history)
             self.assertIn("已为你解锁专属工具：read_project_overview", tool_outputs[0])
             self.assertIn("项目总览 (README.md)", tool_outputs[1])
             self.assertIn("KatBot", tool_outputs[1])
@@ -706,8 +711,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("10086", sys_prompt)
             self.assertIn("开发者私聊·必回!", wake_msg)
 
-            final_msgs = llm.call_history[-1]["messages"]
-            open_chat_out = [m["content"] for m in final_msgs if m["role"] == "tool"][0]
+            open_chat_out = _collect_tool_outputs(llm.call_history)[0]
             self.assertIn("dev_user (开发者): 测试一下连通性", open_chat_out)
 
             handoff = app.memory.load_handoff()
@@ -826,8 +830,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.db.get_chat("group:8003").status, "active")
 
             await app.trigger_manual_wake()
-            final_msgs = llm.call_history[-1]["messages"]
-            tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(llm.call_history)
 
             # list_chats 应包含老群B与新群C，不含已退出的老群A
             self.assertIn("老群B", tool_outputs[0])
@@ -1162,8 +1165,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             # 等待后台巩固完成并写回 profile_updates
             await app.bus.wait_background_tasks(timeout=3.0)
 
-            final_msgs = llm.call_history[4]["messages"]
-            tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(llm.call_history[:5])
             self.assertIn("【眼熟的发言人】", tool_outputs[0])
             self.assertIn("段子手", tool_outputs[0])
             self.assertIn("person_profile", tool_outputs[1])
@@ -1373,7 +1375,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             wake_msg = s1_calls[0]["messages"][1]["content"]
             self.assertIn("person_profile", wake_msg)
 
-            tool_outputs = [m["content"] for m in s1_calls[-1]["messages"] if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(s1_calls)
             # open_chat(第1次) 能清晰区分三人，并标出改名后的现名
             self.assertIn("小明: 我是第一个小明", tool_outputs[0])
             self.assertIn("大强（现名：小明）: 我群名片也叫小明但QQ昵称叫大强", tool_outputs[0])
@@ -1726,8 +1728,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
             # 2. 验证 scroll_up(steps=4) 在动态放宽视野后能直接高清翻出原文（不会在基线 12 条 / 1 小时处被拦）
             await app.trigger_manual_wake()
-            last_msgs = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"]
-            tool_outputs = [m["content"] for m in last_msgs if m["role"] == "tool"]
+            tool_outputs = _collect_tool_outputs(llm.call_history)
             self.assertIn("往上翻了一屏（20 条更早消息）", tool_outputs[1])
             self.assertIn("积压消息 #6", tool_outputs[1])
         finally:

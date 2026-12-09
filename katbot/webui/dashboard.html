@@ -624,6 +624,18 @@
         </div>
       </div>
 
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>开销归因与思考统计（Thinking 开启率 · 角色/唤醒耗额 · 滚动 Compact 账单）</span>
+          <div class="row" style="gap:6px">
+            <span id="ov-analytics-badge" class="badge b-blue">近 24h</span>
+            <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-an-24h">24h</button>
+            <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-an-7d">7d</button>
+          </div>
+        </div>
+        <div id="ov-analytics-body"><div class="empty">正在统计思考开启率与唤醒开销明细...</div></div>
+      </div>
+
       <div class="card">
         <div class="card-title">
           <span>运行配置 · 成本控制与模型定价（只读脱敏）</span>
@@ -794,6 +806,13 @@
         </div>
         <div id="cfg-cost-live-preview" class="kv-grid" style="margin-bottom:12px"></div>
         <div id="cfg-cost-warnings-box" style="margin-bottom:10px"></div>
+        <div class="search-bar" style="margin-bottom:10px;flex-wrap:wrap">
+          <label class="toggle-label"><input type="checkbox" id="cfg-lock-budget-ratio" checked /> <strong>锁定四池比例</strong>（调整任一额度时自动等比例联动缩放其余三池）</label>
+          <button class="btn" id="btn-cfg-apply-rec-ratio" style="padding:4px 10px;font-size:12px">按当前月额套用推荐比例 (1 : 7.5 : 45 : 150)</button>
+          <button class="btn" id="btn-cfg-scale-down" style="padding:4px 8px;font-size:12px">整体 ×0.8</button>
+          <button class="btn" id="btn-cfg-scale-up" style="padding:4px 8px;font-size:12px">整体 ×1.25</button>
+          <span id="cfg-ratio-display" class="muted mono" style="font-size:11.5px"></span>
+        </div>
         <div class="form-grid" id="cfg-energy-form"></div>
         <div class="sub-actions">
           <span class="muted" style="font-size:12px">修改立即生效于 TokenEnergyEngine / MoodTracker / EnergyPaceController / ProactiveTopicManager，并持久化至 runtime_config.toml</span>
@@ -1073,6 +1092,8 @@
           </select>
           <button class="btn" id="btn-dbg-en-refill">一键四池满电 (100%)</button>
           <button class="btn" id="btn-dbg-en-low">模拟低电 (时/日=10%)</button>
+          <button class="btn" id="btn-dbg-en-unlock">解除充电锁</button>
+          <button class="btn" id="btn-dbg-en-lock">上充电锁</button>
           <label class="toggle-label"><input type="checkbox" id="dbg-en-clear-chatter" /> 同时清空 15m 防刷屏计数</label>
         </div>
         <div class="form-grid" style="margin-bottom:10px">
@@ -1340,6 +1361,9 @@
           <div class="bar-track" style="height:5px;margin:3px 0 0"><div class="bar-fill" style="width:${pct}%;background:${energyColor(pct)}"></div></div>
         </div>
       `;
+      const rechargePill = e.recharging
+        ? `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.14);color:#fbbf24">⚡ 休整充电锁生效中：时 ${e.hour_energy_pct}% → ${e.recharge_effective_exit_pct}% 出关（仅开发者可唤醒）</div>`
+        : `<div class="kpi-sub" style="margin-top:5px">滞回充电锁：小时池 ≤ ${e.recharge_enter_pct ?? 5}% 进充电 → ≥ ${e.recharge_effective_exit_pct ?? 70}% 出关</div>`;
       $('kpi-row').innerHTML = `
         <div class="card">
           <div class="kpi-label">Token 四池阶梯精力（${esc(e.tier)} · 连续 ODE）</div>
@@ -1348,6 +1372,7 @@
           ${fmtPoolBar('日', e.day_energy_pct, e.remaining_today, e.daily_effective_budget, bc && bc.remaining_today ? ` · ${esc(bc.remaining_today.est_formatted)}` : '')}
           ${fmtPoolBar('周', e.week_energy_pct, e.remaining_week, e.weekly_budget, bc && bc.remaining_week ? ` · ${esc(bc.remaining_week.est_formatted)}` : '')}
           ${fmtPoolBar('月(硬)', e.month_energy_pct, e.remaining_month, e.monthly_effective_budget, bc && bc.remaining_month ? ` · ${esc(bc.remaining_month.est_formatted)}` : '')}
+          ${rechargePill}
         </div>
         <div class="card">
           <div class="kpi-label">连续心情条（死区负反馈 · 零梯度区间保持个性）</div>
@@ -2046,6 +2071,8 @@
       { k: 'abundant_threshold', label: '充沛档阈值 (0-1)', type: 'float', step: 0.05 },
       { k: 'normal_threshold', label: '平稳档阈值 (0-1)', type: 'float', step: 0.05 },
       { k: 'tired_threshold', label: '疲惫/告急分界阈值 (0-1)', type: 'float', step: 0.05 },
+      { k: 'recharge_enter_pct', label: '滞回充电进锁线 (小时池%, 默认5)', type: 'float', step: 1 },
+      { k: 'recharge_exit_pct', label: '滞回充电出关线 (小时池%, 默认70)', type: 'float', step: 5 },
       { k: 'chatter_soft_msgs_15m', label: '15m 防刷屏软阈值(句)', type: 'int', step: 1 },
       { k: 'chatter_hard_msgs_15m', label: '15m 防刷屏硬阈值(句)', type: 'int', step: 1 },
       { k: 'mood_baseline', label: '心情回归基线 (0-100)', type: 'float', step: 5 },
@@ -2084,6 +2111,13 @@
       { k: 'sleep_start_hour', label: '睡眠开始小时 (0-23)', type: 'int', step: 1 },
       { k: 'sleep_end_hour', label: '睡眠结束小时 (0-23)', type: 'int', step: 1 },
       { k: 'ignore_at_during_sleep', label: '深夜睡眠忽略普通群友 @', type: 'bool' },
+      { k: 'active_cycle_enabled', label: '启用 RESTING⇄ACTIVE 周期上线水群', type: 'bool' },
+      { k: 'active_cycle_min_energy_pct', label: '水群周期最低小时精力(%)', type: 'float', step: 5 },
+      { k: 'active_cycle_min_interval_min', label: '自动水群最小间隔(分钟)', type: 'float', step: 15 },
+      { k: 'active_cycle_max_interval_min', label: '自动水群最大间隔(分钟)', type: 'float', step: 15 },
+      { k: 'active_cycle_hot_unread', label: '单群热聊触发水群未读条数', type: 'int', step: 1 },
+      { k: 'active_cycle_hot_window_min', label: '热聊统计窗口(分钟)', type: 'float', step: 2 },
+      { k: 'active_idle_heartbeats_exit', label: 'ACTIVE 连续冷场心跳退出次数', type: 'int', step: 1 },
     ];
 
     const SESSION_FIELDS = [
@@ -2097,6 +2131,11 @@
       { k: 'max_listen_wait_sec', label: 'listen_chat 最大等待(s)', type: 'float', step: 1 },
       { k: 'soft_limit_ratio', label: '软收尾提醒触发比例', type: 'float', step: 0.05 },
       { k: 'stale_check_threshold', label: '群消息暴涨过时提醒条数', type: 'int', step: 1 },
+      { k: 'rolling_compact_enabled', label: '启用滚动 Compact 定长循环 (O(N))', type: 'bool' },
+      { k: 'compact_max_chars', label: '滚动工作记忆字数上限 (默认400)', type: 'int', step: 50 },
+      { k: 'compact_breadcrumb_steps', label: '近期动作流水保留步数', type: 'int', step: 1 },
+      { k: 'dynamic_thinking_enabled', label: '模型自主按需开启 Thinking (Step1关闭)', type: 'bool' },
+      { k: 'active_window_token_budget', label: '单次 ACTIVE 窗口软预算 (eff Token)', type: 'int', step: 5000 },
     ];
 
     const HORIZON_FIELDS = [
@@ -2172,13 +2211,105 @@
       `;
     }
 
+    const BUDGET_KEYS = ['hourly_effective_budget', 'daily_effective_budget', 'weekly_effective_budget', 'monthly_effective_budget'];
+    const BUDGET_STEPS = {
+      hourly_effective_budget: 1000,
+      daily_effective_budget: 5000,
+      weekly_effective_budget: 50000,
+      monthly_effective_budget: 100000,
+    };
+    let budgetRatioAnchor = null;
+
+    function snapshotBudgetAnchor() {
+      const snap = {};
+      BUDGET_KEYS.forEach((k) => {
+        snap[k] = Math.max(1000, parseInt($(`ce-${k}`)?.value || '0', 10) || 0);
+      });
+      budgetRatioAnchor = snap;
+      updateRatioDisplay();
+    }
+
+    function updateRatioDisplay() {
+      const el = $('cfg-ratio-display');
+      if (!el) return;
+      const bh = Math.max(1, parseInt($('ce-hourly_effective_budget')?.value || '0', 10) || 1);
+      const bd = parseInt($('ce-daily_effective_budget')?.value || '0', 10) || 0;
+      const bw = parseInt($('ce-weekly_effective_budget')?.value || '0', 10) || 0;
+      const bm = parseInt($('ce-monthly_effective_budget')?.value || '0', 10) || 0;
+      el.textContent = `当前比例 1 : ${(bd / bh).toFixed(1)} : ${(bw / bh).toFixed(1)} : ${(bm / bh).toFixed(1)}`;
+    }
+
+    function roundToStep(val, step, minVal) {
+      return Math.max(minVal, Math.round(val / step) * step);
+    }
+
+    function scaleBudgetsFrom(changedKey) {
+      if ($('cfg-lock-budget-ratio')?.checked && budgetRatioAnchor && budgetRatioAnchor[changedKey] > 0) {
+        const curVal = parseInt($(`ce-${changedKey}`)?.value || '0', 10) || 0;
+        if (curVal > 0) {
+          const factor = curVal / budgetRatioAnchor[changedKey];
+          BUDGET_KEYS.forEach((k) => {
+            if (k === changedKey) return;
+            const targetEl = $(`ce-${k}`);
+            if (!targetEl) return;
+            const scaled = roundToStep(budgetRatioAnchor[k] * factor, BUDGET_STEPS[k], k === 'hourly_effective_budget' ? 1000 : 2000);
+            targetEl.value = String(scaled);
+          });
+        }
+      } else {
+        snapshotBudgetAnchor();
+      }
+      updateRatioDisplay();
+      updateCostLivePreview();
+    }
+
+    function applyRecommendedRatioFromMonth() {
+      const bm = Math.max(100000, parseInt($('ce-monthly_effective_budget')?.value || '12000000', 10) || 12000000);
+      // 推荐黄金比例 H : D : W : M = 1 : 7.5 : 45 : 150（即 H=M/150, D=0.05M, W=0.30M, M=1.00M）
+      const bw = roundToStep(bm * 0.30, 50000, 10000);
+      const bd = roundToStep(bm * 0.05, 5000, 5000);
+      const bh = roundToStep(bm / 150.0, 1000, 2000);
+      if ($('ce-hourly_effective_budget')) $('ce-hourly_effective_budget').value = String(bh);
+      if ($('ce-daily_effective_budget')) $('ce-daily_effective_budget').value = String(bd);
+      if ($('ce-weekly_effective_budget')) $('ce-weekly_effective_budget').value = String(bw);
+      if ($('ce-monthly_effective_budget')) $('ce-monthly_effective_budget').value = String(bm);
+      snapshotBudgetAnchor();
+      updateCostLivePreview();
+    }
+
+    function scaleAllBudgets(mult) {
+      if (!budgetRatioAnchor) snapshotBudgetAnchor();
+      BUDGET_KEYS.forEach((k) => {
+        const el = $(`ce-${k}`);
+        if (!el) return;
+        const cur = parseInt(el.value || '0', 10) || 0;
+        if (cur > 0) {
+          el.value = String(roundToStep(cur * mult, BUDGET_STEPS[k], k === 'hourly_effective_budget' ? 1000 : 2000));
+        }
+      });
+      snapshotBudgetAnchor();
+      updateCostLivePreview();
+    }
+
     function renderConfigCost(data) {
       const energyObj = (data.config && data.config.energy) || {};
       renderFormFields('cfg-energy-form', 'ce', ENERGY_FIELDS, energyObj);
-      ['hourly_effective_budget', 'daily_effective_budget', 'weekly_effective_budget', 'monthly_effective_budget'].forEach((k) => {
+      BUDGET_KEYS.forEach((k) => {
         const el = $(`ce-${k}`);
-        if (el) el.oninput = updateCostLivePreview;
+        if (el) {
+          el.oninput = () => scaleBudgetsFrom(k);
+          el.onchange = () => {
+            if (!$('cfg-lock-budget-ratio')?.checked) snapshotBudgetAnchor();
+            updateCostLivePreview();
+          };
+        }
       });
+      const lockEl = $('cfg-lock-budget-ratio');
+      if (lockEl) lockEl.onchange = () => snapshotBudgetAnchor();
+      if ($('btn-cfg-apply-rec-ratio')) $('btn-cfg-apply-rec-ratio').onclick = applyRecommendedRatioFromMonth;
+      if ($('btn-cfg-scale-down')) $('btn-cfg-scale-down').onclick = () => scaleAllBudgets(0.8);
+      if ($('btn-cfg-scale-up')) $('btn-cfg-scale-up').onclick = () => scaleAllBudgets(1.25);
+      snapshotBudgetAnchor();
       updateCostLivePreview();
     }
 
@@ -2462,6 +2593,105 @@
       }
     }
 
+    let analyticsHours = 24;
+    async function loadAnalytics(hours = analyticsHours) {
+      analyticsHours = hours;
+      try {
+        const data = await api(`/api/analytics?hours=${hours}&limit=15`);
+        renderAnalytics(data);
+      } catch (e) {
+        const box = $('ov-analytics-body');
+        if (box) box.innerHTML = `<div class="empty">加载开销归因失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    function renderAnalytics(a) {
+      const box = $('ov-analytics-body');
+      if (!box) return;
+      $('ov-analytics-badge').textContent = `近 ${a.hours}h · ${(a.totals && a.totals.sessions) || 0} 次唤醒`;
+      const tot = a.totals || {};
+      const th = a.thinking || {};
+      const cmp = a.compact || {};
+      const roleLabels = {
+        main_fast: '主对话 (不思考)',
+        main_think: '主对话 (开思考)',
+        memory: '记忆巩固 (memory)',
+        skim: '速览子模型 (skim)',
+        embedding: '语义向量 (embed)',
+      };
+      const wakeLabels = {
+        heartbeat: '心跳巡检',
+        at_bot: '@Bot / 普通私聊',
+        admin_message: '开发者私聊/@',
+        special_private: '特别关注私聊/@',
+        active_cycle: '周期上线水群',
+        proactive_topic: '主动挑起话题',
+        plan_due: '计划提醒到点',
+        custom_hook: '外部/入群触发',
+        unknown: '历史/未标记',
+      };
+      const roleRows = (a.by_role || []).map((r) => `
+        <div style="margin-bottom:6px">
+          <div class="row kpi-sub" style="font-size:12px">
+            <span>${esc(roleLabels[r.bucket] || r.bucket)} <span class="muted">(${r.calls}次)</span></span>
+            <span class="mono">${Math.round(r.effective_tokens).toLocaleString()} eff (${r.share_pct}%)${r.cost_formatted ? ` · ${esc(r.cost_formatted)}` : ''}</span>
+          </div>
+          <div class="bar-track" style="height:5px;margin:2px 0 0"><div class="bar-fill" style="width:${Math.min(100, r.share_pct)}%;background:${r.bucket === 'main_think' ? '#a78bfa' : (r.bucket === 'memory' ? '#f59e0b' : '#38bdf8')}"></div></div>
+        </div>
+      `).join('') || '<div class="empty">暂无调用记录</div>';
+
+      const wakeRows = (a.by_wake_reason || []).map((w) => `
+        <div class="tail-item" style="padding:6px 8px">
+          <div class="row" style="font-size:12px">
+            <span><strong>${esc(wakeLabels[w.wake_reason] || w.wake_reason)}</strong> <span class="muted">×${w.sessions} 次</span></span>
+            <span class="mono">${Math.round(w.effective_tokens).toLocaleString()} eff (${w.share_pct}%) · 均 ${Math.round(w.avg_eff_per_session).toLocaleString()}/次 · 思考 ${(w.thinking_rate * 100).toFixed(0)}%</span>
+          </div>
+        </div>
+      `).join('') || '<div class="empty">暂无唤醒归因记录</div>';
+
+      const sessRows = (a.recent_sessions || []).map((s) => {
+        const dt = new Date((s.started_at || 0) * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+        return `
+          <tr>
+            <td class="mono">${dt}</td>
+            <td>${esc(wakeLabels[s.wake_reason] || s.wake_reason)}</td>
+            <td class="mono">${s.main_steps}步${s.sub_calls ? `+${s.sub_calls}子` : ''}</td>
+            <td class="mono">${s.thinking_steps}/${s.main_steps}</td>
+            <td class="mono">${(s.cache_hit_rate * 100).toFixed(0)}%</td>
+            <td class="mono">${s.avg_compact_chars ? Math.round(s.avg_compact_chars) + '字' : '-'}</td>
+            <td class="mono">${Math.round(s.effective_tokens).toLocaleString()}${s.cost_formatted ? ` (${esc(s.cost_formatted)})` : ''}</td>
+          </tr>
+        `;
+      }).join('');
+
+      box.innerHTML = `
+        <div class="kv-grid" style="margin-bottom:10px">
+          <div class="kv">
+            <div class="k">模型主动开启 Thinking 比例（Step 2+）</div>
+            <div class="v">${(th.request_rate * 100).toFixed(1)}% <span class="muted" style="font-size:12px">(${th.requested_steps}/${th.eligible_steps} 可选步 · 全局 ${(th.overall_rate * 100).toFixed(1)}%)</span></div>
+          </div>
+          <div class="kv">
+            <div class="k">单步均耗对比（开思考 vs 不思考）</div>
+            <div class="v">${Math.round(th.on_avg_eff || 0).toLocaleString()} vs ${Math.round(th.off_avg_eff || 0).toLocaleString()} eff <span class="muted" style="font-size:12px">(均思考 ${Math.round(th.on_avg_reasoning || 0)} tok)</span></div>
+          </div>
+          <div class="kv">
+            <div class="k">滚动 Compact 健康度（${a.rolling_compact_enabled ? '已启用 ≤' + a.compact_max_chars + '字' : '未启用'}）</div>
+            <div class="v">均输入 ${Math.round(cmp.avg_step_prompt_tokens || 0).toLocaleString()} tok · Cache ${(cmp.cache_hit_rate * 100).toFixed(1)}% · 备忘均 ${Math.round(cmp.avg_compact_chars || 0)} 字</div>
+          </div>
+          <div class="kv">
+            <div class="k">窗口累计总量（${tot.calls || 0} 次调用）</div>
+            <div class="v">${Math.round(tot.effective_tokens || 0).toLocaleString()} eff <span class="muted" style="font-size:12px">(思考共 ${(tot.reasoning_tokens || 0).toLocaleString()} tok)</span></div>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-bottom:10px">
+          <div><div class="kpi-label" style="margin-bottom:6px">按角色 / 思考模式拆分</div>${roleRows}</div>
+          <div><div class="kpi-label" style="margin-bottom:6px">按唤醒原因归因（单次平均耗额）</div>${wakeRows}</div>
+        </div>
+        <div class="kpi-label" style="margin-bottom:6px">最近唤醒账单明细（最多 15 轮）</div>
+        ${sessRows ? `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="color:var(--muted);text-align:left;border-bottom:1px solid var(--border)"><th>时间</th><th>唤醒原因</th><th>步数</th><th>开思考</th><th>缓存命中</th><th>均备忘</th><th>有效 Token (估算)</th></tr></thead><tbody>${sessRows}</tbody></table></div>` : '<div class="empty">当前时间窗口内尚无唤醒记录</div>'}
+      `;
+    }
+
     async function refreshActiveTab(isManual = false) {
       if (state.inFlightRefresh && !isManual) return;
       state.inFlightRefresh = true;
@@ -2470,7 +2700,8 @@
         renderOverview(ov);
         renderDebugSnapshots();
         if (state.activeConsole === 'monitor') {
-          if (state.activeTab === 'memories') await loadMemories();
+          if (state.activeTab === 'overview') await loadAnalytics(analyticsHours);
+          else if (state.activeTab === 'memories') await loadMemories();
           else if (state.activeTab === 'users') await loadUsers();
           else if (state.activeTab === 'chats') await loadChats();
           else if (state.activeTab === 'traces') await loadTraces();
@@ -2897,6 +3128,10 @@
     $('btn-dbg-en-apply').onclick = () => submitDebugEnergy({});
     $('btn-dbg-en-refill').onclick = () => submitDebugEnergy({ refill_all: true });
     $('btn-dbg-en-low').onclick = () => submitDebugEnergy({ mode: 'percent', hour_val: 10, day_val: 10, week_val: '', month_val: '' });
+    if ($('btn-dbg-en-unlock')) $('btn-dbg-en-unlock').onclick = () => submitDebugEnergy({ recharging: false });
+    if ($('btn-dbg-en-lock')) $('btn-dbg-en-lock').onclick = () => submitDebugEnergy({ recharging: true });
+    if ($('btn-an-24h')) $('btn-an-24h').onclick = () => loadAnalytics(24);
+    if ($('btn-an-7d')) $('btn-an-7d').onclick = () => loadAnalytics(168);
 
     $('btn-dbg-mem-refresh').onclick = loadDebugConsole;
     $('btn-dbg-mem-apply').onclick = async () => {

@@ -172,9 +172,11 @@ class CognitiveScheduler:
 
             if eligible_plans:
                 e_snap = self._state.psyche.energy_engine.evaluate(now)
-                if e_snap.tier == "critical":
+                if e_snap.tier == "critical" or e_snap.recharging:
                     logger.debug(
-                        "电量告急(critical, %.0f%%)，延后 %d 条到点计划",
+                        "电量告急或休整充电中(tier=%s, recharging=%s, %.0f%%)，延后 %d 条到点计划",
+                        e_snap.tier,
+                        e_snap.recharging,
                         e_snap.energy_pct,
                         len(eligible_plans),
                     )
@@ -192,10 +194,18 @@ class CognitiveScheduler:
                     )
                 )
 
-        # 4. 检查消息蓄水池是否有通过自然防抖的新消息（无未读时在休息期可 0-Token 掷骰决定是否主动冒泡）
+        # 4. 检查消息蓄水池是否有通过自然防抖的新消息（无未读时：ACTIVE 计冷场退出，RESTING 掷骰主动冒泡）
         unreads = self._db.get_unread_summaries()
         if not unreads:
+            if self._state.psyche.rhythm.state.value == "active":
+                exited = self._state.psyche.rhythm.on_active_heartbeat_check(has_unread=False, now=now)
+                if exited:
+                    logger.info("活跃期连续心跳无新消息（冷场），自然下线切回 RESTING 蓄电")
+                return None
             if self._state.psyche.rhythm.state.value == "resting":
+                e_snap = self._state.psyche.energy_engine.evaluate(now)
+                if e_snap.tier == "critical" or e_snap.recharging:
+                    return None
                 cand, p_ev, prob = self._state.maybe_trigger_proactive_topic(
                     elapsed_sec=elapsed_tick, now=now
                 )
@@ -221,12 +231,32 @@ class CognitiveScheduler:
                     )
             return None
 
+        self._state.psyche.rhythm.on_active_heartbeat_check(has_unread=True, now=now)
+
         newest_ts = max(u.latest_at for u in unreads)
         has_at = any(u.has_at_bot for u in unreads)
         if not has_at and (now - newest_ts) < self._cfg.rhythm.message_debounce_sec:
             return None
 
         total_unread = sum(u.unread_count for u in unreads)
+
+        # 5. 拟人化 RESTING -> ACTIVE 周期上线水群：蓄电充沛且到达自然周期或群内热聊时自动切入 ACTIVE
+        enter_cycle, cycle_tag, cycle_target = self._state.maybe_trigger_active_cycle(unreads, now)
+        if enter_cycle and cycle_target is not None:
+            logger.info(
+                "触发拟人化上线水群周期 (ACTIVE_CYCLE): reason=%s, target=%s",
+                cycle_tag,
+                cycle_target.chat_id,
+            )
+            return await self.run_session_once(
+                WakeSignal(
+                    reason=WakeReason.ACTIVE_CYCLE,
+                    priority=25,
+                    chat_id=cycle_target.chat_id,
+                    summary=f"休息够了精力充沛（{cycle_tag}），有 {len(unreads)} 个会话共 {total_unread} 条未读，自然上线水一会儿群",
+                )
+            )
+
         should_wake, reason_tag, top_unread = self._state.should_wake_for_heartbeat(unreads, now)
         if not should_wake:
             logger.debug("Token 精力/ROI 门控跳过本次心跳: %s", reason_tag)

@@ -56,6 +56,8 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "abundant_threshold",
         "normal_threshold",
         "tired_threshold",
+        "recharge_enter_pct",
+        "recharge_exit_pct",
         "chatter_soft_msgs_15m",
         "chatter_hard_msgs_15m",
         "mood_baseline",
@@ -99,6 +101,13 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "sleep_start_hour",
         "sleep_end_hour",
         "rest_maintenance_interval_sec",
+        "active_cycle_enabled",
+        "active_cycle_min_energy_pct",
+        "active_cycle_min_interval_min",
+        "active_cycle_max_interval_min",
+        "active_cycle_hot_unread",
+        "active_cycle_hot_window_min",
+        "active_idle_heartbeats_exit",
     ),
     "session": (
         "max_duration_sec",
@@ -112,6 +121,11 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "max_listen_wait_sec",
         "listen_debounce_sec",
         "stale_check_threshold",
+        "rolling_compact_enabled",
+        "compact_max_chars",
+        "compact_breadcrumb_steps",
+        "dynamic_thinking_enabled",
+        "active_window_token_budget",
     ),
     "horizon": (
         "handoff_tail_count",
@@ -151,7 +165,15 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-SAFE_LLM_ROUTE_FIELDS = ("source", "model", "temperature", "max_tokens")
+SAFE_LLM_ROUTE_FIELDS = (
+    "source",
+    "model",
+    "temperature",
+    "max_tokens",
+    "enable_thinking",
+    "thinking_budget",
+    "thinking_param_mode",
+)
 SAFE_EMBEDDING_FIELDS = ("enabled", "source", "model", "dimensions")
 
 
@@ -384,6 +406,20 @@ def apply_sanitized_payload_to_config(
                 target.temperature = float(r_in["temperature"])
             if "max_tokens" in r_in:
                 target.max_tokens = int(r_in["max_tokens"])
+            if "enable_thinking" in r_in:
+                val = r_in["enable_thinking"]
+                if val is None or val == "" or str(val).strip().lower() == "auto":
+                    target.enable_thinking = None
+                elif isinstance(val, bool):
+                    target.enable_thinking = val
+                else:
+                    target.enable_thinking = str(val).strip().lower() in ("1", "true", "yes", "on")
+            if "thinking_budget" in r_in and r_in["thinking_budget"] is not None:
+                target.thinking_budget = max(0, min(16384, int(r_in["thinking_budget"])))
+            if "thinking_param_mode" in r_in and r_in["thinking_param_mode"]:
+                mode_s = str(r_in["thinking_param_mode"]).strip().lower()
+                if mode_s in ("auto", "qwen", "openai", "none"):
+                    target.thinking_param_mode = mode_s
 
         emb_in = llm_preset.get("embedding")
         if isinstance(emb_in, dict):
@@ -441,6 +477,26 @@ def apply_sanitized_payload_to_config(
                 coerced = max(1, min(100, int(coerced)))
             elif sec == "session" and f == "soft_limit_ratio":
                 coerced = max(0.3, min(0.95, float(coerced)))
+            elif sec == "session" and f == "compact_max_chars":
+                coerced = max(120, min(1500, int(coerced)))
+            elif sec == "session" and f == "compact_breadcrumb_steps":
+                coerced = max(2, min(20, int(coerced)))
+            elif sec == "session" and f == "active_window_token_budget":
+                coerced = max(5_000, min(500_000, int(coerced)))
+            elif sec == "energy" and f == "recharge_enter_pct":
+                coerced = max(0.0, min(40.0, float(coerced)))
+            elif sec == "energy" and f == "recharge_exit_pct":
+                coerced = max(10.0, min(95.0, float(coerced)))
+            elif sec == "rhythm" and f == "active_cycle_min_energy_pct":
+                coerced = max(10.0, min(95.0, float(coerced)))
+            elif sec == "rhythm" and f in ("active_cycle_min_interval_min", "active_cycle_max_interval_min"):
+                coerced = max(10.0, min(720.0, float(coerced)))
+            elif sec == "rhythm" and f == "active_cycle_hot_unread":
+                coerced = max(2, min(100, int(coerced)))
+            elif sec == "rhythm" and f == "active_cycle_hot_window_min":
+                coerced = max(1.0, min(120.0, float(coerced)))
+            elif sec == "rhythm" and f == "active_idle_heartbeats_exit":
+                coerced = max(1, min(20, int(coerced)))
             elif sec == "horizon" and f in ("handoff_tail_count", "open_chat_latest_count", "scroll_page_size"):
                 coerced = max(1, min(50, int(coerced)))
             elif sec == "horizon" and f == "near_max_messages":

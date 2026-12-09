@@ -610,7 +610,7 @@ class LongTermMemoryState:
                 else _CONSOLIDATION_SYSTEM_PROMPT
             )
             try:
-                resp = await self._llm.chat(
+                resp = await self._llm.chat_safe(
                     [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -618,6 +618,7 @@ class LongTermMemoryState:
                     role="memory",
                     temperature=0.2,
                     max_tokens=800,
+                    usage_meta={"session_id": event.session_id},
                 )
             except Exception:
                 # 仅在 llm.chat 成功后清空蓄水池；失败时保留待巩固区间（上限 50 段）供下次重试
@@ -629,13 +630,15 @@ class LongTermMemoryState:
             self._deferred_spans = []
             self._deferred_memos = []
             try:
-                return await self._process_consolidation_response(resp.content, two_stage=two_stage)
+                return await self._process_consolidation_response(
+                    resp.content, two_stage=two_stage, session_id=event.session_id
+                )
             except Exception:
                 logger.exception("后台记忆巩固应用结果异常（已忽略，不影响主运行）")
                 return {"applied": 0, "interesting_memories": 0}
 
     async def _process_consolidation_response(
-        self, raw_text: str, *, two_stage: bool = True
+        self, raw_text: str, *, two_stage: bool = True, session_id: str = ""
     ) -> dict[str, int]:
         """解析阶段一输出：支持新版两阶段 Mem0 (`candidates`) 及旧版单阶段 (`operations`) 兼容格式。"""
         data = _extract_json(raw_text)
@@ -689,7 +692,7 @@ class LongTermMemoryState:
             stage2_blocks.append(f"候选 #{idx}: {cand_line}\n匹配到的旧记忆：\n{old_lines}")
 
         stage2_user = "\n\n".join(stage2_blocks)
-        resp2 = await self._llm.chat(
+        resp2 = await self._llm.chat_safe(
             [
                 {"role": "system", "content": _CONSOLIDATION_STAGE2_PROMPT},
                 {"role": "user", "content": stage2_user},
@@ -697,6 +700,7 @@ class LongTermMemoryState:
             role="memory",
             temperature=0.1,
             max_tokens=800,
+            usage_meta={"session_id": session_id},
         )
         data2 = _extract_json(resp2.content)
         if not isinstance(data2, dict):

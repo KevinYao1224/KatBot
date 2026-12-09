@@ -803,8 +803,13 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             )
 
             await app.trigger_manual_wake()
-            last_msgs = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"]
-            tool_outputs = [m["content"] for m in last_msgs if m["role"] == "tool"]
+            tool_outputs = [
+                m["content"]
+                for c in llm.call_history
+                if c["role"] == "main"
+                for m in c["messages"]
+                if m["role"] == "tool"
+            ]
             self.assertIn("chat_extras", tool_outputs[0])
             self.assertIn("秘密暗号123", tool_outputs[1])
             # And in busy group (520 msgs, latest 5 shown, 515 skipped), earlier_unread_cnt capped at newest 500

@@ -73,16 +73,16 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
             core_names = {t["function"]["name"] for t in core_schemas}
             serialized = json.dumps(core_schemas, ensure_ascii=False)
 
-            # 合并为 6 个核心工具，较旧版 6,441 字符降幅 >60%
+            # 合并为 6 个核心工具（含 v1.8.0 memo/think_next 可选字段），较旧版 6,441 字符降幅 >54%
             self.assertEqual(
                 core_names,
                 {"read_chat", "send_message", "listen_chat", "memory", "load_skill", "close_session"},
             )
-            self.assertLess(len(serialized), 2650)
+            self.assertLess(len(serialized), 3000)
 
-            # System Prompt 精简验证（Basic 包 < 1,100 字符）
+            # System Prompt 精简验证（Basic 包 < 1,250 字符）
             sys_prompt = app.context_builder.build_system_prompt()
-            self.assertLess(len(sys_prompt), 1100)
+            self.assertLess(len(sys_prompt), 1250)
 
             # 低频工具已下沉为按需加载，默认不占常驻 Schema
             for demoted in (

@@ -41,7 +41,11 @@ def register_skill_tool(broker: ToolBroker, *, skills: SkillManager) -> None:
             description="加载Skill说明并解锁其工具。",
             parameters={
                 "type": "object",
-                "properties": {"skill_name": {"type": "string"}},
+                "properties": {
+                    "skill_name": {"type": "string"},
+                    "memo": {"type": "string"},
+                    "think_next": {"type": "boolean"},
+                },
                 "required": ["skill_name"],
             },
             handler=handle_load_skill,

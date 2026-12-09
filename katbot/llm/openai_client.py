@@ -31,6 +31,33 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             await self._client.aclose()
             self._client = None
 
+    @staticmethod
+    def _resolve_thinking_mode(model: str, configured_mode: str) -> str:
+        mode = str(configured_mode or "auto").strip().lower()
+        if mode in ("qwen", "openai", "none"):
+            return mode
+        low = str(model or "").strip().lower()
+        if any(k in low for k in ("qwen3", "qwq", "glm-4.5", "deepseek-v3.1")):
+            return "qwen"
+        if any(k in low for k in ("o1", "o3", "o4", "gpt-5")):
+            return "openai"
+        return "none"
+
+    @staticmethod
+    def _resolve_thinking_flag(
+        role: str,
+        call_override: bool | None,
+        route_default: bool | None,
+    ) -> bool | None:
+        if call_override is not None:
+            return bool(call_override)
+        if route_default is not None:
+            return bool(route_default)
+        # 后台子模型（memory / skim）默认关闭深度思考，防止单次后台调用烧掉数千思考 Token
+        if role in ("memory", "skim"):
+            return False
+        return None
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -39,6 +66,8 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         role: str = "main",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        enable_thinking: bool | None = None,
+        usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
         route = self._cfg.route(role)
         url = route.api_base.rstrip("/") + "/chat/completions"
@@ -55,6 +84,15 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+
+        think_flag = self._resolve_thinking_flag(role, enable_thinking, route.enable_thinking)
+        think_mode = self._resolve_thinking_mode(route.model, route.thinking_param_mode)
+        if think_flag is not None and think_mode == "qwen":
+            payload["enable_thinking"] = think_flag
+            if think_flag and int(route.thinking_budget or 0) > 0:
+                payload["thinking_budget"] = int(route.thinking_budget)
+        elif think_flag is not None and think_mode == "openai":
+            payload["reasoning_effort"] = "medium" if think_flag else "none"
 
         client = self._ensure_client()
         resp = await client.post(
@@ -102,6 +140,10 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         completion_tokens = int(usage_raw.get("completion_tokens") or 0)
         reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
 
+        meta_out = dict(usage_meta or {})
+        if "thinking_enabled" not in meta_out:
+            meta_out["thinking_enabled"] = bool(think_flag) if think_flag is not None else (reasoning_tokens > 0)
+
         self._emit_usage(
             role=role,
             model=route.model,
@@ -109,6 +151,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             cached_tokens=cached_tokens,
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
+            meta=meta_out,
         )
 
         return LLMResponse(

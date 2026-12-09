@@ -1,4 +1,4 @@
-# KatBot v1.7.1 — Agent 开发交接与项目总览
+# KatBot v1.8.0 — Agent 开发交接与项目总览
 
 > **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前已落地范围及后续计划。具体架构图、表结构与实现细节请直接阅读 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
 
@@ -37,7 +37,7 @@
 
 ---
 
-## 3. v1.7.1 已开发完成的内容清单
+## 3. v1.8.0 已开发完成的内容清单
 
 | 模块 | 关键路径 | 当前已实现能力 |
 | :--- | :--- | :--- |
@@ -45,7 +45,7 @@
 | **底层通讯与群态感知** | `katbot/transport/onebot_ws.py`, `qq_faces.py`, `mock.py` | OneBot v11 反向 WS（对接 LuckyLilliaBot）；连接时 `get_group_list` 对齐在群状态；实时感知自身进/退群、**被戳一戳（poke）、消息被贴表情（`group_msg_emoji_like`）**；**0 成本解析 QQ 小黄脸（190+ 静态表）/ 商城大表情（`mface`）/ Emoji、消息回复引用关系与合并转发条数及懒拉取缓存**；支持发消息、引用、贴表情、戳一戳 |
 | **单文件存储** | `katbot/store/db.py`, `models.py` | SQLite WAL + 自动列迁移；Append-Only 消息流与游标；中英文 unigram+bigram FTS5；`float32 BLOB` 向量存储；`user_profiles` 群成员档案表；`token_usage` / `token_feeds` / `roi_stats` 账本与 ROI 表；Skim 区间缓存；计划栈；交接状态；会话 `active/left` 状态 |
 | **独立统一状态模块（`BotState`）** | `katbot/state/` (`manager.py`, `console.py`, `short_term.py`, `plans.py`, `long_term.py`, `people.py`, `psyche.py`, `proactive.py`, `roi.py`, `tools.py`, `cli.py`) | 收口全部状态域：短期记忆截断（`HandoffState`）、上一次唤醒行为（`LastWakeRecord`）、**自主中期记忆笔记板（`manage_notes`，限 6 条/180 字，满额需先删再写，删时可选沉淀进长期记忆或忘掉，兼作可选定时提醒）**、长期记忆库（修复 CJK FTS5 盲区 + **两阶段 Mem0 精确巩固** + `note_impression` 群友归属 + ASC/TTL 衰减维护）、人物印象档案（首次硬编码唯一称呼 + 全身份层级「私聊 == 群内 `@`」对称权限）、Token 四池 ODE 精力 + 心情/精力双死区控制器 + 主动挑起话题 + ROI + 统一开发者状态干预管道（`DeveloperConsoleManager`） |
-| **双平面总线、自主 ACTIVE 与动态视野** | `katbot/bus.py`, `katbot/runtime/scheduler.py`, `session.py`, `context.py`, `katbot/tools/builtin_chat.py` | 回复消息与进入 `ACTIVE` 彻底解耦（支持回完即 `next_mode="rest"`、对话中 `enter_active=true` 升级活跃连聊发 7–8 条、结束后选 `rest`/`active_soon` 歇 12–18s/`active` 30s 心跳）；单意识锁 + 旁路打断；`close_session` 单参数 `session_vibe` 驱动心情与 ROI；低精力心跳 0-Token ROI 预判与红点栏 ROI 排序；未读较多或距上次唤醒间隔较长时自动提升步数/时长预算并动态放宽可翻阅历史视野 |
+| **双平面总线、滚动 Compact 与拟人水群循环** | `katbot/bus.py`, `katbot/runtime/scheduler.py`, `session.py`, `context.py`, `katbot/tools/builtin_chat.py` | **滚动 Compact 定长 4 消息循环（`system`+`wake` 静态前缀吃满 KV Cache + 模型自写 `memo` ≤400字 + 程序近期动作流水 + 原文工具返回，复杂度 $O(N^2)\to O(N)$）**；**模型按需单步 Thinking（Step 1 永远关闭，Step 2+ `think_next=true` 单步开启并自动复位，`memory`/`skim` 默认关闭思考）**；小时池滞回充电锁（`5%→70%` 出关，日/月末防锁死）+ 拟人 `RESTING ⇄ ACTIVE` 水群周期循环（`WakeReason.ACTIVE_CYCLE`）与单次活跃预算软封顶 |
 | **内置三台 WebUI（监控台 + 配置台 + 调试台）** | `katbot/webui/` (`server.py`, `console_routes.py`, `dashboard.html`) | 纯标准库 `asyncio` HTTP 服务，默认监听 `127.0.0.1:3090`（内置 CSRF Token/Origin 防护与路径越界 `relative_to` 校验）：**监控台**展示四池连续 ODE 精力、24h 用量/成本柱图、今日精确成本、投喂、交接、计划、游标与群 ROI、同源 RAG、用户批量 6 因子 `@` 拆解与实时轨迹；**配置台**支持热改模型选型、四池成本、节律、提示词在线编辑、配置包管理与事务化 v2 状态包导入导出；**调试台**统一提供心情/四池精力/投喂/节律/记忆/档案手动数值变更、可选 `Console Message` 注入与队列撤销及审计日志 |
 | **包式提示词体系** | `katbot/prompts/manager.py`, `prompts/Basic/`, `prompts/SleepyCat/` | `Basic` 基础包 + 扩展包自动回退；可选 `pack.toml` 多级 `extends`；`{other.md}` 动态覆盖与 `{Basic/...}` 显式跨包 `super()` 引用；循环检测、热重载、断链自检与内置兜底 |
 | **Skill 与源码扩展** | `katbot/skills/manager.py`, `skills/`, `katbot/capabilities/` | 渐进式披露 Skill + **极简 6 核心工具 Schema（`read_chat`/`send_message`/`listen_chat`/`memory`/`load_skill`/`close_session`，仅 2,539 字符 ≈ ~775 tok，较旧版 6,441 字符降幅 60.6%，零 Schema 成本兼容旧工具名）** + 精简 `Basic` System Prompt（~1,046 字符 ≈ ~549 tok）；内置 `casual_games`、`self_architecture`、`person_profile`（含 `rename_person`）与 `chat_extras` |

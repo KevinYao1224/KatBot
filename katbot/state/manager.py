@@ -134,6 +134,8 @@ class BotState:
         cached_tokens: int,
         completion_tokens: int,
         reasoning_tokens: int,
+        *,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         try:
             self.psyche.record_llm_usage(
@@ -143,6 +145,7 @@ class BotState:
                 cached_tokens=cached_tokens,
                 completion_tokens=completion_tokens,
                 reasoning_tokens=reasoning_tokens,
+                meta=meta,
             )
         except Exception:
             logger.exception("记录 Token 用量异常（已忽略）")
@@ -423,9 +426,14 @@ class BotState:
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         e_snap = self.psyche.energy_engine.evaluate(ts, is_active=is_active)
 
-        # 电量告急 (<15%)：冻结所有普通心跳与普通 @ 心跳（仅管理员私聊豁免）
-        if e_snap.tier == "critical":
-            return False, f"energy_critical({e_snap.energy_pct:.0f}%)", top_u
+        # 电量告急 (<15%) 或小时池处于滞回休整充电锁：冻结所有普通心跳与普通 @ 心跳（仅管理员豁免）
+        if e_snap.tier == "critical" or e_snap.recharging:
+            tag = (
+                f"recharging({e_snap.hour_energy_pct:.0f}%->{e_snap.recharge_effective_exit_pct:.0f}%)"
+                if e_snap.recharging
+                else f"energy_critical({e_snap.energy_pct:.0f}%)"
+            )
+            return False, tag, top_u
 
         if has_at:
             return True, "has_at", top_u
@@ -477,6 +485,52 @@ class BotState:
         scored.sort(key=lambda item: item[0], reverse=True)
         return [(u, roi_ev) for _, u, roi_ev in scored]
 
+    def maybe_trigger_active_cycle(
+        self,
+        unreads: list[UnreadSummary],
+        now: float | None = None,
+    ) -> tuple[bool, str, UnreadSummary | None]:
+        """检查是否满足拟人化「休息蓄电完成 → 自然上线水一阵群 (ACTIVE_CYCLE)」条件。"""
+        rcfg = self._cfg.rhythm
+        if not rcfg.active_cycle_enabled or not unreads:
+            return False, "disabled_or_no_unread", None
+        ts = now if now is not None else time.time()
+        rhythm = self.psyche.rhythm
+        if rhythm.state != RhythmState.RESTING or rhythm.is_sleep_hour(ts):
+            return False, "not_resting_awake", None
+        e_snap = self.psyche.energy_engine.evaluate(ts)
+        if e_snap.recharging or e_snap.tier == "critical" or not e_snap.allow_active:
+            return False, "recharging_or_low_energy", None
+        if e_snap.hour_energy_pct < float(rcfg.active_cycle_min_energy_pct):
+            return False, f"hour_energy_below_cycle_min({e_snap.hour_energy_pct:.0f}%)", None
+
+        ranked = self.rank_unreads_for_wake(unreads, ts)
+        top_u = ranked[0][0]
+
+        # 通道 A：单群短时热聊（如 10 分钟内新增 >= 6 条未读），像真人看到群里突然聊嗨了上线凑热闹
+        hot_win_sec = max(60.0, float(rcfg.active_cycle_hot_window_min) * 60.0)
+        hot_counts = self._db.count_recent_unread_in_window(ts - hot_win_sec)
+        hot_thresh = max(2, int(rcfg.active_cycle_hot_unread))
+        min_hot_cooldown = max(600.0, float(rcfg.active_cycle_min_interval_min) * 60.0 * 0.4)
+        if hot_counts and (rhythm.last_active_cycle_at <= 0 or (ts - rhythm.last_active_cycle_at) >= min_hot_cooldown):
+            hottest_cid, hottest_cnt = max(hot_counts.items(), key=lambda kv: kv[1])
+            if hottest_cnt >= hot_thresh:
+                target_u = next((u for u in unreads if u.chat_id == hottest_cid), top_u)
+                return True, f"hot_group({hottest_cnt}msgs/{rcfg.active_cycle_hot_window_min:.0f}m)", target_u
+
+        # 通道 B：自然水群周期（随机 90~180 分钟，受心情与能量节奏乘子微调）
+        mood_snap = self.psyche.mood.evaluate(ts)
+        ea_snap = self.psyche.energy_pace.evaluate(ts)
+        mood_scale = max(0.75, min(1.30, 1.15 - (mood_snap.score - 50.0) / 160.0))
+        eff_interval = rhythm.next_active_cycle_interval_sec * mood_scale * ea_snap.tick_pace_mult
+        if rhythm.last_active_cycle_at <= 0:
+            # 冷启动：首次达到充沛水位且有足够未读时允许自然上线，避免刚启动死等 2 小时
+            rhythm.last_active_cycle_at = ts - eff_interval * 0.65
+            return False, "cycle_primed", top_u
+        if (ts - rhythm.last_active_cycle_at) >= eff_interval:
+            return True, f"periodic_cycle({int((ts - rhythm.last_active_cycle_at)//60)}m)", top_u
+        return False, "cycle_cooldown", top_u
+
     def run_rest_maintenance(self, now: float | None = None) -> tuple[bool, int]:
         """检查是否到达休息期维护周期；到达则采样死区自适应控制器、归档淡忘记忆并清理 30 天前 Token 明细。"""
         ts = now if now is not None else time.time()
@@ -527,7 +581,7 @@ class BotState:
         if signal.reason == WakeReason.PROACTIVE_TOPIC:
             spark_cnt = max(2, int(self._cfg.memory.serendipity_count))
             sparks = self.long_term.sample_serendipity(count=spark_cnt)
-        elif signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE):
+        elif signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE, WakeReason.ACTIVE_CYCLE):
             sparks = self.long_term.sample_serendipity()
         else:
             sparks = []
@@ -580,7 +634,9 @@ class BotState:
         return float(self._db.get_day_token_summary(local_day_key(now))["effective_tokens"])
 
     def begin_session(self, signal: WakeSignal, started_at: float) -> SessionBudget:
-        """Session 启动时从 Token 双池精力 + 未读/唤醒间隔补偿统一计算本轮有效预算。"""
+        """Session 启动时从 Token 四池精力 + 未读/唤醒间隔补偿统一计算本轮有效预算。"""
+        if signal.reason == WakeReason.ACTIVE_CYCLE:
+            self.psyche.rhythm.mark_active_cycle_started(started_at)
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         psyche_snap = self.psyche.evaluate(
             started_at,
@@ -589,9 +645,10 @@ class BotState:
         )
         e = psyche_snap.energy
         catchup = self.compute_catchup_bonus(started_at)
-        # 电量告急时不额外发步数补偿
-        extra_steps = 0 if e.tier == "critical" else int(catchup["extra_steps"])
-        extra_dur = 0.0 if e.tier == "critical" else float(catchup["extra_duration_sec"])
+        # 电量告急或充电锁时不额外发步数补偿
+        blocked_low = e.tier == "critical" or e.recharging
+        extra_steps = 0 if blocked_low else int(catchup["extra_steps"])
+        extra_dur = 0.0 if blocked_low else float(catchup["extra_duration_sec"])
         base_dur = (
             self._cfg.session.active_max_duration_sec
             if is_active

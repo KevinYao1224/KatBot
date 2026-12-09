@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-UsageCallback = Callable[[str, str, int, int, int, int], None]
+UsageCallback = Callable[..., None]
 
 
 @dataclass(slots=True)
@@ -40,7 +40,7 @@ class BaseLLMClient(ABC):
     _on_usage: UsageCallback | None = None
 
     def set_on_usage(self, callback: UsageCallback | None) -> None:
-        """注册轻量 Token 用量回调：(role, model, prompt, cached, completion, reasoning)。"""
+        """注册轻量 Token 用量回调。"""
         self._on_usage = callback
 
     def _emit_usage(
@@ -52,10 +52,22 @@ class BaseLLMClient(ABC):
         cached_tokens: int = 0,
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         cb = getattr(self, "_on_usage", None)
         if cb is not None and (prompt_tokens > 0 or completion_tokens > 0):
-            cb(role, model, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens)
+            try:
+                cb(
+                    role,
+                    model,
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    reasoning_tokens,
+                    meta=meta,
+                )
+            except TypeError:
+                cb(role, model, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens)
 
     @abstractmethod
     async def chat(
@@ -66,8 +78,41 @@ class BaseLLMClient(ABC):
         role: str = "main",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        enable_thinking: bool | None = None,
+        usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """执行一次多轮对话/工具调用推理。"""
+
+    async def chat_safe(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        role: str = "main",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        enable_thinking: bool | None = None,
+        usage_meta: dict[str, Any] | None = None,
+    ) -> LLMResponse:
+        """兼容自定义 BaseLLMClient 子类（未声明新关键字参数时自动回退旧签名）。"""
+        try:
+            return await self.chat(
+                messages,
+                tools=tools,
+                role=role,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+                usage_meta=usage_meta,
+            )
+        except TypeError:
+            return await self.chat(
+                messages,
+                tools=tools,
+                role=role,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
 
     async def embed(self, texts: list[str]) -> list[list[float]] | None:
         """将文本批量转为向量；未配置 Embedding 模型或调用失败时返回 None（触发优雅降级）。"""

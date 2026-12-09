@@ -252,7 +252,7 @@ def register_chat_tools(
             if prompts is not None
             else _SKIM_SUBAGENT_PROMPT
         )
-        resp = await llm.chat(
+        resp = await llm.chat_safe(
             [
                 {"role": "system", "content": skim_system},
                 {
@@ -767,7 +767,7 @@ def register_chat_tools(
                     if prompts is not None
                     else _SKIM_SUBAGENT_PROMPT
                 )
-                resp = await llm.chat(
+                resp = await llm.chat_safe(
                     [
                         {"role": "system", "content": skim_system},
                         {
@@ -779,6 +779,7 @@ def register_chat_tools(
                     role="skim",
                     temperature=0.4,
                     max_tokens=300,
+                    usage_meta={"session_id": ctx.session_id},
                 )
                 summary = (resp.content or "").strip() or "扫了一眼合并转发，大概就是些日常聊天。"
                 return f"【合并转发 #{raw_ref}（共 {total} 条）速览印象】\n{summary}"
@@ -902,6 +903,8 @@ def register_chat_tools(
                         "target": {"type": "string", "description": "skim时间或ref如f1/r1"},
                         "mode": {"type": "string", "enum": ["browse", "skim"]},
                         "page": {"type": "integer", "description": "up屏数/ref页码/list条数"},
+                        "memo": {"type": "string", "description": "滚动备忘"},
+                        "think_next": {"type": "boolean", "description": "下步开思考"},
                     },
                     "required": ["action"],
                 },
@@ -933,6 +936,8 @@ def register_chat_tools(
                         "reply_to_latest": {"type": "boolean", "description": "引用最新句"},
                         "force": {"type": "boolean", "description": "过时仍发"},
                         "enter_active": {"type": "boolean", "description": "切入ACTIVE连聊"},
+                        "memo": {"type": "string"},
+                        "think_next": {"type": "boolean"},
                     },
                     "required": ["chat_id", "text"],
                 },
@@ -964,6 +969,8 @@ def register_chat_tools(
                         "chat_id": {"type": "string"},
                         "max_wait_sec": {"type": "number", "description": "等待秒数"},
                         "enter_active": {"type": "boolean", "description": "切入ACTIVE"},
+                        "memo": {"type": "string"},
+                        "think_next": {"type": "boolean"},
                     },
                 },
                 handler=handle_listen_chat,
