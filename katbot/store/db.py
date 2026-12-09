@@ -933,6 +933,10 @@ class KatBotDB:
         self._maybe_commit()
         return item
 
+    def get_memory(self, memory_id: int) -> MemoryItem | None:
+        row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+        return self._row_to_memory(row) if row is not None else None
+
     def update_memory(
         self,
         memory_id: int,

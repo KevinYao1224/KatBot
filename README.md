@@ -1,4 +1,4 @@
-# KatBot `v1.5.0`
+# KatBot `v1.6.0`
 
 一个独立、极简、拟人化、非工具向的实验性 QQ 机器人运行时（Python `asyncio` + 单文件 SQLite WAL）。
 
@@ -22,9 +22,10 @@ KatBot 不采用“收到一条消息就回一条”的传统被动客服管线�
 5. **一切皆 Tool + `listen_chat` 连续专注对话**：普通思考文本仅作为内部 CoT 日志，不会直接发到 QQ；发消息（`send_message`）、潜水（不发直接 `close_session`）、以及停在同群连续收发（`listen_chat`）统一在单一 Agent Loop 内完成。
 6. **所见即所记 + 混合召回**：后台异步长期记忆巩固仅处理机器人本轮实际阅读或速览过的消息区间（顺带更新人物印象）；检索支持 **SQLite FTS5 + 可选远程 Embedding（内存余弦相似度 RRF 融合）**，未配置或接口超时自动静默降级为纯 FTS5。
 7. **包式提示词扩展体系与多源模型路由**：`prompts/Basic/` 提供全套默认基础包，新人格只需新建扩展包目录（如 `prompts/SleepyCat/`）覆写局部文件，未写部分自动回退 `Basic`，并支持 `{Basic/...}` 跨包继承引用与热重载；`models.toml`（已入 `.gitignore`）独立管理模型供应商密钥。
-8. **内置双台 WebUI（监控台 + 配置台，`katbot/webui/`）与可分享配置包（`configs/`）**：纯 Python 标准库 `asyncio` 实现（零新增依赖），默认监听 `127.0.0.1:3090`（推荐 SSH 端口转发拉回本地：`ssh -L 3090:127.0.0.1:3090 ubuntu@<host>`）：
-   - **监控台**：实时查看身心节律、四池连续 ODE 精力与 24h 用量/成本柱图、今日精确成本拆解、连续心情条、交互式「投喂 Token」、短期交接、计划栈、会话游标与群 ROI、长期记忆浏览与同源 RAG 搜索、用户画像与 6 因子 `@` 门控拆解、实时 CoT/Tool 轨迹；
-   - **配置台**：按模块热编辑并持久化（`<data_dir>/runtime_config.toml`，绝不触碰或泄露 `models.toml` API 密钥）——涵盖**模型选择与定价查看**、**成本控制（四池 ODE 实时金额与不等式校验）**、**活跃与节律指标**、**人格提示词包在线切换/编辑/新建**、**可分享配置包管理（`configs/` 继承与 `.toml`/`.json` 导入导出）**以及**整机全量记忆与状态包（v2 无损）一键导入导出**。
+8. **内置三台 WebUI（监控台 + 配置台 + 调试台，`katbot/webui/`）与可分享配置包（`configs/`）**：纯 Python 标准库 `asyncio` 实现（零新增依赖），默认监听 `127.0.0.1:3090`（内置 CSRF 与路径越界防护，推荐 SSH 端口转发拉回本地：`ssh -L 3090:127.0.0.1:3090 ubuntu@<host>`）：
+   - **监控台**：实时查看身心节律、四池连续 ODE 精力与 24h 用量/成本柱图、今日精确成本拆解、连续心情条与死区增益、交互式「投喂 Token」、短期交接、计划栈、会话游标与群 ROI、长期记忆浏览与同源 RAG 搜索、用户画像与 6 因子 `@` 门控拆解、实时 CoT/Tool 轨迹；
+   - **配置台**：按模块热编辑并持久化（`<data_dir>/runtime_config.toml`，绝不触碰或泄露 `models.toml` API 密钥）——涵盖**模型选择与定价查看**、**成本控制（四池 ODE 实时金额与不等式校验）**、**活跃与节律指标**、**人格提示词包在线切换/编辑/新建**、**可分享配置包管理（`configs/` 继承与 `.toml`/`.json` 导入导出）**以及**整机全量记忆与状态包（v2 无损原子事务）一键导入导出**；
+   - **调试台（Developer Debug Console）**：基于统一的 `DeveloperConsoleManager` 抽象（`console_events` 审计表与待送达队列），支持开发者手动调整心情/死区参数、四池精力余额、投喂 Token、长期记忆（增/改/软硬删）、人物档案/好感/`@`惩罚、强切节律，并可按需选择静默生效或向 AI 下次唤醒注入 `Console Message`（支持立即唤醒与队列撤销）。
 9. **源码级轻量扩展**：无需插件打包规范，继承 `Capability`（见 `katbot/capabilities/fun_dice.py`）并在 `KatBotApp` 注册即可独立扩展。
 
 ---
@@ -74,9 +75,14 @@ python -m katbot.main state import katbot_state.json --replace -c config.toml
 
 # 脱敏配置包管理（list / apply / export / import，与 WebUI 配置台完全同源，零密钥）
 python -m katbot.main config list -c config.toml
-python -m katbot.main config apply EcoSaver -c config.toml
 python -m katbot.main config export -o my_pack.toml -c config.toml
 python -m katbot.main config import my_pack.toml --save-pack MyPack --apply -c config.toml
+
+# 开发者调试台热干预（发 Console Message / 手动调心情与精力 / 查看干预审计日志，无需停服）
+python -m katbot.main console msg "今晚重点留意测试群的反馈" -c config.toml
+python -m katbot.main console mood --score 70 --notify -c config.toml
+python -m katbot.main console energy --refill -c config.toml
+python -m katbot.main console log -c config.toml
 
 # 查看当前长期记忆与衰减留存分值
 python -m katbot.main memory list -c config.toml

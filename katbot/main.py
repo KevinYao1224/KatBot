@@ -11,7 +11,7 @@ import sys
 from .app import KatBotApp
 from .cli_sim import run_cli_simulator
 from .config import load_config
-from .state.cli import feed_tokens_cli, run_config_cli, run_memory_cli
+from .state.cli import feed_tokens_cli, run_config_cli, run_console_cli, run_memory_cli
 
 
 def _setup_logging(level: str) -> None:
@@ -170,7 +170,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cfg_sub.add_parser("list", parents=[cfg_parent], help="列出 configs/ 下的所有配置包与当前激活状态")
 
     c_apply = cfg_sub.add_parser("apply", parents=[cfg_parent], help="激活指定配置包并持久化至 runtime_config.toml")
-    c_apply.add_argument("pack", help="配置包名称（如 Default / EcoSaver）")
+    c_apply.add_argument("pack", help="配置包名称（存于 configs/<名称>/pack.toml）")
 
     c_export = cfg_sub.add_parser("export", parents=[cfg_parent], help="导出当前配置或指定配置包（.toml 或 .json，零密钥）")
     c_export.add_argument("-o", "--output", required=True, help="导出路径（如 my_pack.toml 或 my_pack.json）")
@@ -185,7 +185,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c_import.add_argument("--save-pack", default="", help="可选：存入 configs/<名称>/pack.toml")
     c_import.add_argument("--apply", action="store_true", help="立即写入 runtime_config.toml 生效（未指定 --save-pack 时默认开启）")
 
-    # feed 子命令：开发者向 Bot 投喂等效 Token（提高本日剩余限额 + 提升心情 + 下次醒来可见）
+    # feed 子命令：开发者向 Bot 投喂等效 Token（走统一 DeveloperConsoleManager 通道）
     feed_parser = subparsers.add_parser(
         "feed",
         parents=[cfg_parent],
@@ -193,6 +193,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     feed_parser.add_argument("amount", type=int, help="要投喂的等效 Token 数量（例如 50000）")
     feed_parser.add_argument("-m", "--note", default="", help="可选附言（如“今天表现不错，加个鸡腿”）")
+    feed_parser.add_argument("--silent", action="store_true", help="静默投喂，不向 AI 下次唤醒注入提示")
+
+    # console 子命令：统一开发者调试台干预（发 Console Message / 调心情 / 调精力 / 查审计日志）
+    con_parser = subparsers.add_parser(
+        "console",
+        parents=[cfg_parent],
+        help="开发者调试台热干预（发送 Console Message、手动调整心情/精力额度、查看干预日志）",
+    )
+    con_sub = con_parser.add_subparsers(dest="console_action")
+
+    con_msg = con_sub.add_parser("msg", parents=[cfg_parent], help="向 Bot 下次唤醒注入一条 Console Message")
+    con_msg.add_argument("message", help="要发送给 AI 的控制台消息内容")
+
+    con_mood = con_sub.add_parser("mood", parents=[cfg_parent], help="手动调整连续心情条")
+    con_mood.add_argument("--score", type=float, default=None, help="直接设为指定心情分 (0-100)")
+    con_mood.add_argument("--delta", type=float, default=None, help="相对增减心情分 (如 +15 / -20)")
+    con_mood.add_argument("--notify", action="store_true", help="同时向 AI 下次唤醒注入提示")
+    con_mood.add_argument("-m", "--message", default="", help="可选自定义 Console Message（填写即自动通知 AI）")
+
+    con_energy = con_sub.add_parser("energy", parents=[cfg_parent], help="手动调整四池精力余额")
+    con_energy.add_argument("--mode", default="percent", choices=["percent", "set", "delta"], help="数值模式（默认 percent）")
+    con_energy.add_argument("--hour", type=float, default=None, help="小时池数值")
+    con_energy.add_argument("--day", type=float, default=None, help="日池数值")
+    con_energy.add_argument("--week", type=float, default=None, help="周池数值")
+    con_energy.add_argument("--month", type=float, default=None, help="月池数值")
+    con_energy.add_argument("--refill", action="store_true", help="一键四池满电回充至 100%")
+    con_energy.add_argument("--clear-chatter", action="store_true", help="清空 15 分钟防刷屏刹车")
+    con_energy.add_argument("--notify", action="store_true", help="同时向 AI 下次唤醒注入提示")
+    con_energy.add_argument("-m", "--message", default="", help="可选自定义 Console Message")
+
+    con_log = con_sub.add_parser("log", parents=[cfg_parent], help="查看最近调试台干预与 Console Message 日志")
+    con_log.add_argument("-n", "--limit", type=int, default=20, help="最多显示条数（默认 20）")
 
     return parser
 
@@ -205,7 +237,13 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "feed":
         cfg = load_config(config_path)
         try:
-            res = feed_tokens_cli(cfg, args.amount, note=args.note, source="cli")
+            res = feed_tokens_cli(
+                cfg,
+                args.amount,
+                note=args.note,
+                source="cli",
+                notify_ai=not getattr(args, "silent", False),
+            )
         except ValueError as exc:
             print(f"投喂失败: {exc}")
             sys.exit(1)
@@ -242,6 +280,13 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "config":
         cfg = load_config(config_path)
         code = run_config_cli(cfg, args)
+        if code != 0:
+            sys.exit(code)
+        return
+
+    if args.command == "console":
+        cfg = load_config(config_path)
+        code = run_console_cli(cfg, args)
         if code != 0:
             sys.exit(code)
         return

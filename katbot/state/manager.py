@@ -34,6 +34,7 @@ from ..store.models import (
     WakeReason,
     WakeSignal,
 )
+from .console import DeveloperConsoleManager
 from .long_term import LongTermMemoryState
 from .people import AtGateEvaluation, PeopleStateManager
 from .plans import PlanStateManager
@@ -114,6 +115,13 @@ class BotState:
         )
         self.roi = ROIStateManager(db, cfg.energy)
         self.proactive = ProactiveTopicManager(db, cfg.energy, cfg.rhythm)
+        self.console = DeveloperConsoleManager(
+            db=db,
+            cfg=cfg,
+            psyche=self.psyche,
+            long_term=self.long_term,
+            people=self.people,
+        )
 
         # 将全部 LLM / Embedding 真实 Token 消耗自动记账到 TokenEnergyEngine
         llm.set_on_usage(self._on_llm_usage)
@@ -156,9 +164,18 @@ class BotState:
         *,
         note: str = "",
         source: str = "cli",
+        notify_ai: bool = True,
+        console_message: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
-        return self.psyche.feed_tokens(amount, note=note, source=source, now=now)
+        return self.console.feed_tokens(
+            amount,
+            note=note,
+            source=source,
+            notify_ai=notify_ai,
+            console_message=console_message,
+            now=now,
+        )
 
     # ------------------------------------------------------------------
     # 面向 Plane 1 入站层与聊天工具的统一接口
@@ -514,11 +531,10 @@ class BotState:
             sparks = self.long_term.sample_serendipity()
         else:
             sparks = []
-        feeds = (
-            self.psyche.consume_pending_feeds(ts)
-            if consume_feeds
-            else self.psyche.list_pending_feeds()
-        )
+        if consume_feeds:
+            console_events, legacy_feeds = self.console.consume_pending_for_wake(ts)
+        else:
+            console_events, legacy_feeds = self.console.peek_pending_for_wake()
 
         return WakeStateSnapshot(
             psyche=psyche_snap,
@@ -526,12 +542,12 @@ class BotState:
             last_wake=last_wake,
             pending_plans=pending_plans,
             serendipity_sparks=sparks,
-            pending_feeds=feeds,
+            pending_feeds=legacy_feeds,
             rhythm_line=psyche_snap.combined_label,
             handoff_section=self.short_term.format_wake_section(handoff, last_wake, ts),
             plans_section=self.plans.format_wake_section(pending_plans, ts),
             serendipity_section=self.long_term.format_serendipity_section(sparks, ts),
-            feeds_section=self.psyche.format_feeds_section(feeds, ts),
+            feeds_section=self.console.format_wake_section(console_events, legacy_feeds, ts),
         )
 
     def compute_catchup_bonus(self, now: float | None = None) -> dict[str, float | int]:

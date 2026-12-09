@@ -30,6 +30,7 @@ from ..state.cli import (
 )
 from ..state.psyche import local_day_key, resolve_validated_budgets
 from ..store.models import MemoryItem, UserProfile
+from .console_routes import build_console_events_payload, handle_console_action
 
 if TYPE_CHECKING:
     from ..app import KatBotApp
@@ -513,6 +514,28 @@ class WebUIServer:
                 await self._write_json(writer, 200, {"ok": True, **res})
                 return
 
+            if path == "/api/console/action":
+                try:
+                    res = await handle_console_action(self._app, payload)
+                except (ValueError, KeyError) as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(writer, 200, res)
+                return
+
+            if path == "/api/console/events/dismiss":
+                try:
+                    ev_id = int(payload.get("id") or 0)
+                except (TypeError, ValueError):
+                    await self._write_json(writer, 400, {"error": "id must be an integer"})
+                    return
+                if ev_id <= 0:
+                    await self._write_json(writer, 400, {"error": "id must be positive"})
+                    return
+                dismissed = self._app.state.console.dismiss_pending_event(ev_id)
+                await self._write_json(writer, 200, {"ok": True, "dismissed": dismissed})
+                return
+
             if path == "/api/state/reset_adaptive":
                 res = self._app.state.reset_adaptive_controllers()
                 await self._write_json(writer, 200, {"ok": True, **res})
@@ -609,6 +632,16 @@ class WebUIServer:
                 await self._write_json(writer, 404, {"error": f"User profile not found: {user_id}"})
                 return
             await self._write_json(writer, 200, data, head_only=head_only)
+            return
+
+        if path == "/api/console/events":
+            limit = self._parse_int(query, "limit", default=50, lo=1, hi=200)
+            await self._write_json(
+                writer,
+                200,
+                build_console_events_payload(self._app, limit=limit),
+                head_only=head_only,
+            )
             return
 
         if path == "/api/traces":

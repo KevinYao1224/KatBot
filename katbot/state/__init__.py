@@ -10,6 +10,7 @@
 7. 预期消耗与心情收益性价比系统（ROIStateManager）
 """
 
+from .console import DeveloperConsoleManager
 from .long_term import LongTermMemoryState, MemoryManager, RecallHit, RecallResult
 from .manager import BotState, SessionBudget, WakeStateSnapshot
 from .people import AtGateEvaluation, PeopleStateManager, UserProfileManager
@@ -37,6 +38,7 @@ from .tools import register_state_tools
 __all__ = [
     "AtGateEvaluation",
     "BotState",
+    "DeveloperConsoleManager",
     "EnergyAdaptiveSnapshot",
     "EnergyPaceController",
     "EnergySnapshot",

@@ -2394,7 +2394,20 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         tmp_prompts = self._tmp_dir / "prompts_v140"
         tmp_configs = self._tmp_dir / "configs_v140"
         shutil.copytree(self._prompts_dir, tmp_prompts)
-        shutil.copytree(repo_root / "configs", tmp_configs)
+        (tmp_configs / "BaseFixture").mkdir(parents=True, exist_ok=True)
+        (tmp_configs / "BaseFixture" / "pack.toml").write_text(
+            '[meta]\nname = "BaseFixture"\ndescription = "测试基础包"\n\n'
+            '[energy]\nmonthly_effective_budget = 10000000\n\n'
+            '[rhythm]\nat_wake_cooldown_sec = 45.0\n',
+            encoding="utf-8",
+        )
+        (tmp_configs / "ChildFixture").mkdir(parents=True, exist_ok=True)
+        (tmp_configs / "ChildFixture" / "pack.toml").write_text(
+            '[meta]\nname = "ChildFixture"\ndescription = "测试继承包"\nextends = "BaseFixture"\n\n'
+            '[energy]\nmonthly_effective_budget = 4000000\n\n'
+            '[rhythm]\nat_wake_cooldown_sec = 75.0\n',
+            encoding="utf-8",
+        )
 
         secret_api_key = "sk-TOP-SECRET-NEVER-LEAK-123456"
         secret_ws_token = "ws-TOP-SECRET-TOKEN-999999"
@@ -2431,8 +2444,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cfg_data["sources"][0]["name"], "zen")
                 self.assertTrue(cfg_data["sources"][0]["has_key"])
                 pack_names = [p["name"] for p in cfg_data["packs"]]
-                self.assertIn("Default", pack_names)
-                self.assertIn("EcoSaver", pack_names)
+                self.assertIn("BaseFixture", pack_names)
+                self.assertIn("ChildFixture", pack_names)
 
                 # 2. POST /api/config 热修改模型选型、四池成本与节律并持久化至 runtime_config.toml
                 r_upd = await client.post(
@@ -2459,10 +2472,10 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(secret_api_key, rt_text)
                 self.assertNotIn(secret_ws_token, rt_text)
 
-                # 3. 保存为新配置包 -> 导出 TOML/JSON -> 切换 EcoSaver -> 重新导入还原
+                # 3. 保存为新配置包 -> 导出 TOML/JSON -> 切换 ChildFixture -> 重新导入还原
                 r_save = await client.post(
                     "/api/config/packs/save",
-                    json={"name": "MyCustom", "description": "自定义配置包", "extends": "Default"},
+                    json={"name": "MyCustom", "description": "自定义配置包", "extends": "BaseFixture"},
                 )
                 self.assertEqual(r_save.status_code, 200)
                 self.assertTrue((tmp_configs / "MyCustom" / "pack.toml").is_file())
@@ -2472,7 +2485,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(secret_api_key, r_exp_toml.text)
                 self.assertIn("14000000", r_exp_toml.text)
 
-                r_eco = await client.post("/api/config/packs/apply", json={"pack": "EcoSaver"})
+                r_eco = await client.post("/api/config/packs/apply", json={"pack": "ChildFixture"})
                 self.assertEqual(r_eco.status_code, 200)
                 self.assertEqual(app.cfg.energy.monthly_effective_budget, 4_000_000)
                 self.assertEqual(app.cfg.rhythm.at_wake_cooldown_sec, 75.0)

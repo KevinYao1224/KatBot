@@ -512,6 +512,7 @@
       <div class="console-switch" id="console-switch">
         <button class="console-btn active" data-console="monitor">监控台</button>
         <button class="console-btn" data-console="config">配置台</button>
+        <button class="console-btn" data-console="debug">调试台</button>
       </div>
       <span id="hdr-rhythm" class="badge b-amber"><span class="dot"></span> 加载中</span>
       <span id="hdr-lock" class="badge b-muted">空闲</span>
@@ -541,6 +542,12 @@
     <button class="tab" data-tab="cfg-prompts">人格与提示词包</button>
     <button class="tab" data-tab="cfg-packs">配置包管理 · 导出分享</button>
     <button class="tab" data-tab="cfg-backup">全量记忆与状态备份</button>
+  </nav>
+
+  <nav class="tabs" id="tabs-debug" style="display:none">
+    <button class="tab active" data-tab="dbg-psyche">心情 · 精力 · 投喂 · 节律干预</button>
+    <button class="tab" data-tab="dbg-memory">记忆与人物档案干预</button>
+    <button class="tab" data-tab="dbg-console">Console Message · 干预审计</button>
   </nav>
 
   <main class="container">
@@ -906,7 +913,7 @@
           </div>
           <div class="form-grid" style="margin-bottom:10px">
             <div class="field"><label>配置包名称</label><input type="text" id="save-cpack-name" placeholder="例如：MyNightOwl" /></div>
-            <div class="field"><label>继承父包（可选）</label><input type="text" id="save-cpack-extends" placeholder="留空或填 Default" /></div>
+            <div class="field"><label>继承父包（可选）</label><input type="text" id="save-cpack-extends" placeholder="留空或填已有父包名" /></div>
             <div class="field"><label>描述说明</label><input type="text" id="save-cpack-desc" placeholder="适合什么场景的配置" /></div>
             <div class="field"><label>作者（可选）</label><input type="text" id="save-cpack-author" placeholder="你的昵称" /></div>
           </div>
@@ -990,6 +997,197 @@
         </div>
       </div>
     </section>
+
+    <!-- ==================== 调试台 (DEVELOPER DEBUG CONSOLE) ==================== -->
+
+    <!-- DBG TAB 1: Psyche, Energy, Feed & Rhythm -->
+    <section class="panel" id="panel-dbg-psyche">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>手动调整心情与死区增益</span>
+            <span id="dbg-mood-cur" class="badge b-purple">-</span>
+          </div>
+          <div class="form-grid" style="margin-bottom:10px">
+            <div class="field"><label>直接设置心情分 (0-100，留空不改)</label><input type="number" id="dbg-mood-score" step="1" min="0" max="100" placeholder="例如 75" /></div>
+            <div class="field"><label>或相对增减心情 delta</label><input type="number" id="dbg-mood-delta" step="1" min="-100" max="100" placeholder="例如 +15 或 -20" /></div>
+            <div class="field"><label>长期均值 EMA (可选)</label><input type="number" id="dbg-mood-ema" step="1" min="0" max="100" placeholder="保持当前" /></div>
+            <div class="field"><label>正向增益 pos_gain (0.45-1.65)</label><input type="number" id="dbg-mood-pos" step="0.05" min="0.45" max="1.65" placeholder="保持当前" /></div>
+            <div class="field"><label>负向增益 neg_gain (0.45-1.65)</label><input type="number" id="dbg-mood-neg" step="0.05" min="0.45" max="1.65" placeholder="保持当前" /></div>
+            <div class="field"><label>偏移量 delta_bias (-4 ~ +4)</label><input type="number" id="dbg-mood-bias" step="0.2" min="-4" max="4" placeholder="保持当前" /></div>
+          </div>
+          <div class="search-bar" style="margin-bottom:8px">
+            <label class="toggle-label"><input type="checkbox" id="dbg-mood-notify" /> 通知 AI（Console Message）</label>
+            <label class="toggle-label"><input type="checkbox" id="dbg-mood-wake" /> 立即唤醒</label>
+          </div>
+          <div class="search-bar" style="margin-bottom:4px">
+            <input type="text" id="dbg-mood-msg" class="grow" placeholder="可选自定义 Console Message（勾选通知且留空时自动生成摘要）" />
+            <button class="btn btn-primary" id="btn-dbg-mood-apply">应用心情变更</button>
+          </div>
+          <div id="toast-dbg-mood" class="feed-toast"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>投喂 Token（走统一调试台接口）&amp; 节律强切</span>
+            <span id="dbg-rhythm-cur" class="badge b-amber">-</span>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px">
+            <div class="field"><label>投喂等效 Token 数量</label><input type="number" id="dbg-feed-amount" value="50000" min="1000" max="10000000" step="10000" /></div>
+            <div class="field"><label>投喂附言</label><input type="text" id="dbg-feed-note" placeholder="如：调试加电 / 加个鸡腿" /></div>
+          </div>
+          <div class="search-bar" style="margin-bottom:8px">
+            <label class="toggle-label"><input type="checkbox" id="dbg-feed-notify" checked /> 下次唤醒通知 AI</label>
+            <label class="toggle-label"><input type="checkbox" id="dbg-feed-wake" /> 立即唤醒</label>
+          </div>
+          <div class="search-bar" style="margin-bottom:12px">
+            <input type="text" id="dbg-feed-msg" class="grow" placeholder="可选自定义 Console Message（留空使用标准投喂提示）" />
+            <button class="btn btn-primary" id="btn-dbg-feed-apply">执行投喂</button>
+          </div>
+          <div id="toast-dbg-feed" class="feed-toast"></div>
+
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+            <div class="kpi-label" style="margin-bottom:6px">手动切换生物节律（立即生效）</div>
+            <div class="search-bar" style="margin-bottom:6px">
+              <button class="btn" data-dbg-rhythm="active">切为 ACTIVE 活跃</button>
+              <button class="btn" data-dbg-rhythm="resting">切为 RESTING 休息</button>
+              <button class="btn" data-dbg-rhythm="sleeping">切为 SLEEPING 休眠</button>
+              <label class="toggle-label"><input type="checkbox" id="dbg-rhythm-notify" /> 通知 AI</label>
+            </div>
+            <input type="text" id="dbg-rhythm-msg" style="width:100%" placeholder="可选随节律切换附带的 Console Message" />
+            <div id="toast-dbg-rhythm" class="feed-toast"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>手动调整 Token 四池 ODE 余额与精力自适应节奏乘子</span>
+          <span id="dbg-energy-cur" class="badge b-green">-</span>
+        </div>
+        <div class="search-bar" style="margin-bottom:10px">
+          <select id="dbg-en-mode">
+            <option value="percent">按百分比设置 (0 ~ 100%)</option>
+            <option value="set">按绝对等效 Token 数设置</option>
+            <option value="delta">按相对增减 delta (+/- Token)</option>
+          </select>
+          <button class="btn" id="btn-dbg-en-refill">一键四池满电 (100%)</button>
+          <button class="btn" id="btn-dbg-en-low">模拟低电 (时/日=10%)</button>
+          <label class="toggle-label"><input type="checkbox" id="dbg-en-clear-chatter" /> 同时清空 15m 防刷屏计数</label>
+        </div>
+        <div class="form-grid" style="margin-bottom:10px">
+          <div class="field"><label>小时池 (hour，留空不改)</label><input type="number" id="dbg-en-hour" step="any" placeholder="例如 80" /></div>
+          <div class="field"><label>日池 (day，留空不改)</label><input type="number" id="dbg-en-day" step="any" placeholder="例如 80" /></div>
+          <div class="field"><label>周池 (week，留空不改)</label><input type="number" id="dbg-en-week" step="any" placeholder="保持当前" /></div>
+          <div class="field"><label>月硬池 (month，留空不改)</label><input type="number" id="dbg-en-month" step="any" placeholder="保持当前" /></div>
+          <div class="field"><label>精力长期 EMA (0-1，可选)</label><input type="number" id="dbg-en-ema" step="0.05" min="0" max="1" placeholder="保持当前" /></div>
+          <div class="field"><label>心跳间隔乘子 tick_pace_mult (0.65-1.80)</label><input type="number" id="dbg-en-tick" step="0.05" min="0.65" max="1.8" placeholder="保持当前" /></div>
+          <div class="field"><label>@/私聊意愿乘子 at_willingness_mult (0.55-1.45)</label><input type="number" id="dbg-en-at" step="0.05" min="0.55" max="1.45" placeholder="保持当前" /></div>
+          <div class="field"><label>主动话题乘子 proactive_pace_mult (0.40-1.80)</label><input type="number" id="dbg-en-pro" step="0.05" min="0.4" max="1.8" placeholder="保持当前" /></div>
+        </div>
+        <div class="search-bar" style="margin-bottom:6px">
+          <label class="toggle-label"><input type="checkbox" id="dbg-en-notify" /> 通知 AI（Console Message）</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-en-wake" /> 立即唤醒</label>
+          <input type="text" id="dbg-en-msg" class="grow" placeholder="可选自定义 Console Message" />
+          <button class="btn btn-primary" id="btn-dbg-en-apply">应用精力与额度变更</button>
+        </div>
+        <div id="toast-dbg-en" class="feed-toast"></div>
+      </div>
+    </section>
+
+    <!-- DBG TAB 2: Memory & User Profile Mutation -->
+    <section class="panel" id="panel-dbg-memory">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>直接写入 / 编辑 / 删除长期记忆</span>
+            <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-dbg-mem-refresh">刷新列表</button>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px">
+            <div class="field"><label>操作模式</label><select id="dbg-mem-op"><option value="memory_add">新增记忆 (add)</option><option value="memory_update">编辑已有记忆 (update)</option><option value="memory_delete">作废/删除记忆 (delete)</option></select></div>
+            <div class="field"><label>目标记忆 ID（edit/delete 必填）</label><input type="number" id="dbg-mem-id" min="1" placeholder="点击下方列表自动填入" /></div>
+            <div class="field"><label>作用域 (scope_type)</label><select id="dbg-mem-scope-type"><option value="self">self (自身)</option><option value="user">user (人物)</option><option value="group">group (群聊)</option></select></div>
+            <div class="field"><label>作用域 ID (global / QQ号 / group:群号)</label><input type="text" id="dbg-mem-scope-id" value="global" /></div>
+            <div class="field"><label>分类 (category)</label><select id="dbg-mem-cat"><option value="fact">fact</option><option value="preference">preference</option><option value="episode">episode</option><option value="meme">meme</option><option value="relation">relation</option></select></div>
+            <div class="field"><label>状态（update 可改）</label><select id="dbg-mem-status"><option value="active">active</option><option value="archived">archived</option><option value="invalidated">invalidated</option></select></div>
+            <div class="field"><label>重要度 (0.05-1.0)</label><input type="number" id="dbg-mem-imp" step="0.05" min="0.05" max="1" value="0.75" /></div>
+            <div class="field"><label>关键词（空格分隔）</label><input type="text" id="dbg-mem-kw" placeholder="用于 FTS5 召回" /></div>
+          </div>
+          <div class="field" style="margin-bottom:8px"><label>记忆正文 (content)</label><input type="text" id="dbg-mem-content" placeholder="输入清晰简洁的一句话记忆内容..." /></div>
+          <div class="search-bar" style="margin-bottom:6px">
+            <label class="toggle-label"><input type="checkbox" id="dbg-mem-hard" /> 删除时彻底硬删（不勾选为标 invalidated）</label>
+            <label class="toggle-label"><input type="checkbox" id="dbg-mem-notify" /> 通知 AI</label>
+            <label class="toggle-label"><input type="checkbox" id="dbg-mem-wake" /> 立即唤醒</label>
+          </div>
+          <div class="search-bar" style="margin-bottom:8px">
+            <input type="text" id="dbg-mem-msg" class="grow" placeholder="可选附带 Console Message" />
+            <button class="btn btn-primary" id="btn-dbg-mem-apply">执行记忆变更</button>
+          </div>
+          <div id="toast-dbg-mem" class="feed-toast"></div>
+          <div class="kpi-label" style="margin:10px 0 6px">近期记忆快捷选择（点击填入编辑表单）</div>
+          <div id="dbg-mem-picklist" class="scroll-box" style="max-height:240px"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>手动调整人物档案 · 好感度 · @ 惩罚</span>
+            <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-dbg-user-refresh">刷新用户</button>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px">
+            <div class="field"><label>选择或输入用户 QQ 号</label><select id="dbg-user-select"></select></div>
+            <div class="field"><label>固定称呼（留空不改）</label><input type="text" id="dbg-user-cname" placeholder="全局唯一称呼" /></div>
+            <div class="field"><label>直接设置好感度 (-1.0 ~ +1.0)</label><input type="number" id="dbg-user-aff" step="0.05" min="-1" max="1" placeholder="留空不改" /></div>
+            <div class="field"><label>熟络度</label><select id="dbg-user-fam"><option value="">(不改)</option><option value="陌生">陌生</option><option value="眼熟">眼熟</option><option value="熟络">熟络</option></select></div>
+          </div>
+          <div class="field" style="margin-bottom:8px"><label>个人印象（留空保持当前，输入即覆盖）</label><input type="text" id="dbg-user-imp" placeholder="开发者直接修订的印象文本" /></div>
+          <div class="search-bar" style="margin-bottom:6px">
+            <label class="toggle-label"><input type="checkbox" id="dbg-user-clear-at" /> 清空该用户近 15m/60m @ 频次惩罚</label>
+            <label class="toggle-label"><input type="checkbox" id="dbg-user-notify" /> 通知 AI</label>
+            <label class="toggle-label"><input type="checkbox" id="dbg-user-wake" /> 立即唤醒</label>
+          </div>
+          <div class="search-bar" style="margin-bottom:6px">
+            <input type="text" id="dbg-user-msg" class="grow" placeholder="可选附带 Console Message" />
+            <button class="btn btn-primary" id="btn-dbg-user-apply">应用档案变更</button>
+          </div>
+          <div id="toast-dbg-user" class="feed-toast"></div>
+          <div id="dbg-user-preview" style="margin-top:10px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- DBG TAB 3: Console Message & Audit History -->
+    <section class="panel" id="panel-dbg-console">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>发送开发者 Console Message 给 AI</span>
+            <span class="badge b-blue">注入下次唤醒快照</span>
+          </div>
+          <textarea id="dbg-cmsg-text" class="code-editor" style="min-height:140px" placeholder="输入想直接告诉 Bot 的开发者控制台消息（例如：接下来两小时重点留意测试群的反馈；或者：刚才那条记忆我帮你修正过了）..."></textarea>
+          <div class="sub-actions">
+            <label class="toggle-label"><input type="checkbox" id="dbg-cmsg-wake" /> 发送后立即唤醒一次 Session</label>
+            <button class="btn btn-primary" id="btn-dbg-cmsg-send">发送 Console Message</button>
+          </div>
+          <div id="toast-dbg-cmsg" class="feed-toast"></div>
+
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+            <div class="card-title" style="margin-bottom:8px">
+              <span>待送达队列（AI 下次醒来将看到）</span>
+              <span id="dbg-pending-badge" class="badge b-amber">0 条待送达</span>
+            </div>
+            <div id="dbg-pending-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>开发者调试台操作审计日志（console_events）</span>
+            <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-dbg-events-reload">刷新日志</button>
+          </div>
+          <div id="dbg-events-log" class="scroll-box" style="max-height:560px"></div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -998,6 +1196,8 @@
       activeTab: 'overview',
       lastMonitorTab: 'overview',
       lastConfigTab: 'cfg-models',
+      lastDebugTab: 'dbg-psyche',
+      consoleEvents: null,
       overview: null,
       configState: null,
       promptsState: null,
@@ -2093,20 +2293,151 @@
       }
     }
 
-    // ---------- Refresh & Dual-Console Navigation ----------
+    // ---------- Debug Console (调试台) ----------
+    async function loadDebugConsole() {
+      try {
+        const [evData, memData, userData] = await Promise.all([
+          api('/api/console/events?limit=60'),
+          api('/api/memories?status=all&limit=40'),
+          api('/api/users'),
+        ]);
+        state.consoleEvents = evData;
+        renderDebugSnapshots();
+        renderDebugConsoleEvents(evData);
+        renderDebugMemoryPicklist(memData.items || []);
+        renderDebugUserSelect(userData.users || []);
+      } catch (e) {
+        console.error('loadDebugConsole failed', e);
+      }
+    }
+
+    function renderDebugSnapshots() {
+      const ov = state.overview;
+      if (!ov) return;
+      const m = ov.psyche.mood;
+      const e = ov.psyche.energy;
+      const r = ov.psyche.rhythm;
+      if ($('dbg-mood-cur')) $('dbg-mood-cur').textContent = `${m.score}/100 (${m.label}) · EMA ${m.long_ema ?? 50}`;
+      if ($('dbg-rhythm-cur')) $('dbg-rhythm-cur').textContent = r.state.toUpperCase();
+      if ($('dbg-energy-cur')) $('dbg-energy-cur').textContent = `综合 ${e.energy_pct}% · 时${e.hour_energy_pct}% 日${e.day_energy_pct}% 周${e.week_energy_pct}% 月${e.month_energy_pct}%`;
+    }
+
+    function renderDebugMemoryPicklist(items) {
+      const box = $('dbg-mem-picklist');
+      if (!box) return;
+      box.innerHTML = items.length
+        ? items.map((m) => `
+            <div class="list-item" data-pick-mem="${m.id}">
+              <div class="row">
+                <span class="mono"><strong>#${m.id}</strong> [${esc(m.scope_type)}:${esc(m.scope_id)}/${esc(m.category)}]</span>
+                <span class="badge ${m.status === 'active' ? 'b-green' : 'b-muted'}">${esc(m.status)}</span>
+              </div>
+              <div style="font-size:12.5px;margin-top:4px">${esc(m.content)}</div>
+            </div>
+          `).join('')
+        : '<div class="empty">暂无长期记忆</div>';
+      const byId = Object.fromEntries(items.map((x) => [String(x.id), x]));
+      box.querySelectorAll('[data-pick-mem]').forEach((el) => {
+        el.onclick = () => {
+          const item = byId[el.dataset.pickMem];
+          if (!item) return;
+          $('dbg-mem-op').value = 'memory_update';
+          $('dbg-mem-id').value = item.id;
+          $('dbg-mem-scope-type').value = item.scope_type || 'self';
+          $('dbg-mem-scope-id').value = item.scope_id || 'global';
+          $('dbg-mem-cat').value = item.category || 'fact';
+          $('dbg-mem-status').value = item.status || 'active';
+          $('dbg-mem-imp').value = item.importance ?? 0.7;
+          $('dbg-mem-kw').value = item.keywords || '';
+          $('dbg-mem-content').value = item.content || '';
+        };
+      });
+    }
+
+    function renderDebugUserSelect(users) {
+      const sel = $('dbg-user-select');
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML = users.length
+        ? users.map((u) => `<option value="${esc(u.user_id)}">${esc(u.canonical_name)} (QQ:${esc(u.user_id)} · 好感${u.affinity >= 0 ? '+' : ''}${u.affinity})</option>`).join('')
+        : '<option value="">(暂无已建档用户)</option>';
+      if (prev && users.some((u) => u.user_id === prev)) sel.value = prev;
+      const showPreview = () => {
+        const u = users.find((x) => x.user_id === sel.value);
+        $('dbg-user-preview').innerHTML = u
+          ? `<div class="tail-item"><div class="row"><strong>${esc(u.canonical_name)}</strong><span class="badge b-blue">${esc(u.familiarity)} · 好感 ${u.affinity >= 0 ? '+' : ''}${u.affinity}</span></div><div class="muted" style="font-size:12px;margin-top:4px">当前印象：${esc(u.impression || '(空)')} · 15m@${u.at_gate.attempts_15m} / 60m@${u.at_gate.success_60m}</div></div>`
+          : '';
+      };
+      sel.onchange = showPreview;
+      showPreview();
+    }
+
+    function renderDebugConsoleEvents(data) {
+      const pend = data.pending || [];
+      const rec = data.recent || [];
+      const now = data.now || (Date.now() / 1000);
+      $('dbg-pending-badge').className = pend.length ? 'badge b-amber' : 'badge b-muted';
+      $('dbg-pending-badge').textContent = `${pend.length} 条待送达`;
+      $('dbg-pending-list').innerHTML = pend.length
+        ? pend.map((ev) => `
+            <div class="tail-item unread">
+              <div class="row">
+                <span><span class="badge b-purple mono">${esc(ev.action)}</span> <strong>#${ev.id}</strong> <span class="muted">(${esc(ev.source)} · ${fmtRel(ev.created_at, now)})</span></span>
+                <button class="btn" style="padding:2px 8px;font-size:11.5px" data-dismiss-ev="${ev.id}">撤销</button>
+              </div>
+              <div style="margin-top:5px">${esc(ev.console_message)}</div>
+            </div>
+          `).join('')
+        : '<div class="empty" style="padding:10px">当前无待送达的 Console Message</div>';
+
+      $('dbg-pending-list').querySelectorAll('[data-dismiss-ev]').forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            await postJson('/api/console/events/dismiss', { id: parseInt(btn.dataset.dismissEv, 10) });
+            await loadDebugConsole();
+          } catch (e) {
+            showToast('toast-dbg-cmsg', false, `撤销失败：${e.message}`);
+          }
+        };
+      });
+
+      $('dbg-events-log').innerHTML = rec.length
+        ? rec.map((ev) => {
+            const badge = ev.notify_ai
+              ? (ev.consumed_at ? '<span class="badge b-green">AI已感知</span>' : '<span class="badge b-amber">待AI感知</span>')
+              : '<span class="badge b-muted">静默生效</span>';
+            return `
+              <div class="mem-card">
+                <div class="row" style="margin-bottom:4px">
+                  <span><strong class="mono">#${ev.id}</strong> <span class="badge b-blue mono">${esc(ev.action)}</span> <span class="muted mono" style="font-size:11.5px">${esc(ev.source)}</span></span>
+                  <span>${badge} <span class="muted" style="font-size:11.5px;margin-left:4px">${fmtTime(ev.created_at)}</span></span>
+                </div>
+                ${ev.console_message ? `<div style="margin:4px 0;color:#e5edff"><strong>Console Msg:</strong> ${esc(ev.console_message)}</div>` : ''}
+                <div class="mono muted" style="font-size:11.5px;word-break:break-all">${esc(JSON.stringify(ev.changes || {}))}</div>
+              </div>
+            `;
+          }).join('')
+        : '<div class="empty">暂无调试台操作记录</div>';
+    }
+
+    // ---------- Refresh & Triple-Console Navigation ----------
     function switchConsole(mode) {
       state.activeConsole = mode;
       $('console-switch').querySelectorAll('.console-btn').forEach((b) => b.classList.toggle('active', b.dataset.console === mode));
       $('tabs-monitor').style.display = mode === 'monitor' ? 'flex' : 'none';
       $('tabs-config').style.display = mode === 'config' ? 'flex' : 'none';
-      const targetTab = mode === 'monitor' ? state.lastMonitorTab : state.lastConfigTab;
+      $('tabs-debug').style.display = mode === 'debug' ? 'flex' : 'none';
+      const targetTab = mode === 'monitor'
+        ? state.lastMonitorTab
+        : (mode === 'config' ? state.lastConfigTab : state.lastDebugTab);
       switchTab(targetTab);
     }
 
     function switchTab(tabName) {
       state.activeTab = tabName;
       if (state.activeConsole === 'monitor') state.lastMonitorTab = tabName;
-      else state.lastConfigTab = tabName;
+      else if (state.activeConsole === 'config') state.lastConfigTab = tabName;
+      else state.lastDebugTab = tabName;
 
       document.querySelectorAll('.tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
@@ -2114,6 +2445,8 @@
       if (state.activeConsole === 'config') {
         if (tabName === 'cfg-prompts') loadPromptsConsole();
         else if (tabName !== 'cfg-backup') loadConfigConsole();
+      } else if (state.activeConsole === 'debug') {
+        loadDebugConsole();
       } else {
         refreshActiveTab();
       }
@@ -2125,11 +2458,18 @@
       try {
         const ov = await api('/api/overview');
         renderOverview(ov);
+        renderDebugSnapshots();
         if (state.activeConsole === 'monitor') {
           if (state.activeTab === 'memories') await loadMemories();
           else if (state.activeTab === 'users') await loadUsers();
           else if (state.activeTab === 'chats') await loadChats();
           else if (state.activeTab === 'traces') await loadTraces();
+        } else if (state.activeConsole === 'debug') {
+          if (state.activeTab === 'dbg-console' || isManual) {
+            const evData = await api('/api/console/events?limit=60');
+            state.consoleEvents = evData;
+            renderDebugConsoleEvents(evData);
+          }
         } else if (isManual) {
           // 配置台仅手动点击刷新时重载表单，避免 5s 自动刷新覆盖正在编辑的输入
           if (state.activeTab === 'cfg-prompts') await loadPromptsConsole();
@@ -2452,6 +2792,175 @@
         toast.textContent = `投喂失败：${e.message}`;
       }
     };
+
+    // 调试台（Debug Console）事件绑定
+    $('btn-dbg-mood-apply').onclick = async () => {
+      try {
+        const res = await postJson('/api/console/action', {
+          action: 'mood_adjust',
+          score: $('dbg-mood-score').value,
+          delta: $('dbg-mood-delta').value,
+          long_ema: $('dbg-mood-ema').value,
+          pos_gain: $('dbg-mood-pos').value,
+          neg_gain: $('dbg-mood-neg').value,
+          delta_bias: $('dbg-mood-bias').value,
+          notify_ai: $('dbg-mood-notify').checked || Boolean($('dbg-mood-msg').value.trim()),
+          console_message: $('dbg-mood-msg').value.trim(),
+          wake_now: $('dbg-mood-wake').checked,
+        });
+        showToast('toast-dbg-mood', true, `心情已更新至 ${res.mood.score}/100 (${res.mood.label})${res.event.notify_ai ? '，已写入 Console Message' : '（静默）'}`);
+        $('dbg-mood-msg').value = '';
+        await refreshActiveTab(false);
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-mood', false, e.message);
+      }
+    };
+
+    $('btn-dbg-feed-apply').onclick = async () => {
+      try {
+        const res = await postJson('/api/console/action', {
+          action: 'token_feed',
+          amount: parseInt($('dbg-feed-amount').value || '0', 10),
+          note: $('dbg-feed-note').value.trim(),
+          notify_ai: $('dbg-feed-notify').checked,
+          console_message: $('dbg-feed-msg').value.trim(),
+          wake_now: $('dbg-feed-wake').checked,
+        });
+        showToast('toast-dbg-feed', true, `投喂成功 +${res.feed.amount.toLocaleString()} eff Token，综合精力 ${res.energy.energy_pct}%${res.event.notify_ai ? '，已加入待送达消息' : '（静默）'}`);
+        $('dbg-feed-note').value = '';
+        $('dbg-feed-msg').value = '';
+        await refreshActiveTab(false);
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-feed', false, e.message);
+      }
+    };
+
+    document.querySelectorAll('[data-dbg-rhythm]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const target = btn.dataset.dbgRhythm;
+          const res = await postJson('/api/console/action', {
+            action: 'rhythm_adjust',
+            target_state: target,
+            notify_ai: $('dbg-rhythm-notify').checked || Boolean($('dbg-rhythm-msg').value.trim()),
+            console_message: $('dbg-rhythm-msg').value.trim(),
+          });
+          showToast('toast-dbg-rhythm', true, `节律已强切为 ${res.rhythm_state.toUpperCase()}`);
+          $('dbg-rhythm-msg').value = '';
+          await refreshActiveTab(false);
+          await loadDebugConsole();
+        } catch (e) {
+          showToast('toast-dbg-rhythm', false, e.message);
+        }
+      };
+    });
+
+    async function submitDebugEnergy(extraPayload = {}) {
+      try {
+        const res = await postJson('/api/console/action', {
+          action: 'energy_adjust',
+          mode: $('dbg-en-mode').value,
+          hour_val: $('dbg-en-hour').value,
+          day_val: $('dbg-en-day').value,
+          week_val: $('dbg-en-week').value,
+          month_val: $('dbg-en-month').value,
+          clear_chatter: $('dbg-en-clear-chatter').checked,
+          energy_ema: $('dbg-en-ema').value,
+          tick_pace_mult: $('dbg-en-tick').value,
+          at_willingness_mult: $('dbg-en-at').value,
+          proactive_pace_mult: $('dbg-en-pro').value,
+          notify_ai: $('dbg-en-notify').checked || Boolean($('dbg-en-msg').value.trim()),
+          console_message: $('dbg-en-msg').value.trim(),
+          wake_now: $('dbg-en-wake').checked,
+          ...extraPayload,
+        });
+        showToast('toast-dbg-en', true, `精力已调整：综合 ${res.energy.energy_pct}% (时${res.energy.hour_energy_pct}% / 日${res.energy.day_energy_pct}%)`);
+        $('dbg-en-msg').value = '';
+        await refreshActiveTab(false);
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-en', false, e.message);
+      }
+    }
+    $('btn-dbg-en-apply').onclick = () => submitDebugEnergy({});
+    $('btn-dbg-en-refill').onclick = () => submitDebugEnergy({ refill_all: true });
+    $('btn-dbg-en-low').onclick = () => submitDebugEnergy({ mode: 'percent', hour_val: 10, day_val: 10, week_val: '', month_val: '' });
+
+    $('btn-dbg-mem-refresh').onclick = loadDebugConsole;
+    $('btn-dbg-mem-apply').onclick = async () => {
+      try {
+        const op = $('dbg-mem-op').value;
+        const res = await postJson('/api/console/action', {
+          action: op,
+          memory_id: $('dbg-mem-id').value,
+          scope_type: $('dbg-mem-scope-type').value,
+          scope_id: $('dbg-mem-scope-id').value.trim(),
+          category: $('dbg-mem-cat').value,
+          status: $('dbg-mem-status').value,
+          importance: $('dbg-mem-imp').value,
+          keywords: $('dbg-mem-kw').value.trim(),
+          content: $('dbg-mem-content').value.trim(),
+          hard_delete: $('dbg-mem-hard').checked,
+          notify_ai: $('dbg-mem-notify').checked || Boolean($('dbg-mem-msg').value.trim()),
+          console_message: $('dbg-mem-msg').value.trim(),
+          wake_now: $('dbg-mem-wake').checked,
+        });
+        showToast('toast-dbg-mem', true, `记忆操作 ${op} 成功 (#${res.memory_id}, status=${res.status})`);
+        $('dbg-mem-msg').value = '';
+        await refreshActiveTab(false);
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-mem', false, e.message);
+      }
+    };
+
+    $('btn-dbg-user-refresh').onclick = loadDebugConsole;
+    $('btn-dbg-user-apply').onclick = async () => {
+      try {
+        const payload = {
+          action: 'profile_adjust',
+          user_id: $('dbg-user-select').value,
+          affinity: $('dbg-user-aff').value,
+          familiarity: $('dbg-user-fam').value,
+          canonical_name: $('dbg-user-cname').value.trim() || null,
+          clear_at_penalties: $('dbg-user-clear-at').checked,
+          notify_ai: $('dbg-user-notify').checked || Boolean($('dbg-user-msg').value.trim()),
+          console_message: $('dbg-user-msg').value.trim(),
+          wake_now: $('dbg-user-wake').checked,
+        };
+        if ($('dbg-user-imp').value.trim()) payload.impression = $('dbg-user-imp').value.trim();
+        const res = await postJson('/api/console/action', payload);
+        showToast('toast-dbg-user', true, `已更新【${res.profile.canonical_name}】档案（好感 ${res.profile.affinity >= 0 ? '+' : ''}${res.profile.affinity}，${res.profile.familiarity}）`);
+        $('dbg-user-msg').value = '';
+        await refreshActiveTab(false);
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-user', false, e.message);
+      }
+    };
+
+    $('btn-dbg-cmsg-send').onclick = async () => {
+      const msg = $('dbg-cmsg-text').value.trim();
+      if (!msg) {
+        showToast('toast-dbg-cmsg', false, '请输入要发送的 Console Message 内容。');
+        return;
+      }
+      try {
+        const res = await postJson('/api/console/action', {
+          action: 'console_message',
+          console_message: msg,
+          wake_now: $('dbg-cmsg-wake').checked,
+        });
+        showToast('toast-dbg-cmsg', true, `Console Message #${res.event.id} 已入队${res.woke_now ? '，并已触发立即唤醒！' : '（等待下次唤醒送达）'}`);
+        $('dbg-cmsg-text').value = '';
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-cmsg', false, e.message);
+      }
+    };
+    $('btn-dbg-events-reload').onclick = loadDebugConsole;
 
     refreshActiveTab(false);
     setupTimer();

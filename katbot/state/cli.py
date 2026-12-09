@@ -18,6 +18,7 @@ from ..llm.openai_client import OpenAICompatibleLLMClient
 from ..store.db import KatBotDB, pack_embedding
 from ..store.models import HandoffState, LastWakeRecord, MemoryItem, UserProfile
 from ..utils import format_relative_time
+from .console import DeveloperConsoleManager
 from .long_term import LongTermMemoryState
 from .people import PeopleStateManager
 from .psyche import PsycheStateManager
@@ -29,12 +30,21 @@ def feed_tokens_cli(
     *,
     note: str = "",
     source: str = "cli",
+    notify_ai: bool = True,
+    console_message: str = "",
 ) -> dict[str, Any]:
-    """命令行热投喂 Token：直接写入 SQLite WAL，无需重启运行中的服务，下次醒来模型立即可感知。"""
+    """命令行热投喂 Token：经由统一 DeveloperConsoleManager 写入 SQLite WAL，无需重启即可热生效。"""
     db = KatBotDB(cfg.db_path)
     try:
         psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session)
-        res = psyche.feed_tokens(amount, note=note, source=source)
+        console = DeveloperConsoleManager(db=db, cfg=cfg, psyche=psyche)
+        res = console.feed_tokens(
+            amount,
+            note=note,
+            source=source,
+            notify_ai=notify_ai,
+            console_message=console_message,
+        )
         res["cost"] = cfg.llm.estimate_effective_tokens_cost(amount, cfg.energy)
         res["daily_budget_cost"] = cfg.llm.estimate_effective_tokens_cost(
             res["energy"]["daily_effective_budget"], cfg.energy
@@ -929,3 +939,79 @@ def run_config_cli(cfg: KatBotConfig, args: Any) -> int:
 
     print("请指定 config 子命令：list / apply / export / import（加 -h 查看参数）")
     return 1
+
+
+def run_console_cli(cfg: KatBotConfig, args: Any) -> int:
+    """执行 `katbot console <msg|mood|energy|log>` 开发者调试台热干预命令（无需停服）。"""
+    action = getattr(args, "console_action", None)
+    db = KatBotDB(cfg.db_path)
+    try:
+        psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session)
+        console = DeveloperConsoleManager(db=db, cfg=cfg, psyche=psyche)
+
+        if action == "msg":
+            res = console.send_console_message(args.message, source="cli")
+            ev = res["event"]
+            print(f"已写入 Console Message (#{ev['id']})，Bot 下次醒来时将看到：{ev['console_message']}")
+            return 0
+
+        if action == "mood":
+            res = console.adjust_mood(
+                score=args.score,
+                delta=args.delta,
+                notify_ai=bool(args.notify or args.message),
+                console_message=args.message or "",
+                source="cli",
+            )
+            m = res["mood"]
+            print(
+                f"心情调整完成：{m['score']}/100 ({m['label']}, EMA={m['long_ema']}, "
+                f"notify_ai={res['event']['notify_ai']})"
+            )
+            return 0
+
+        if action == "energy":
+            res = console.adjust_energy(
+                mode=args.mode,
+                hour_val=args.hour,
+                day_val=args.day,
+                week_val=args.week,
+                month_val=args.month,
+                refill_all=bool(args.refill),
+                clear_chatter=bool(args.clear_chatter),
+                notify_ai=bool(args.notify or args.message),
+                console_message=args.message or "",
+                source="cli",
+            )
+            e = res["energy"]
+            print(
+                f"精力调整完成：综合 {e['energy_pct']}% ({e['tier']}) | "
+                f"时 {e['hour_energy_pct']}% / 日 {e['day_energy_pct']}% / "
+                f"周 {e['week_energy_pct']}% / 月 {e['month_energy_pct']}%"
+            )
+            return 0
+
+        if action == "log":
+            events = console.list_recent_events(limit=args.limit)
+            if not events:
+                print("(暂无开发者调试台干预记录)")
+                return 0
+            now = time.time()
+            for ev in events:
+                rel = format_relative_time(ev["created_at"], now)
+                st = (
+                    "待感知"
+                    if (ev["notify_ai"] and not ev["consumed_at"])
+                    else ("已感知" if ev["notify_ai"] else "静默")
+                )
+                msg_part = f" | msg={ev['console_message']}" if ev["console_message"] else ""
+                print(f"#{ev['id']:<4d} [{ev['action']}/{ev['source']}/{st}] ({rel}){msg_part}")
+            return 0
+
+        print("请指定 console 子命令：msg / mood / energy / log（加 -h 查看参数）")
+        return 1
+    except ValueError as exc:
+        print(f"调试台命令执行失败: {exc}")
+        return 1
+    finally:
+        db.close()
