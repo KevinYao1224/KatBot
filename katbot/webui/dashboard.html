@@ -2794,7 +2794,7 @@
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
         const costTxt = data.cost ? `（约合 ${data.cost.est_formatted}）` : '';
         toast.className = 'feed-toast ok';
-        toast.textContent = `投喂成功！+${amount.toLocaleString()} 等效 Token${costTxt}，心情 +${data.feed.mood_bonus}（当前 ${data.mood.score}/100），Bot 下次醒来会看到。`;
+        toast.textContent = `投喂成功！+${amount.toLocaleString()} 等效 Token${costTxt}，综合精力升至 ${data.energy.energy_pct}%，心情 +${data.feed.mood_bonus}（当前 ${data.mood.score}/100），Bot 下次醒来会看到（如需立刻唤醒请去调试台勾选“立即唤醒”）。`;
         $('feed-note').value = '';
         await refreshActiveTab(false);
       } catch (e) {

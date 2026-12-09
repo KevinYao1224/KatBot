@@ -1,6 +1,6 @@
 ---
 name: self_architecture
-description: 当群友问起你是怎么运作的、为什么会潜水/忘事/看不清图，或你需要确认自身真实机制避免自相矛盾时加载
+description: 查自身真实架构与能力边界（防说胡话）
 tools: [read_project_overview]
 ---
 

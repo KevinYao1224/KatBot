@@ -116,10 +116,15 @@ class ToolBroker:
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self._aliases: dict[str, str] = {}
+        self._compat_handlers: dict[str, ToolHandler] = {}
 
     def register_alias(self, alias: str, target_name: str) -> None:
         """注册隐藏工具名别名（不额外占用 Core Tool Schema Token，仅用于平滑向后兼容）。"""
         self._aliases[alias] = target_name
+
+    def register_compat_handler(self, name: str, handler: ToolHandler) -> None:
+        """注册零 Schema 成本的隐藏兼容处理器（允许旧工具名透明执行，绝不暴露在 OpenAI Tools JSON 中）。"""
+        self._compat_handlers[name] = handler
 
     def register(self, spec: ToolSpec) -> None:
         if spec.name in self._tools:
@@ -132,7 +137,7 @@ class ToolBroker:
 
     def has_tool(self, name: str) -> bool:
         resolved = self._aliases.get(name, name)
-        return resolved in self._tools
+        return resolved in self._tools or resolved in self._compat_handlers
 
     def get_openai_tools(self, ctx: ToolExecutionContext) -> list[dict[str, Any]]:
         """返回当前 Session 可见的工具清单（常驻 Core Tools + 已加载 Skill 激活的动态 Tools）。"""
@@ -149,6 +154,13 @@ class ToolBroker:
         resolved_name = self._aliases.get(name, name)
         spec = self._tools.get(resolved_name)
         if spec is None:
+            compat = self._compat_handlers.get(resolved_name)
+            if compat is not None:
+                try:
+                    return await compat(arguments or {}, ctx)
+                except Exception as exc:
+                    logger.exception("执行兼容工具 %s 时发生异常", name)
+                    return f"执行 '{name}' 时出了点小状况：{exc}"
             return f"没有找到名为 '{name}' 的动作/工具。"
         if not spec.core and resolved_name not in ctx.active_dynamic_tools:
             return f"工具 '{name}' 尚未启用，请先通过 load_skill 加载对应的技能。"

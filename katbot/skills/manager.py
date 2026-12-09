@@ -70,8 +70,16 @@ class SkillManager:
                 loaded += 1
         return loaded
 
+    _SKILL_ALIASES: dict[str, str] = {
+        "person_naming": "person_profile",
+    }
+
     def get(self, name: str) -> Skill | None:
-        return self._skills.get(name)
+        direct = self._skills.get(name)
+        if direct is not None:
+            return direct
+        alias = self._SKILL_ALIASES.get(name)
+        return self._skills.get(alias) if alias else None
 
     def list_skills(self) -> list[Skill]:
         return list(self._skills.values())

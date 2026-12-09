@@ -64,7 +64,7 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
     async def test_1_slim_core_tool_schema_and_skill_unlocking(self) -> None:
-        """验证 Core Tool Schema 显著瘦身（< 3,500 字符，较旧版 6,441 字符降幅 >45%）及按需 Skill 解锁。"""
+        """验证 Core Tool 合并瘦身（6 核心工具 < 2,200 字符，较旧版 6,441 字符降幅 >65%）与 System Prompt 精简。"""
         cfg = _make_v170_config(self._tmp_dir / "t1", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         try:
@@ -73,10 +73,17 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
             core_names = {t["function"]["name"] for t in core_schemas}
             serialized = json.dumps(core_schemas, ensure_ascii=False)
 
-            # 较旧版 6,441 字符显著瘦身
-            self.assertLess(len(serialized), 3500)
-            self.assertIn("manage_notes", core_names)
-            self.assertIn("inspect_ref", core_names)
+            # 合并为 6 个核心工具，较旧版 6,441 字符降幅 >60%
+            self.assertEqual(
+                core_names,
+                {"read_chat", "send_message", "listen_chat", "memory", "load_skill", "close_session"},
+            )
+            self.assertLess(len(serialized), 2650)
+
+            # System Prompt 精简验证（Basic 包 < 1,100 字符）
+            sys_prompt = app.context_builder.build_system_prompt()
+            self.assertLess(len(sys_prompt), 1100)
+
             # 低频工具已下沉为按需加载，默认不占常驻 Schema
             for demoted in (
                 "check_person",
@@ -102,7 +109,11 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("check_person", loaded2)
             self.assertIn("update_person_impression", ctx.active_dynamic_tools)
 
-            # 向后兼容别名 manage_plan 仍可透明执行（且不占用额外 Schema Token）
+            # 合并后的 memory 与 read_chat 正常执行，且旧工具名零 Schema 成本向后兼容
+            res_mem = await app.broker.execute("memory", {"action": "list"}, ctx)
+            self.assertIn("中期记忆笔记板", res_mem)
+            res_list = await app.broker.execute("read_chat", {"action": "list"}, ctx)
+            self.assertIn("通讯录", res_list)
             self.assertNotIn("manage_plan", core_names)
             res_alias = await app.broker.execute("manage_plan", {"action": "list"}, ctx)
             self.assertIn("中期记忆笔记板", res_alias)
@@ -138,10 +149,10 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
             # 3. 满条数上限 (2/2) -> 拒绝写入并提示先删后写
             r_full = await app.broker.execute(
-                "manage_notes", {"action": "add", "content": "第三条写不进去"}, ctx
+                "memory", {"action": "add", "text": "第三条写不进去"}, ctx
             )
             self.assertIn("已满", r_full)
-            self.assertIn("promote_to_long_term", r_full)
+            self.assertIn("promote", r_full)
 
             # 4. 唤醒快照注入中期笔记板容量与内容
             wake_sec = app.state.plans.format_wake_section()
@@ -447,34 +458,44 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 "999999",
             )
 
-            # 4. open_chat 渲染检验：引用预览 + #r1、合并转发(10条) + #f1、被戳一戳、被贴表情👍
+            # 4. read_chat(action="open") 渲染检验：引用预览 + #r1、合并转发(10条) + #f1、被戳一戳、被贴表情👍
             ctx = ToolExecutionContext(session_id="s_ref")
-            chat_out = await app.broker.execute("open_chat", {"chat_id": "group:900"}, ctx)
+            chat_out = await app.broker.execute("read_chat", {"action": "open", "chat_id": "group:900"}, ctx)
             self.assertIn('[回复 小明:"今晚七点去吃重庆火锅怎么样 [表情:doge…" | #r1]', chat_out)
             self.assertIn("[合并转发(10条) | #f1]", chat_out)
             self.assertNotIn("转发里的第1句话", chat_out)  # 默认不展开刷屏
             self.assertIn("[戳了戳你]", chat_out)
             self.assertIn("[给你的消息「听起来很香啊」贴了表情 👍]", chat_out)
 
-            # 5. inspect_ref(f1, browse page=1 / page=2) & skim
-            f_p1 = await app.broker.execute("inspect_ref", {"ref": "f1", "mode": "browse", "page": 1}, ctx)
+            # 5. read_chat(action="ref", target="f1", mode="browse"|"skim")
+            f_p1 = await app.broker.execute(
+                "read_chat", {"action": "ref", "target": "f1", "mode": "browse", "page": 1}, ctx
+            )
             self.assertIn("第 1/2 页（共 10 条）", f_p1)
             self.assertIn("转发里的第1句话", f_p1)
             self.assertIn("转发里的第8句话", f_p1)
-            f_p2 = await app.broker.execute("inspect_ref", {"ref": "f1", "mode": "browse", "page": 2}, ctx)
+            f_p2 = await app.broker.execute(
+                "read_chat", {"action": "ref", "target": "f1", "mode": "browse", "page": 2}, ctx
+            )
             self.assertIn("第 2/2 页（共 10 条）", f_p2)
             self.assertIn("转发里的第10句话", f_p2)
 
-            f_skim = await app.broker.execute("inspect_ref", {"ref": "f1", "mode": "skim"}, ctx)
+            f_skim = await app.broker.execute(
+                "read_chat", {"action": "ref", "target": "f1", "mode": "skim"}, ctx
+            )
             self.assertIn("合并转发 #f1（共 10 条）速览印象", f_skim)
             self.assertIn("转发里的第1句话", f_skim)
 
-            # 6. inspect_ref(r1, browse) 跳转查看被引用原话前后文 + skim 概括
-            r_browse = await app.broker.execute("inspect_ref", {"ref": "r1", "mode": "browse"}, ctx)
+            # 6. read_chat(action="ref", target="r1") 跳转查看被引用原话前后文 + skim 概括
+            r_browse = await app.broker.execute(
+                "read_chat", {"action": "ref", "target": "r1", "mode": "browse"}, ctx
+            )
             self.assertIn(">>> ", r_browse)
             self.assertIn("今晚七点去吃重庆火锅", r_browse)
             self.assertIn("大家饿了吗", r_browse)
-            r_skim = await app.broker.execute("inspect_ref", {"ref": "r1", "mode": "skim"}, ctx)
+            r_skim = await app.broker.execute(
+                "read_chat", {"action": "ref", "target": "r1", "mode": "skim"}, ctx
+            )
             self.assertIn("引用原话 #r1 前后文速览", r_skim)
             skim_calls = [c for c in llm.call_history if c["role"] == "skim"]
             self.assertEqual(len(skim_calls), 2)

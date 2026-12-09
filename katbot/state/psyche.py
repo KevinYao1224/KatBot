@@ -1320,7 +1320,7 @@ class TokenEnergyEngine:
             cons_mode = "paused"
             eff_msgs = 2 if is_admin_wake else 0
             eff_steps = 5 if is_admin_wake else 4
-            tier_desc = "电量告急（进入省电休眠，仅响应开发者私聊）"
+            tier_desc = "电量告急（进入省电休眠，仅响应开发者私聊或群内@）"
 
         # 极简 15 分钟防刷屏刹车（与 Token 精力正交，只收紧发言数，不干涉心跳与未读门槛）
         chatter_throttled = False

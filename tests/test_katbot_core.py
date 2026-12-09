@@ -164,7 +164,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("最新 5 条消息", tool_outputs[0])
             self.assertIn("25 条更早的未读", tool_outputs[0])
             self.assertIn("往上翻了一屏", tool_outputs[1])
-            self.assertIn("skim_chat", tool_outputs[2])
+            self.assertIn("read_chat(action='skim')", tool_outputs[2])
             self.assertIn("大概印象", tool_outputs[3])
             self.assertIn("翻不到", tool_outputs[4])
 
@@ -1369,9 +1369,9 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("rename_person", tool_names(s1_calls[3]))
             self.assertIn("rename_person", tool_names(s1_calls[4]))
 
-            # Wake 目录里应列出 person_naming Skill
+            # Wake 目录里应列出 person_profile Skill（合并了 rename_person，旧名 person_naming 仍兼容加载）
             wake_msg = s1_calls[0]["messages"][1]["content"]
-            self.assertIn("person_naming", wake_msg)
+            self.assertIn("person_profile", wake_msg)
 
             tool_outputs = [m["content"] for m in s1_calls[-1]["messages"] if m["role"] == "tool"]
             # open_chat(第1次) 能清晰区分三人，并标出改名后的现名

@@ -89,7 +89,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
     async def handle_manage_notes(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         action = str(args.get("action") or "list").strip().lower()
         if action == "add":
-            content = str(args.get("content") or "").strip()
+            content = str(args.get("text") if args.get("text") is not None else args.get("content") or "").strip()
             delay_min = args.get("delay_minutes")
             _ok, msg, _item = state.plans.add_note(
                 content,
@@ -108,10 +108,17 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
             if existing is None or existing.status != "pending":
                 return f"笔记板里没有编号为 #{nid} 的活跃条目。"
 
-            promote = bool(args.get("promote_to_long_term", False))
+            promote = bool(
+                args.get("promote")
+                if args.get("promote") is not None
+                else args.get("promote_to_long_term", False)
+            )
             if promote:
+                about_nick = str(
+                    args.get("about") if args.get("about") is not None else args.get("about_nickname") or ""
+                )
                 scope_type, scope_id, keywords = _resolve_memory_scope(
-                    about_nickname=str(args.get("about_nickname") or ""),
+                    about_nickname=about_nick,
                     chat_id=existing.chat_id or ctx.focus_chat_id,
                     chat_type=ctx.focus_chat_type if not existing.chat_id else None,
                     keywords=str(args.get("keywords") or ""),
@@ -143,6 +150,13 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
             )
 
         return state.plans.format_list_for_tool(limit=20)
+
+    async def handle_memory(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
+        action = str(args.get("action") or "list").strip().lower()
+        if action in ("recall", "search", "query"):
+            q = str(args.get("text") or args.get("query") or args.get("content") or "").strip()
+            return await handle_recall_memory({"query": q}, ctx)
+        return await handle_manage_notes(args, ctx)
 
     async def handle_check_person(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
         ref = str(args.get("name_or_id") or "").strip()
@@ -198,32 +212,21 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
     broker.register_many(
         [
             ToolSpec(
-                name="recall_memory",
-                description="检索长期记忆。",
-                parameters={
-                    "type": "object",
-                    "properties": {"query": {"type": "string"}},
-                    "required": ["query"],
-                },
-                handler=handle_recall_memory,
-                core=True,
-            ),
-            ToolSpec(
-                name="manage_notes",
-                description="管理中期笔记板(满额先删再写;删时可选转长期记忆)。",
+                name="memory",
+                description="记忆与中期笔记板: recall搜长期/list看笔记/add写笔记/remove删(可选promote转长期)。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["list", "add", "remove"]},
-                        "content": {"type": "string"},
+                        "action": {"type": "string", "enum": ["recall", "list", "add", "remove"]},
+                        "text": {"type": "string", "description": "recall词或add内容"},
                         "note_id": {"type": "integer"},
                         "delay_minutes": {"type": "number", "description": "可选提醒分钟"},
-                        "promote_to_long_term": {"type": "boolean", "description": "remove转长期"},
-                        "about_nickname": {"type": "string", "description": "关联群友名"},
+                        "promote": {"type": "boolean", "description": "remove转长期"},
+                        "about": {"type": "string", "description": "关联群友名"},
                     },
                     "required": ["action"],
                 },
-                handler=handle_manage_notes,
+                handler=handle_memory,
                 core=True,
             ),
             ToolSpec(
@@ -292,5 +295,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
             ),
         ]
     )
-    # 零 Schema 成本向后兼容旧名 manage_plan
-    broker.register_alias("manage_plan", "manage_notes")
+    # 零 Schema 成本向后兼容旧工具名
+    broker.register_compat_handler("recall_memory", handle_recall_memory)
+    broker.register_compat_handler("manage_notes", handle_manage_notes)
+    broker.register_compat_handler("manage_plan", handle_manage_notes)

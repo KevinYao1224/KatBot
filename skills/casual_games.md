@@ -1,6 +1,6 @@
 ---
 name: casual_games
-description: 群友纠结选什么、起哄抛硬币或摇骰子凑热闹时使用
+description: 抛硬币/摇骰子/帮群友随机选一个
 tools: [roll_or_pick]
 ---
 

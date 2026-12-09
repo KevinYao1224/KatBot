@@ -91,7 +91,7 @@ class PlanStateManager:
                 (
                     f"中期笔记板已满（当前 {usage['count']}/{usage['max_items']} 条，"
                     f"{usage['chars']}/{usage['max_total_chars']} 字；新条目需 {len(clean)} 字）。\n"
-                    "请先用 action='remove' 删掉至少一条旧条目（可设 promote_to_long_term=true 沉淀进长期记忆，或直接忘掉），再写入新内容。\n"
+                    "请先用 memory(action='remove', note_id=...) 删掉至少一条旧条目（可设 promote=true 沉淀进长期记忆，或直接忘掉），再写入新内容。\n"
                     f"当前笔记板条目：\n{cur_list}"
                 ),
                 None,

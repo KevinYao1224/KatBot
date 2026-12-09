@@ -15,4 +15,4 @@
 
 {{skills_section}}
 
-现在请决定你要做什么：可以点开某个会话看看、顺便翻翻别的群或回忆一下、聊几句甚至调用 listen_chat 盯着连聊，或者觉得没意思直接 close_session。
+请决定下一步：用 `read_chat` 挑个会话看，聊几句或 `listen_chat` 等回复，或直接 `close_session` 潜水。

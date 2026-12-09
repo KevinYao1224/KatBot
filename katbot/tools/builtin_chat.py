@@ -334,7 +334,7 @@ def register_chat_tools(
         if earlier_unread_cnt > 0:
             header += (
                 f"\n(上面还有约 {earlier_unread_cnt} 条更早的未读消息未展开。"
-                "若好奇前情，可用 scroll_up 往上翻一屏，或用 skim_chat 扫一眼大概印象)"
+                "若好奇前情，可用 read_chat(action='up') 往上翻屏，或 read_chat(action='skim') 扫一眼大概印象)"
             )
         body = _format_messages_verbatim(
             latest_msgs, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx
@@ -353,14 +353,14 @@ def register_chat_tools(
     async def handle_scroll_up(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         chat_ref = str(args.get("chat_id") or ctx.focus_chat_id or "").strip()
         if not chat_ref:
-            return "请先用 open_chat 打开一个会话再往上翻。"
+            return "请先用 read_chat(action='open', chat_id=...) 打开一个会话再往上翻。"
         chat_id, err = _resolve_chat_or_error(chat_ref)
         if err or not chat_id:
             return err or "未找到该会话。"
 
         vp = ctx.viewports.get(chat_id)
         if vp is None:
-            return f"你还没打开【{chat_id}】，请先调用 open_chat。"
+            return f"你还没打开【{chat_id}】，请先调用 read_chat(action='open', chat_id='{chat_id}')。"
 
         steps = max(1, min(5, int(args.get("steps") or 1)))
         fetch_count = steps * cfg.horizon.scroll_page_size
@@ -384,7 +384,7 @@ def register_chat_tools(
         if distance_from_latest > eff_near_msgs or age_sec > eff_near_age:
             return (
                 f"再往上翻大概是 {format_relative_time(oldest_candidate.created_at, now)} 左右的记录，"
-                "消息太长懒得逐条看。如果真想知道那会儿聊了啥，请调用 skim_chat 扫一眼大概印象。"
+                "消息太长懒得逐条看。如果真想知道那会儿聊了啥，请调用 read_chat(action='skim') 扫一眼大概印象。"
             )
 
         # 近景层：返回清晰原文，向上推进视口指针
@@ -850,58 +850,62 @@ def register_chat_tools(
 
         return f"不支持的引用类型: {kind}"
 
+    # ------------------------------------------------------------------
+    # Unified Core Tool: read_chat —— 合并 open_chat / scroll_up / skim_chat / inspect_ref / list_chats
+    # ------------------------------------------------------------------
+    async def handle_read_chat(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
+        action = str(args.get("action") or "open").strip().lower()
+        if action in ("open", "view", "enter"):
+            return await handle_open_chat(args, ctx)
+        if action in ("up", "scroll_up", "scroll"):
+            raw_steps = args.get("page") if args.get("page") is not None else args.get("steps")
+            if raw_steps is None and str(args.get("target") or "").strip().isdigit():
+                raw_steps = int(str(args["target"]).strip())
+            return await handle_scroll_up(
+                {"chat_id": args.get("chat_id"), "steps": raw_steps or 1},
+                ctx,
+            )
+        if action == "skim":
+            return await handle_skim_chat(
+                {
+                    "chat_id": args.get("chat_id"),
+                    "target": args.get("target") or "earlier_unread",
+                },
+                ctx,
+            )
+        if action in ("ref", "inspect", "inspect_ref"):
+            return await handle_inspect_ref(
+                {
+                    "ref": args.get("target") or args.get("ref") or "",
+                    "mode": args.get("mode") or "browse",
+                    "page": args.get("page") or 1,
+                },
+                ctx,
+            )
+        if action in ("list", "chats"):
+            return await handle_list_chats(
+                {"limit": args.get("page") or args.get("limit") or 20},
+                ctx,
+            )
+        return f"不支持的 read_chat action: {action}（可选 open/up/skim/ref/list）。"
+
     broker.register_many(
         [
             ToolSpec(
-                name="open_chat",
-                description="看会话底部最新原话并清红点。",
-                parameters={
-                    "type": "object",
-                    "properties": {"chat_id": {"type": "string", "description": "会话ID/名称"}},
-                    "required": ["chat_id"],
-                },
-                handler=handle_open_chat,
-                core=True,
-            ),
-            ToolSpec(
-                name="scroll_up",
-                description="往上翻屏看更早原文。",
+                name="read_chat",
+                description="读聊天: open开会话/up翻屏/skim速览/ref看#f1转发或#r1引用/list群列表。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "默认当前"},
-                        "steps": {"type": "integer", "description": "屏数1~5"},
+                        "action": {"type": "string", "enum": ["open", "up", "skim", "ref", "list"]},
+                        "chat_id": {"type": "string", "description": "会话ID/名"},
+                        "target": {"type": "string", "description": "skim时间或ref如f1/r1"},
+                        "mode": {"type": "string", "enum": ["browse", "skim"]},
+                        "page": {"type": "integer", "description": "up屏数/ref页码/list条数"},
                     },
+                    "required": ["action"],
                 },
-                handler=handle_scroll_up,
-                core=True,
-            ),
-            ToolSpec(
-                name="skim_chat",
-                description="子模型速览积压未读或某时间段印象。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "chat_id": {"type": "string", "description": "默认当前"},
-                        "target": {"type": "string", "description": "'earlier_unread'或'30分钟前'/'昨晚'"},
-                    },
-                },
-                handler=handle_skim_chat,
-                core=True,
-            ),
-            ToolSpec(
-                name="inspect_ref",
-                description="看合并转发(#f1)或引用原话前后文(#r1)。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "ref": {"type": "string", "description": "如f1/r1"},
-                        "mode": {"type": "string", "enum": ["browse", "skim"], "description": "browse原文/skim概括"},
-                        "page": {"type": "integer", "description": "转发页码"},
-                    },
-                    "required": ["ref"],
-                },
-                handler=handle_inspect_ref,
+                handler=handle_read_chat,
                 core=True,
             ),
             ToolSpec(
@@ -966,16 +970,6 @@ def register_chat_tools(
                 core=True,
             ),
             ToolSpec(
-                name="list_chats",
-                description="看当前活跃群聊与私聊列表。",
-                parameters={
-                    "type": "object",
-                    "properties": {"limit": {"type": "integer"}},
-                },
-                handler=handle_list_chats,
-                core=True,
-            ),
-            ToolSpec(
                 name="close_session",
                 description="结束本轮并交接(定next_mode与session_vibe)。",
                 parameters={
@@ -1000,3 +994,9 @@ def register_chat_tools(
             ),
         ]
     )
+    # 零 Schema 成本兼容旧工具名，确保旧习惯与全部测试平滑执行
+    broker.register_compat_handler("open_chat", handle_open_chat)
+    broker.register_compat_handler("scroll_up", handle_scroll_up)
+    broker.register_compat_handler("skim_chat", handle_skim_chat)
+    broker.register_compat_handler("inspect_ref", handle_inspect_ref)
+    broker.register_compat_handler("list_chats", handle_list_chats)
