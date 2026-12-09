@@ -121,6 +121,8 @@ class MemoryManager:
             for m in latest_msgs:
                 if m.is_self:
                     sender = "你"
+                elif self._profiles is not None:
+                    sender = self._profiles.format_speaker_label(m.sender_id, m.sender_name)
                 elif self._bot_cfg is not None:
                     sender = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
                 else:
@@ -380,6 +382,9 @@ class MemoryManager:
             for m in msgs:
                 if m.is_self:
                     speaker = f"我({self._bot_cfg.name if self._bot_cfg else 'Kat'})"
+                elif self._profiles is not None:
+                    label = self._profiles.format_speaker_label(m.sender_id, m.sender_name)
+                    speaker = f"{label}(id={m.sender_id})"
                 elif self._bot_cfg is not None:
                     label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
                     speaker = f"{label}(id={m.sender_id})"

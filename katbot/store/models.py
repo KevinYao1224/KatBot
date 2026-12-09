@@ -97,6 +97,7 @@ class UserProfile:
     """群成员/聊天对象的个人印象档案（按 user_id 持久化，跨群/改名片不丢失）。"""
 
     user_id: str
+    canonical_name: str = ""  # 首次见到该 QQ 号时由程序硬编码分配的全局唯一固定称呼/外号
     last_nickname: str = ""
     aliases: list[str] = field(default_factory=list)
     impression: str = ""  # 1-2 句简短口语人物印象

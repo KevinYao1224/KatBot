@@ -44,14 +44,17 @@ def _format_messages_verbatim(
     messages: list[Message],
     *,
     bot_cfg: Any | None = None,
+    profiles: UserProfileManager | None = None,
     now: float | None = None,
 ) -> str:
-    """将消息格式化为贴近真实 QQ 屏幕阅读感的原文行（不暴露内部 ID，对开发者自动加注身份）。"""
+    """将消息格式化为贴近真实 QQ 屏幕阅读感的原文行（不暴露内部 ID，使用全局唯一固定称呼，并对开发者自动加注身份）。"""
     current = now if now is not None else time.time()
     lines: list[str] = []
     for m in messages:
         if m.is_self:
             speaker = "你"
+        elif profiles is not None:
+            speaker = profiles.format_speaker_label(m.sender_id, m.sender_name)
         elif bot_cfg is not None:
             speaker = bot_cfg.format_sender_label(m.sender_id, m.sender_name)
         else:
@@ -95,7 +98,7 @@ def register_chat_tools(
         if cached:
             return cached
 
-        raw_transcript = _format_messages_verbatim(msgs, bot_cfg=cfg.bot)
+        raw_transcript = _format_messages_verbatim(msgs, bot_cfg=cfg.bot, profiles=profiles)
         skim_system = (
             prompts.render("skim_subagent", {"bot_name": cfg.bot.name})
             if prompts is not None
@@ -176,7 +179,7 @@ def register_chat_tools(
                 f"\n(上面还有约 {earlier_unread_cnt} 条更早的未读消息未展开。"
                 "若好奇前情，可用 scroll_up 往上翻一屏，或用 skim_chat 扫一眼大概印象)"
             )
-        body = _format_messages_verbatim(latest_msgs, bot_cfg=cfg.bot)
+        body = _format_messages_verbatim(latest_msgs, bot_cfg=cfg.bot, profiles=profiles)
         briefs = ""
         if profiles is not None:
             speaker_ids = [m.sender_id for m in reversed(latest_msgs) if not m.is_self]
@@ -231,7 +234,7 @@ def register_chat_tools(
         # 近景层：返回清晰原文，向上推进视口指针
         vp.top_seq = older[0].seq
         ctx.record_observed(chat_id, vp.chat_type, older[0].seq, older[-1].seq, mode="verbatim")
-        return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, now=now)}"
+        return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, profiles=profiles, now=now)}"
 
     # ------------------------------------------------------------------
     # Tool 3: skim_chat —— Skim Subagent 模糊速览（积压未读 或 相对时间锚点）
@@ -304,7 +307,7 @@ def register_chat_tools(
         hits = db.search_recent_messages(chat_id, keyword, min_seq=min_seq, min_ts=min_ts, limit=8)
         if not hits:
             return f"最近这阵子的聊天里没翻到关于 '{keyword}' 的消息，更早的也翻不到了。"
-        return f"在最近聊天里扫到几条带 '{keyword}' 的片段：\n{_format_messages_verbatim(hits, bot_cfg=cfg.bot, now=now)}"
+        return f"在最近聊天里扫到几条带 '{keyword}' 的片段：\n{_format_messages_verbatim(hits, bot_cfg=cfg.bot, profiles=profiles, now=now)}"
 
     # ------------------------------------------------------------------
     # Tool 5: send_message —— 发消息动作（内含发信上限与过时检测护栏）
@@ -347,7 +350,7 @@ def register_chat_tools(
                 return (
                     f"刚刚想发消息前，群里又突然刷了 {new_cnt} 条新消息，话题可能变了。"
                     f"先看看最新几句再决定要不要发（若确定仍要发可带 force=true）：\n"
-                    f"{_format_messages_verbatim(latest_fresh, bot_cfg=cfg.bot)}"
+                    f"{_format_messages_verbatim(latest_fresh, bot_cfg=cfg.bot, profiles=profiles)}"
                 )
 
         # 连发多条短句时模拟真人打字停顿
@@ -425,12 +428,22 @@ def register_chat_tools(
         target_msg = recent[-1]
         if target_name:
             for m in reversed(recent):
-                if target_name in m.sender_name:
+                canonical = (
+                    profiles.get_canonical_name(m.sender_id, m.sender_name)
+                    if profiles is not None
+                    else m.sender_name
+                )
+                if target_name in m.sender_name or target_name in canonical:
                     target_msg = m
                     break
         ok = await transport.send_poke(chat_id, target_msg.sender_id)
+        target_label = (
+            profiles.get_canonical_name(target_msg.sender_id, target_msg.sender_name)
+            if profiles is not None
+            else target_msg.sender_name
+        )
         return (
-            f"已经轻轻戳了一下 {target_msg.sender_name}。"
+            f"已经轻轻戳了一下 {target_label}。"
             if ok
             else "戳一戳没成功，可能当前环境不支持。"
         )
@@ -463,7 +476,7 @@ def register_chat_tools(
             if vp is not None:
                 vp.bottom_seq = max(vp.bottom_seq, new_bottom)
             ctx.record_observed(chat_id, chat_type, already_new[0].seq, new_bottom, mode="verbatim")
-            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot)}"
+            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot, profiles=profiles)}"
 
         # 挂起等待新消息或高优先级旁路打断
         outcome = await bus.wait_for_chat_or_interrupt(chat_id, timeout=wait_sec)
@@ -494,7 +507,7 @@ def register_chat_tools(
         ctx.record_observed(chat_id, chat_type, fresh[0].seq, new_bottom, mode="verbatim")
         ctx.focus_chat_id = chat_id
         ctx.focus_chat_type = chat_type
-        return f"【{chat_name}】收到 {len(fresh)} 条新消息：\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot)}"
+        return f"【{chat_name}】收到 {len(fresh)} 条新消息：\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot, profiles=profiles)}"
 
     # ------------------------------------------------------------------
     # Tool 8: close_session —— 主动退出本次清醒周期并留下交接备忘

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 from ..store.models import Message
 from .base import BaseTransport
@@ -37,6 +38,7 @@ class MockTransport(BaseTransport):
         content: str,
         is_at_bot: bool = False,
         created_at: float | None = None,
+        raw: dict[str, Any] | None = None,
     ) -> Message:
         """向运行时模拟注入一条外部消息（群聊或私聊）。"""
         chat_type = "group" if chat_id.startswith("group:") else "private"
@@ -50,6 +52,7 @@ class MockTransport(BaseTransport):
             is_self=False,
             is_at_bot=is_at_bot,
             created_at=created_at if created_at is not None else time.time(),
+            raw=dict(raw) if raw else {},
         )
         await self._dispatch_incoming(msg, chat_name)
         return msg

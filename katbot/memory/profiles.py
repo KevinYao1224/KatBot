@@ -1,7 +1,10 @@
 """群成员个人印象档案管理器 + 个体 @ 概率忽略与负反馈稳态门控（UserProfileManager）。
 
 核心机制：
-1. **按 user_id 持久化人物档案**：记录最新昵称、历史改名/别名、1-2 句口语印象、熟络度与好感系数 `affinity ∈ [-1, 1]`；
+1. **按 user_id 持久化人物档案 + 首次见面硬编码唯一命名**：
+   - 首次见到某个 QQ 号时，由程序 0-Token 硬编码分配全局唯一的固定称呼 `canonical_name`（优先取群名片/QQ昵称，撞名则依次尝试备用昵称或自动加 `#2/#3` 区分）；
+   - 后续即使对方频繁改群名片或与他人撞名，聊天流中仍始终以 `canonical_name` 稳定识别（并附注当前变动名片）；
+   - 仅在模型加载 `person_naming` Skill 解锁隐藏工具 `rename_person` 后，才可修改为新的全局唯一称呼/外号；
 2. **硬性概率忽略普通群友 @ + 单用户负反馈稳态**：
    - 开发者（`admin_ids` / `admin_labels`）与特殊私聊用户（`special_private_ids`）永远豁免（忽略概率 `p = 0`）；
    - 普通群友接受概率：
@@ -62,43 +65,172 @@ class UserProfileManager:
         uid = str(user_id or "")
         return self._bot_cfg.is_admin(uid) or (uid in self._bot_cfg.special_private_ids)
 
-    def _get_or_create(self, user_id: str, nickname: str = "") -> UserProfile:
+    def _get_or_create(
+        self,
+        user_id: str,
+        nickname: str = "",
+        *,
+        extra_candidates: list[str] | None = None,
+        allocate_name: bool = False,
+    ) -> UserProfile:
         uid = str(user_id)
         prof = self._db.get_user_profile(uid)
         if prof is not None:
+            if allocate_name and not prof.canonical_name:
+                candidates = [*(extra_candidates or []), nickname, prof.last_nickname, *prof.aliases]
+                prof.canonical_name = self._db.allocate_unique_canonical_name(
+                    candidates, uid, exclude_user_id=uid
+                )
             return prof
         fam = "开发者" if self._bot_cfg.is_admin(uid) else "陌生"
+        canonical = ""
+        if allocate_name:
+            candidates = [*(extra_candidates or []), nickname]
+            canonical = self._db.allocate_unique_canonical_name(
+                candidates, uid, exclude_user_id=uid
+            )
+        aliases: list[str] = []
+        for cand in [canonical, nickname, *(extra_candidates or [])]:
+            c = str(cand or "").strip()
+            if c and c not in aliases:
+                aliases.append(c)
         return UserProfile(
             user_id=uid,
-            last_nickname=nickname or uid,
-            aliases=[nickname] if nickname else [],
+            canonical_name=canonical,
+            last_nickname=nickname or canonical or uid,
+            aliases=aliases[-12:],
             familiarity=fam,
             affinity=0.0,
             updated_at=time.time(),
         )
 
-    def observe_sender(self, user_id: str, nickname: str, *, is_admin: bool = False) -> UserProfile | None:
-        """收到消息时 0-Token 轻量刷新发言人最新昵称与历史别名（群友改名也能认出）。"""
+    def observe_sender(
+        self,
+        user_id: str,
+        nickname: str,
+        *,
+        card: str = "",
+        raw_nickname: str = "",
+        is_admin: bool = False,
+    ) -> UserProfile | None:
+        """收到消息时 0-Token 轻量建档/刷新：首次见到某 QQ 号硬编码分配唯一固定称呼，后续仅同步最新名片与别名。"""
         uid = str(user_id or "")
         if not uid or uid in ("system", self._bot_cfg.self_id):
             return None
         nick = (nickname or "").strip()
-        prof = self._get_or_create(uid, nick)
-        changed = False
-        if nick and nick != prof.last_nickname:
-            prof.last_nickname = nick
+        card_clean = (card or "").strip()
+        raw_nick_clean = (raw_nickname or "").strip()
+
+        existing = self._db.get_user_profile(uid)
+        # 首次见到该 QQ 号时的候选名优先级：群名片 -> 展示名 -> QQ 昵称
+        candidates = [c for c in (card_clean, nick, raw_nick_clean) if c]
+        prof = self._get_or_create(
+            uid,
+            nick or card_clean or raw_nick_clean,
+            extra_candidates=candidates,
+            allocate_name=True,
+        )
+
+        changed = existing is None or not existing.canonical_name
+        latest_display = nick or card_clean or raw_nick_clean
+        if latest_display and latest_display != prof.last_nickname:
+            prof.last_nickname = latest_display
             changed = True
-        if nick and nick not in prof.aliases:
-            prof.aliases.append(nick)
-            prof.aliases = prof.aliases[-12:]
-            changed = True
+        for name_cand in (prof.canonical_name, card_clean, nick, raw_nick_clean):
+            if name_cand and name_cand not in prof.aliases:
+                prof.aliases.append(name_cand)
+                prof.aliases = prof.aliases[-12:]
+                changed = True
         if is_admin and prof.familiarity != "开发者":
             prof.familiarity = "开发者"
             changed = True
-        if changed or self._db.get_user_profile(uid) is None:
+        if changed:
             prof.updated_at = time.time()
             self._db.upsert_user_profile(prof)
         return prof
+
+    def get_canonical_name(self, user_id: str, fallback_name: str = "") -> str:
+        """获取某 QQ 号的全局唯一固定称呼；若尚未建档则立即按硬编码规则分配并落盘。"""
+        uid = str(user_id or "")
+        if not uid or uid in ("system", self._bot_cfg.self_id):
+            return fallback_name or uid
+        prof = self._db.get_user_profile(uid)
+        if prof is not None and prof.canonical_name:
+            return prof.canonical_name
+        created = self.observe_sender(uid, fallback_name, is_admin=self._bot_cfg.is_admin(uid))
+        if created is not None and created.canonical_name:
+            return created.canonical_name
+        return fallback_name or uid
+
+    def format_speaker_label(
+        self,
+        user_id: str,
+        current_name: str = "",
+        *,
+        show_current_alias: bool = True,
+    ) -> str:
+        """格式化消息发送者展示名：始终以全局唯一固定称呼为主标识，若近期改名则附注现名。"""
+        uid = str(user_id or "")
+        cur = (current_name or "").strip()
+        if not uid or uid == "system":
+            return cur or "系统动态"
+        canonical = self.get_canonical_name(uid, cur)
+        if self._bot_cfg.is_admin(uid):
+            labeled = self._bot_cfg.format_sender_label(uid, canonical)
+            if (
+                show_current_alias
+                and cur
+                and cur.casefold() != canonical.casefold()
+                and cur.casefold() not in labeled.casefold()
+            ):
+                return f"{labeled}（现名：{cur}）"
+            return labeled
+        if show_current_alias and cur and cur.casefold() != canonical.casefold():
+            return f"{canonical}（现名：{cur}）"
+        return canonical
+
+    def rename_person(
+        self,
+        name_or_id: str,
+        new_name: str,
+    ) -> tuple[bool, str, UserProfile | None]:
+        """修改某位群友的全局唯一固定称呼（仅通过按需 Skill 工具调用，强校验全局唯一）。"""
+        ref = str(name_or_id or "").strip()
+        if not ref:
+            return False, "请指明要改称呼的群友（传当前固定称呼、群名片或 QQ 号）。", None
+        prof = self._db.find_user_profile(ref)
+        if prof is None:
+            return False, f"没找到名为 '{ref}' 的群友档案，无法修改称呼。", None
+
+        cleaned = KatBotDB.sanitize_canonical_name(new_name)
+        if not cleaned:
+            return False, "新的称呼不能为空，也不能只包含非法控制字符。", None
+
+        if self._db.is_canonical_name_taken(cleaned, exclude_user_id=prof.user_id):
+            return (
+                False,
+                f"称呼「{cleaned}」已经被另一位群友占用了，请换一个更能区分开的名字或外号。",
+                None,
+            )
+
+        old_name = prof.canonical_name or prof.last_nickname or prof.user_id
+        if prof.canonical_name == cleaned:
+            return True, f"这位群友的固定称呼本来就是「{cleaned}」，无需修改。", prof
+
+        if old_name and old_name not in prof.aliases:
+            prof.aliases.append(old_name)
+        if cleaned not in prof.aliases:
+            prof.aliases.append(cleaned)
+        prof.aliases = prof.aliases[-12:]
+        prof.canonical_name = cleaned
+        prof.updated_at = time.time()
+        self._db.upsert_user_profile(prof)
+        return (
+            True,
+            f"已将该群友的固定称呼从「{old_name}」改为「{cleaned}」"
+            f"（原称呼已保留在曾用名中，后续聊天记录都会用「{cleaned}」标识此人；请自然聊天，不要向对方机械播报改名）。",
+            prof,
+        )
 
     def evaluate_at_gate(self, user_id: str, now: float | None = None) -> AtGateEvaluation:
         """计算某用户此刻 @Bot 的接受概率与忽略概率（不产生副作用）。"""
@@ -210,7 +342,7 @@ class UserProfileManager:
         if prof is None:
             # 仅当传入的是纯数字 QQ 号或显式 ID 时才允许新建，避免拼错名字建脏档案
             if ref.isdigit():
-                prof = self._get_or_create(ref, fallback_nickname or ref)
+                prof = self._get_or_create(ref, fallback_nickname or ref, allocate_name=True)
             else:
                 return None
 
@@ -246,7 +378,13 @@ class UserProfileManager:
                 aff_tag = f"/好感{prof.affinity:+.2f}"
             short_imp = (prof.impression[:32] + "…") if len(prof.impression) > 32 else prof.impression
             desc = short_imp or "暂无详细印象"
-            lines.append(f"- {prof.last_nickname}（{prof.familiarity}{aff_tag}）：{desc}")
+            canonical = prof.canonical_name or prof.last_nickname or uid
+            cur_tag = (
+                f" / 现名:{prof.last_nickname}"
+                if prof.last_nickname and prof.last_nickname.casefold() != canonical.casefold()
+                else ""
+            )
+            lines.append(f"- {canonical}（{prof.familiarity}{cur_tag}{aff_tag}）：{desc}")
             if len(lines) >= self._cfg.open_chat_brief_max_people:
                 break
         if not lines:
@@ -256,7 +394,8 @@ class UserProfileManager:
     def format_person_card(self, prof: UserProfile, now: float | None = None) -> str:
         """格式化单个群成员的完整个人档案卡（供 check_person 工具返回）。"""
         ev = self.evaluate_at_gate(prof.user_id, now)
-        aliases_str = "、".join(prof.aliases) if prof.aliases else prof.last_nickname
+        canonical = prof.canonical_name or prof.last_nickname or prof.user_id
+        aliases_str = "、".join(prof.aliases) if prof.aliases else canonical
         if ev.exempt:
             at_line = "@响应策略：特别对象/开发者，必然回应（忽略概率 0%）"
         else:
@@ -264,8 +403,11 @@ class UserProfileManager:
                 f"好感修正：{prof.affinity:+.2f} | 当前 @ 响应概率约 {ev.accept_prob:.0%}（忽略概率 {ev.ignore_prob:.0%}）\n"
                 f"近期互动：近15分钟 @ 了 {ev.attempts_15m} 次，近1小时成功 @ 醒 {ev.success_60m} 次（稳态目标约 {ev.target_per_hour:.1f} 次/h），正常发言 {ev.normal_msgs_60m} 条"
             )
+        cur_nick = prof.last_nickname or canonical
         return (
-            f"【人物印象档案：{prof.last_nickname}】\n"
+            f"【人物印象档案：{canonical}】\n"
+            f"固定称呼（唯一识别名）：{canonical}\n"
+            f"当前群名片/昵称：{cur_nick}\n"
             f"曾用昵称/外号：{aliases_str}\n"
             f"熟络度：{prof.familiarity}\n"
             f"个人印象：{prof.impression or '(暂时没什么特别印象)'}\n"

@@ -1106,7 +1106,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
             self.assertIn("【眼熟的发言人】", tool_outputs[0])
             self.assertIn("段子手", tool_outputs[0])
-            self.assertIn("已更新对 刷屏哥 的印象", tool_outputs[1])
+            self.assertIn("已更新对 原名小张（现名：刷屏哥） 的印象", tool_outputs[1])
             self.assertIn("原名小张", tool_outputs[2])
             self.assertIn("老爱无聊刷@没啥干货", tool_outputs[2])
 
@@ -1154,10 +1154,191 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         try:
             restored = db_verify.get_user_profile("20001")
             self.assertIsNotNone(restored)
+            self.assertEqual(restored.canonical_name, "原名小张")
             self.assertIn("老爱无聊刷@没啥干货", restored.impression)
             self.assertAlmostEqual(restored.affinity, -0.30, places=3)
         finally:
             db_verify.close()
+
+    async def test_first_sight_unique_naming_and_hidden_rename_skill(self) -> None:
+        """验证：首次见到 QQ 号硬编码分配全局唯一称呼（含撞名回退与改名稳定识别）、隐藏工具 rename_person 需加载 person_naming Skill 才解锁、以及旧库迁移回填。"""
+        import sqlite3
+        from katbot.store.db import KatBotDB
+
+        # 1. 验证旧版数据库（无 canonical_name 列且存在重名 last_nickname）向前迁移自动回填唯一称呼
+        legacy_db_path = self._tmp_dir / "legacy_profiles.db"
+        raw_conn = sqlite3.connect(str(legacy_db_path))
+        raw_conn.executescript(
+            """
+            CREATE TABLE chats (chat_id TEXT PRIMARY KEY, chat_type TEXT NOT NULL, name TEXT NOT NULL, last_active_at REAL NOT NULL);
+            CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL, keywords TEXT NOT NULL, search_tokens TEXT NOT NULL, importance REAL NOT NULL, confidence REAL NOT NULL, access_count INTEGER NOT NULL, created_at REAL NOT NULL, last_accessed_at REAL NOT NULL, expires_at REAL, status TEXT NOT NULL);
+            CREATE TABLE user_profiles (
+                user_id TEXT PRIMARY KEY,
+                last_nickname TEXT NOT NULL DEFAULT '',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                impression TEXT NOT NULL DEFAULT '',
+                familiarity TEXT NOT NULL DEFAULT '陌生',
+                affinity REAL NOT NULL DEFAULT 0.0,
+                at_attempt_ts_json TEXT NOT NULL DEFAULT '[]',
+                at_success_ts_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL
+            );
+            INSERT INTO user_profiles(user_id, last_nickname, aliases_json, updated_at) VALUES ('50001', '撞名哥', '["撞名哥"]', 100.0);
+            INSERT INTO user_profiles(user_id, last_nickname, aliases_json, updated_at) VALUES ('50002', '撞名哥', '["撞名哥"]', 200.0);
+            """
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        migrated = KatBotDB(legacy_db_path)
+        try:
+            p_old1 = migrated.get_user_profile("50001")
+            p_old2 = migrated.get_user_profile("50002")
+            self.assertEqual(p_old1.canonical_name, "撞名哥")
+            self.assertEqual(p_old2.canonical_name, "撞名哥#2")
+        finally:
+            migrated.close()
+
+        # 2. 验证运行时入站硬编码首次起名（0 LLM 调用）+ 隐藏 rename_person 工具的两级可见性
+        llm = MockLLMClient(
+            scripted_responses=[
+                # Session 1:
+                # 1) 打开群聊，看到已硬编码区分开的唯一称呼
+                LLMResponse(tool_calls=[ToolCall("n1", "open_chat", {"chat_id": "group:9300"})]),
+                # 2) 未加载 person_naming Skill 前直接调用隐藏工具 rename_person -> 被拦截
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "n2",
+                            "rename_person",
+                            {"name_or_id": "小明#2", "new_name": "熬夜小明"},
+                        )
+                    ]
+                ),
+                # 3) 加载 person_naming Skill -> 动态解锁 rename_person
+                LLMResponse(
+                    tool_calls=[ToolCall("n3", "load_skill", {"skill_name": "person_naming"})]
+                ),
+                # 4) 尝试改成已占用的 "小明" -> 被唯一性校验拒绝
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("n4", "rename_person", {"name_or_id": "小明#2", "new_name": "小明"})
+                    ]
+                ),
+                # 5) 改成新的唯一外号 "熬夜小明" -> 成功
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "n5",
+                            "rename_person",
+                            {"name_or_id": "小明#2", "new_name": "熬夜小明"},
+                        )
+                    ]
+                ),
+                # 6) 再次 open_chat，确认消息行已改用新称呼 "熬夜小明"
+                LLMResponse(tool_calls=[ToolCall("n6", "open_chat", {"chat_id": "group:9300"})]),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("n7", "close_session", {"short_term_memo": "把撞名的小明#2改名叫熬夜小明了"})
+                    ]
+                ),
+                # Session 2: 验证 rename_person 在新 Session 中重新隐藏
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("n8", "close_session", {"short_term_memo": "下一次醒来检查工具可见性"})
+                    ]
+                ),
+            ]
+        )
+        app, transport = self._build_app(llm)
+        try:
+            # 3 个不同 QQ 号都用 "小明" 当群名片：全部在入站阶段 0-Token 硬编码起唯一名
+            await transport.inject_message(
+                chat_id="group:9300",
+                chat_name="同名测试群",
+                sender_id="30001",
+                sender_name="小明",
+                content="我是第一个小明",
+                raw={"sender": {"card": "小明", "nickname": "MingA"}},
+            )
+            await transport.inject_message(
+                chat_id="group:9300",
+                chat_name="同名测试群",
+                sender_id="30002",
+                sender_name="小明",
+                content="我群名片也叫小明但QQ昵称叫大强",
+                raw={"sender": {"card": "小明", "nickname": "大强"}},
+            )
+            await transport.inject_message(
+                chat_id="group:9300",
+                chat_name="同名测试群",
+                sender_id="30003",
+                sender_name="小明",
+                content="我群名片和QQ昵称全叫小明",
+                raw={"sender": {"card": "小明", "nickname": "小明"}},
+            )
+            # 30001 改了群名片，但唯一固定称呼应保持 "小明" 不漂移
+            await transport.inject_message(
+                chat_id="group:9300",
+                chat_name="同名测试群",
+                sender_id="30001",
+                sender_name="绝世高手",
+                content="我刚改了群名片",
+                raw={"sender": {"card": "绝世高手", "nickname": "MingA"}},
+            )
+
+            # 此时还没启动过任何 Session（0 次 LLM 调用），3 人的唯一固定称呼已全部落盘
+            self.assertEqual(len(llm.call_history), 0)
+            p1 = app.db.get_user_profile("30001")
+            p2 = app.db.get_user_profile("30002")
+            p3 = app.db.get_user_profile("30003")
+            self.assertEqual(p1.canonical_name, "小明")
+            self.assertEqual(p1.last_nickname, "绝世高手")
+            self.assertEqual(p2.canonical_name, "大强")
+            self.assertEqual(p3.canonical_name, "小明#2")
+
+            await app.trigger_manual_wake()
+
+            # 检查 Session 1 每一步暴露的工具列表：load_skill 前不可见，load_skill 后可见
+            s1_calls = [c for c in llm.call_history if c["role"] == "main"]
+            tool_names = lambda call: [t["function"]["name"] for t in (call["tools"] or [])]
+            self.assertNotIn("rename_person", tool_names(s1_calls[0]))
+            self.assertNotIn("rename_person", tool_names(s1_calls[1]))
+            self.assertNotIn("rename_person", tool_names(s1_calls[2]))
+            self.assertIn("rename_person", tool_names(s1_calls[3]))
+            self.assertIn("rename_person", tool_names(s1_calls[4]))
+
+            # Wake 目录里应列出 person_naming Skill
+            wake_msg = s1_calls[0]["messages"][1]["content"]
+            self.assertIn("person_naming", wake_msg)
+
+            tool_outputs = [m["content"] for m in s1_calls[-1]["messages"] if m["role"] == "tool"]
+            # open_chat(第1次) 能清晰区分三人，并标出改名后的现名
+            self.assertIn("小明: 我是第一个小明", tool_outputs[0])
+            self.assertIn("大强（现名：小明）: 我群名片也叫小明但QQ昵称叫大强", tool_outputs[0])
+            self.assertIn("小明#2（现名：小明）: 我群名片和QQ昵称全叫小明", tool_outputs[0])
+            self.assertIn("小明（现名：绝世高手）: 我刚改了群名片", tool_outputs[0])
+            # 未加载 skill 直接调 rename_person 被拦
+            self.assertIn("尚未启用", tool_outputs[1])
+            # load_skill 解锁成功
+            self.assertIn("rename_person", tool_outputs[2])
+            # 改成已被占用的 "小明" 被拒绝
+            self.assertIn("已经被另一位群友占用", tool_outputs[3])
+            # 改成 "熬夜小明" 成功
+            self.assertIn("改为「熬夜小明」", tool_outputs[4])
+            # 再次 open_chat 立刻生效，且原名小明#2已留在 aliases
+            self.assertIn("熬夜小明（现名：小明）: 我群名片和QQ昵称全叫小明", tool_outputs[5])
+
+            p3_after = app.db.get_user_profile("30003")
+            self.assertEqual(p3_after.canonical_name, "熬夜小明")
+            self.assertIn("小明#2", p3_after.aliases)
+
+            # Session 2 醒来后，rename_person 自动重新隐藏
+            await app.trigger_manual_wake()
+            s2_call = [c for c in llm.call_history if c["role"] == "main"][-1]
+            self.assertNotIn("rename_person", tool_names(s2_call))
+        finally:
+            await app.stop()
 
 
 if __name__ == "__main__":

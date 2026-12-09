@@ -101,8 +101,14 @@ def export_memory_data(
             lines.append(f"## 四、群成员印象档案（共 {len(profiles)} 人）")
             if profiles:
                 for pr in profiles:
+                    cname = pr.canonical_name or pr.last_nickname or pr.user_id
+                    nick_note = (
+                        f" / 现名:`{pr.last_nickname}`"
+                        if pr.last_nickname and pr.last_nickname != cname
+                        else ""
+                    )
                     lines.append(
-                        f"- `{pr.last_nickname}` (QQ:{pr.user_id}) [{pr.familiarity} | 好感 {pr.affinity:+.2f}] "
+                        f"- `{cname}`{nick_note} (QQ:{pr.user_id}) [{pr.familiarity} | 好感 {pr.affinity:+.2f}] "
                         f"{pr.impression or '(暂无印象)'}"
                     )
             else:
@@ -134,6 +140,7 @@ def export_memory_data(
                 "user_profiles": [
                     {
                         "user_id": pr.user_id,
+                        "canonical_name": pr.canonical_name,
                         "last_nickname": pr.last_nickname,
                         "aliases": pr.aliases,
                         "impression": pr.impression,
@@ -252,11 +259,20 @@ async def import_memory_data(
             uid = str(pr.get("user_id") or "").strip()
             if not uid:
                 continue
+            raw_canonical = str(pr.get("canonical_name") or "").strip()
+            last_nick = str(pr.get("last_nickname") or uid)
+            aliases = list(pr.get("aliases") or [])
+            canonical = db.allocate_unique_canonical_name(
+                [raw_canonical, last_nick, *aliases],
+                uid,
+                exclude_user_id=uid,
+            )
             db.upsert_user_profile(
                 UserProfile(
                     user_id=uid,
-                    last_nickname=str(pr.get("last_nickname") or uid),
-                    aliases=list(pr.get("aliases") or []),
+                    canonical_name=canonical,
+                    last_nickname=last_nick,
+                    aliases=aliases,
                     impression=str(pr.get("impression") or ""),
                     familiarity=str(pr.get("familiarity") or "陌生"),
                     affinity=float(pr.get("affinity", 0.0)),
@@ -384,8 +400,14 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
             for pr in profs:
                 ev = pm.evaluate_at_gate(pr.user_id)
                 prob_str = "100%(豁免)" if ev.exempt else f"{ev.accept_prob:.0%}"
+                cname = pr.canonical_name or pr.last_nickname or pr.user_id
+                nick_part = (
+                    f" / 现名:{pr.last_nickname}"
+                    if pr.last_nickname and pr.last_nickname != cname
+                    else ""
+                )
                 print(
-                    f"{pr.last_nickname} (QQ:{pr.user_id}) [{pr.familiarity} | 好感={pr.affinity:+.2f} | "
+                    f"{cname}{nick_part} (QQ:{pr.user_id}) [{pr.familiarity} | 好感={pr.affinity:+.2f} | "
                     f"@响应率={prob_str} | 1h成功@={ev.success_60m}] {pr.impression or '(暂无印象)'}"
                 )
             return 0

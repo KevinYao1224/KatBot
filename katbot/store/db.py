@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS runtime_state (
 
 CREATE TABLE IF NOT EXISTS user_profiles (
     user_id TEXT PRIMARY KEY,
+    canonical_name TEXT NOT NULL DEFAULT '',
     last_nickname TEXT NOT NULL DEFAULT '',
     aliases_json TEXT NOT NULL DEFAULT '[]',
     impression TEXT NOT NULL DEFAULT '',
@@ -196,6 +197,98 @@ class KatBotDB:
         }
         if "status" not in chat_cols:
             self._conn.execute("ALTER TABLE chats ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+
+        prof_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(user_profiles)").fetchall()
+        }
+        if "canonical_name" not in prof_cols:
+            self._conn.execute(
+                "ALTER TABLE user_profiles ADD COLUMN canonical_name TEXT NOT NULL DEFAULT ''"
+            )
+
+        # 为历史尚未分配 canonical_name 的已有档案回填全局唯一称呼
+        self._backfill_canonical_names()
+        self._conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_canonical_name
+            ON user_profiles(canonical_name COLLATE NOCASE)
+            WHERE canonical_name != ''
+            """
+        )
+
+    def _backfill_canonical_names(self) -> None:
+        """为旧库中 canonical_name 为空的档案确定性回填唯一称呼，保证唯一索引安全创建。"""
+        missing = self._conn.execute(
+            """
+            SELECT user_id, last_nickname, aliases_json
+            FROM user_profiles
+            WHERE canonical_name = ''
+            ORDER BY updated_at ASC, user_id ASC
+            """
+        ).fetchall()
+        if not missing:
+            return
+        taken = {
+            str(r["canonical_name"]).casefold()
+            for r in self._conn.execute(
+                "SELECT canonical_name FROM user_profiles WHERE canonical_name != ''"
+            ).fetchall()
+        }
+        for row in missing:
+            uid = str(row["user_id"])
+            raw_candidates: list[str] = []
+            if row["last_nickname"]:
+                raw_candidates.append(str(row["last_nickname"]))
+            try:
+                for al in json.loads(row["aliases_json"] or "[]"):
+                    if al:
+                        raw_candidates.append(str(al))
+            except Exception:
+                pass
+            chosen = self._pick_unique_from_taken(raw_candidates, uid, taken)
+            taken.add(chosen.casefold())
+            self._conn.execute(
+                "UPDATE user_profiles SET canonical_name = ? WHERE user_id = ?",
+                (chosen, uid),
+            )
+
+    @staticmethod
+    def sanitize_canonical_name(raw: str, max_len: int = 20) -> str:
+        """清洗候选称呼：去掉换行/方括号等破坏消息格式的控制字符并限长。"""
+        cleaned = re.sub(r"[\r\n\t\[\]]+", " ", str(raw or ""))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].strip()
+        return cleaned
+
+    @classmethod
+    def _pick_unique_from_taken(
+        cls, candidates: list[str], user_id: str, taken_lower: set[str]
+    ) -> str:
+        cleaned_list: list[str] = []
+        seen_c: set[str] = set()
+        for raw in candidates:
+            c = cls.sanitize_canonical_name(raw)
+            if c and c.casefold() not in seen_c:
+                cleaned_list.append(c)
+                seen_c.add(c.casefold())
+
+        for c in cleaned_list:
+            if c.casefold() not in taken_lower:
+                return c
+
+        base = cleaned_list[0] if cleaned_list else (f"群友{user_id[-4:]}" if len(user_id) >= 4 else f"群友{user_id}")
+        if base.casefold() not in taken_lower:
+            return base
+        idx = 2
+        while True:
+            suffix = f"#{idx}"
+            stem = base[: max(1, 20 - len(suffix))].rstrip()
+            proposal = f"{stem}{suffix}"
+            if proposal.casefold() not in taken_lower:
+                return proposal
+            idx += 1
 
     def close(self) -> None:
         self._conn.close()
@@ -992,6 +1085,7 @@ class KatBotDB:
     def _row_to_profile(self, row: sqlite3.Row) -> UserProfile:
         return UserProfile(
             user_id=str(row["user_id"]),
+            canonical_name=str(row["canonical_name"] or ""),
             last_nickname=str(row["last_nickname"] or ""),
             aliases=list(json.loads(row["aliases_json"] or "[]")),
             impression=str(row["impression"] or ""),
@@ -1009,14 +1103,67 @@ class KatBotDB:
         ).fetchone()
         return self._row_to_profile(row) if row else None
 
+    def get_user_by_canonical_name(self, canonical_name: str) -> UserProfile | None:
+        """按全局唯一固定称呼（忽略大小写）精确查找群成员档案。"""
+        q = canonical_name.strip()
+        if not q:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM user_profiles WHERE canonical_name = ? COLLATE NOCASE LIMIT 1",
+            (q,),
+        ).fetchone()
+        return self._row_to_profile(row) if row else None
+
+    def is_canonical_name_taken(
+        self, canonical_name: str, *, exclude_user_id: str | None = None
+    ) -> bool:
+        """检查某个固定称呼是否已被其他 QQ 用户占用（忽略大小写）。"""
+        q = canonical_name.strip()
+        if not q:
+            return True
+        if exclude_user_id is not None:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM user_profiles
+                WHERE canonical_name = ? COLLATE NOCASE AND user_id != ?
+                LIMIT 1
+                """,
+                (q, str(exclude_user_id)),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM user_profiles WHERE canonical_name = ? COLLATE NOCASE LIMIT 1",
+                (q,),
+            ).fetchone()
+        return row is not None
+
+    def allocate_unique_canonical_name(
+        self,
+        candidates: list[str],
+        user_id: str,
+        *,
+        exclude_user_id: str | None = None,
+    ) -> str:
+        """确定性分配一个全局唯一的固定称呼：按候选顺序优先取原名，重名则自动加 #2/#3 区分。"""
+        rows = self._conn.execute(
+            "SELECT user_id, canonical_name FROM user_profiles WHERE canonical_name != ''"
+        ).fetchall()
+        taken = {
+            str(r["canonical_name"]).casefold()
+            for r in rows
+            if exclude_user_id is None or str(r["user_id"]) != str(exclude_user_id)
+        }
+        return self._pick_unique_from_taken(candidates, str(user_id), taken)
+
     def upsert_user_profile(self, profile: UserProfile) -> UserProfile:
         self._conn.execute(
             """
             INSERT INTO user_profiles(
-                user_id, last_nickname, aliases_json, impression, familiarity,
+                user_id, canonical_name, last_nickname, aliases_json, impression, familiarity,
                 affinity, at_attempt_ts_json, at_success_ts_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
+                canonical_name = excluded.canonical_name,
                 last_nickname = excluded.last_nickname,
                 aliases_json = excluded.aliases_json,
                 impression = excluded.impression,
@@ -1028,6 +1175,7 @@ class KatBotDB:
             """,
             (
                 profile.user_id,
+                profile.canonical_name,
                 profile.last_nickname,
                 json.dumps(profile.aliases[-12:], ensure_ascii=False),
                 profile.impression,
@@ -1042,20 +1190,33 @@ class KatBotDB:
         return profile
 
     def find_user_profile(self, name_or_id: str) -> UserProfile | None:
-        """支持通过精确 user_id、当前昵称或历史别名/外号查找人物档案。"""
+        """支持通过精确 user_id、精确唯一称呼、当前昵称或历史别名/外号查找人物档案。"""
         q = name_or_id.strip()
         if not q:
             return None
         direct = self.get_user_profile(q)
         if direct is not None:
             return direct
+        by_canonical = self.get_user_by_canonical_name(q)
+        if by_canonical is not None:
+            return by_canonical
         row = self._conn.execute(
             """
             SELECT * FROM user_profiles
-            WHERE last_nickname = ? OR last_nickname LIKE ? OR aliases_json LIKE ?
+            WHERE last_nickname = ? COLLATE NOCASE
             ORDER BY updated_at DESC LIMIT 1
             """,
-            (q, f"%{q}%", f"%{q}%"),
+            (q,),
+        ).fetchone()
+        if row is not None:
+            return self._row_to_profile(row)
+        row = self._conn.execute(
+            """
+            SELECT * FROM user_profiles
+            WHERE canonical_name LIKE ? OR last_nickname LIKE ? OR aliases_json LIKE ?
+            ORDER BY updated_at DESC LIMIT 1
+            """,
+            (f"%{q}%", f"%{q}%", f"%{q}%"),
         ).fetchone()
         return self._row_to_profile(row) if row else None
 

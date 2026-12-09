@@ -194,18 +194,27 @@ class KatBotApp:
             saved.chat_type == "private"
             and saved.sender_id in self.cfg.bot.special_private_ids
         )
-        # 0-Token 刷新发言人昵称与历史别名档案
-        self.profiles.observe_sender(saved.sender_id, saved.sender_name, is_admin=is_admin)
+        # 0-Token 首次见面硬编码唯一命名 + 刷新群名片/昵称别名（绝不放到对话 Session 中）
+        raw_sender = saved.raw.get("sender") if isinstance(saved.raw, dict) else None
+        raw_card = str(raw_sender.get("card") or "") if isinstance(raw_sender, dict) else ""
+        raw_nick = str(raw_sender.get("nickname") or "") if isinstance(raw_sender, dict) else ""
+        self.profiles.observe_sender(
+            saved.sender_id,
+            saved.sender_name,
+            card=raw_card,
+            raw_nickname=raw_nick,
+            is_admin=is_admin,
+        )
+        speaker_label = self.profiles.format_speaker_label(saved.sender_id, saved.sender_name)
 
         if is_admin:
-            admin_label = self.cfg.bot.format_sender_label(saved.sender_id, saved.sender_name)
             dm_hint = "（开发者私聊，请必然回应）" if saved.chat_type == "private" else ""
             self.scheduler.submit_signal(
                 WakeSignal(
                     reason=WakeReason.ADMIN_MESSAGE,
                     priority=80,
                     chat_id=saved.chat_id,
-                    summary=f"{admin_label} 在 {chat_name} 发来消息{dm_hint}",
+                    summary=f"{speaker_label} 在 {chat_name} 发来消息{dm_hint}",
                     interrupt_active=True,
                 )
             )
@@ -215,7 +224,7 @@ class KatBotApp:
                     reason=WakeReason.SPECIAL_PRIVATE,
                     priority=70,
                     chat_id=saved.chat_id,
-                    summary=f"{saved.sender_name} 发来私聊消息",
+                    summary=f"{speaker_label} 发来私聊消息",
                     interrupt_active=True,
                 )
             )
@@ -227,7 +236,7 @@ class KatBotApp:
             if not accepted:
                 logger.info(
                     "个体 @ 概率门控忽略普通群友 @: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f)",
-                    saved.sender_name,
+                    speaker_label,
                     saved.sender_id,
                     ev.accept_prob * 100,
                     ev.success_60m,
@@ -243,7 +252,7 @@ class KatBotApp:
                     priority=50,
                     chat_id=saved.chat_id,
                     summary=(
-                        f"{saved.sender_name} 在 {chat_name} @ 了你"
+                        f"{speaker_label} 在 {chat_name} @ 了你"
                         f"（此人近1小时已成功@你{ev.success_60m}次，好感{ev.affinity:+.2f}）"
                     ),
                     interrupt_active=True,

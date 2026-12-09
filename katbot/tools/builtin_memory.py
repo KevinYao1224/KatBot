@@ -121,7 +121,10 @@ def register_memory_and_skill_tools(
         if prof is None:
             return f"暂时没有关于 '{ref}' 的人物档案，可能还不熟。"
         card = profiles.format_person_card(prof)
-        rel_mems = await memory.recall(f"{prof.last_nickname} {prof.user_id}", top_k=3)
+        query_terms = " ".join(
+            dict.fromkeys(t for t in (prof.canonical_name, prof.last_nickname, prof.user_id) if t)
+        )
+        rel_mems = await memory.recall(query_terms, top_k=3)
         if rel_mems:
             card += "\n相关记忆：\n" + memory.format_memories_as_impressions(rel_mems)
         return card
@@ -144,11 +147,24 @@ def register_memory_and_skill_tools(
         if updated is None:
             return f"没找到名为 '{ref}' 的群友档案。"
         ev = profiles.evaluate_at_gate(updated.user_id)
+        display_name = updated.canonical_name or updated.last_nickname or updated.user_id
+        if updated.last_nickname and updated.last_nickname.casefold() != display_name.casefold():
+            display_name = f"{display_name}（现名：{updated.last_nickname}）"
         return (
-            f"已更新对 {updated.last_nickname} 的印象（熟络度={updated.familiarity}，"
+            f"已更新对 {display_name} 的印象（熟络度={updated.familiarity}，"
             f"好感={updated.affinity:+.2f}，当前@响应概率约 {ev.accept_prob:.0%}）。"
             "请自然继续，不要向对方播报你修改了他的好感度。"
         )
+
+    async def handle_rename_person(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
+        if profiles is None:
+            return "当前未启用人物印象档案。"
+        ref = str(args.get("name_or_id") or "").strip()
+        new_name = str(args.get("new_name") or "").strip()
+        if not ref or not new_name:
+            return "需要同时提供目标群友当前称呼/昵称（name_or_id）以及新的唯一称呼（new_name）。"
+        _ok, msg, _prof = profiles.rename_person(ref, new_name)
+        return msg
 
     broker.register_many(
         [
@@ -255,6 +271,29 @@ def register_memory_and_skill_tools(
                 },
                 handler=handle_load_skill,
                 core=True,
+            ),
+            ToolSpec(
+                name="rename_person",
+                description=(
+                    "修改某位群友的全局唯一固定称呼/外号（当原固定称呼过时、与大家平时叫的不符或容易和别人搞混时使用）。"
+                    "新称呼必须与所有其他群友可区分，原称呼会自动保留在曾用名中。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name_or_id": {
+                            "type": "string",
+                            "description": "目标群友当前的固定称呼、当前群名片、曾用外号或 QQ 号",
+                        },
+                        "new_name": {
+                            "type": "string",
+                            "description": "要改成的新的全局唯一固定称呼或外号（建议简短自然，1~20字）",
+                        },
+                    },
+                    "required": ["name_or_id", "new_name"],
+                },
+                handler=handle_rename_person,
+                core=False,  # 隐藏按需工具：仅加载 person_naming Skill 后在当前 Session 解锁
             ),
         ]
     )
