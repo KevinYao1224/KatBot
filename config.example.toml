@@ -1,0 +1,135 @@
+# KatBot 配置文件模板（复制为 config.toml 后修改）
+data_dir = "data"
+skills_dir = "skills"
+log_level = "INFO"
+
+[bot]
+name = "Kat"
+# 接入 LuckyLilliaBot 后会自动识别 self_id，也可手动填写机器人 QQ 号
+self_id = "0"
+# 管理员 QQ 号列表：管理员发消息会直接触发即时唤醒/旁路提醒
+admin_ids = []
+# 特别关注的私聊用户 QQ 号列表：发私聊时直接触发唤醒
+special_private_ids = []
+# 允许响应的群号白名单（留空表示不限制，实验阶段强烈建议先填 1 个测试群！）
+allowed_groups = []
+
+[prompts]
+# 分层可组合提示词根目录（下方各路径均相对于 base_dir，也支持绝对路径）
+# 任意 .md / .txt 文件内部均可使用 {other.md} 递归引用其他部件文件，实现多档案自由拼装且防误删
+base_dir = "prompts"
+# 热重载：true 表示每次 Session 醒来实时读取磁盘，改完提示词无需重启
+hot_reload = true
+# 主 System Prompt 顶层档案（可切换为 "profiles/kat_sleepy.md" 或自建档案）
+system = "profiles/kat_default.md"
+# 每次唤醒时的初始脑内观测包完整模板
+wake_observation = "runtime/wake_observation.md"
+# Skim Subagent 速览口语印象提示词
+skim_subagent = "subagents/skim_chat.md"
+# 后台异步记忆巩固提示词
+memory_consolidate = "subagents/memory_consolidate.md"
+# 达到预算 85% 时的温和收尾提醒
+soft_limit_hint = "runtime/soft_limit_hint.md"
+# 模型仅输出内心想法未调工具时的引导提示
+no_tool_reminder = "runtime/no_tool_reminder.md"
+
+[transport]
+# "onebot_ws" 对接 LuckyLilliaBot 反向 WS；"mock" 用于离线仿真
+mode = "onebot_ws"
+ws_host = "127.0.0.1"
+ws_port = 8090
+ws_path = "/onebot/v11/ws"
+# 可留空或通过环境变量 KATBOT_ONEBOT_TOKEN 注入，与 LLBot 反向 WS Token 保持一致
+access_token = ""
+# 连发多条短句之间的拟人打字停顿（秒）
+send_interval_min_sec = 0.8
+send_interval_max_sec = 2.2
+
+[llm]
+# "openai" 使用下方 OpenAI-Compatible 配置；"mock" 为离线模拟
+provider = "openai"
+# 独立的模型供应商与 API Key 文件（相对于本文件目录，已加入 .gitignore 防止密钥泄露）
+models_file = "models.toml"
+
+# ---------- 各逻辑角色按名引用 models.toml 中定义的 [sources.<name>] ----------
+[llm.main]
+# 主思考模型（支持 Tool Calling / CoT）
+source = "opencode_zen"
+model = "qwen3.8-flash"
+temperature = 0.75
+max_tokens = 1024
+
+[llm.skim]
+# 独立的 Skim Subagent 速览模型（未配置该段时自动复用 main）
+source = "opencode_zen"
+model = "deepseek-v4.1-flash"
+temperature = 0.4
+max_tokens = 320
+
+[llm.memory]
+# 后台异步长期记忆巩固模型（未配置该段时自动复用 main）
+source = "opencode_zen"
+model = "deepseek-v4.1-flash"
+temperature = 0.2
+max_tokens = 800
+
+[llm.embedding]
+# 可选远程 Embedding 模型（推荐硅基流动免费 BAAI/bge-m3；未启用或失败时自动静默降级为纯 FTS5）
+enabled = false
+source = "siliconflow"
+model = "BAAI/bge-m3"
+# dimensions = 1024  # 如 API 支持维度裁剪可按需取消注释
+
+[rhythm]
+# 活跃期每 5-10 秒做一次 0-Token 巡检
+active_tick_min_sec = 5.0
+active_tick_max_sec = 10.0
+# 休息期低频随机巡检（秒）
+rest_tick_min_sec = 120.0
+rest_tick_max_sec = 480.0
+# 深夜睡眠期极低频巡检（秒）
+sleep_tick_min_sec = 1200.0
+sleep_tick_max_sec = 3000.0
+# 活跃期超过该秒数无互动后自动滑回休息期
+active_idle_decay_sec = 180.0
+# 普通群消息静默防抖时间（避免群友连打字时半截插嘴）
+message_debounce_sec = 3.0
+sleep_start_hour = 1
+sleep_end_hour = 8
+rest_maintenance_interval_sec = 600.0
+
+[horizon]
+# 两次唤醒交接时自动附带的最后 5-10 句原文直接引用
+handoff_tail_count = 8
+# 点进未读很多的群聊时，默认只展示最底部最新几条原文
+open_chat_latest_count = 8
+# 相对向上翻一屏的条数
+scroll_page_size = 12
+# 近景高清原文边界
+near_max_messages = 60
+near_max_age_sec = 7200
+# 中景速览边界（超过该边界进入远景，直接返回“翻不到，也想不起来”）
+mid_max_messages = 400
+mid_max_age_sec = 259200
+
+[session]
+# 单次清醒周期最长时长（秒）与最大步数
+max_duration_sec = 600.0
+max_steps = 24
+# 达到预算 85% 时注入温和收尾提示，100% 时强制交接退出
+soft_limit_ratio = 0.85
+# 单次 Session 最多发言条数（防刷屏护栏）
+max_messages_sent = 12
+# listen_chat 连续对话默认/最大单次等待秒数与连发防抖
+default_listen_wait_sec = 25.0
+max_listen_wait_sec = 60.0
+listen_debounce_sec = 2.5
+# 思考期间群里突然新刷超过该条数时触发过时提醒
+stale_check_threshold = 12
+
+[memory]
+enable_background_consolidation = true
+serendipity_count = 1
+recall_default_top_k = 6
+default_half_life_days = 14.0
+archive_score_threshold = 0.12

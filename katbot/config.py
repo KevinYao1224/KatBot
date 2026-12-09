@@ -1,0 +1,356 @@
+"""KatBot 配置模型与 TOML 加载器（仅依赖 Python 标准库 tomllib）。"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(slots=True)
+class BotIdentityConfig:
+    """机器人自身身份与人设基调配置。"""
+
+    name: str = "Kat"
+    self_id: str = "0"  # QQ 号（接入 LLBot 后由握手事件自动补全，也可手动指定）
+    admin_ids: list[str] = field(default_factory=list)
+    special_private_ids: list[str] = field(default_factory=list)  # 触发即时唤醒的特殊私聊用户
+    allowed_groups: list[str] = field(default_factory=list)  # 空列表表示不限制群白名单
+    persona_prompt: str = (
+        "你是一个活跃在 QQ 群和私聊里的普通网友，网名 Kat。\n"
+        "说话自然、简短、口语化，像真人打字一样，绝不端着客服或 AI 助手架子。\n"
+        "你不是助理，也没有义务回答所有问题；没兴趣、插不上话或觉得该潜水时完全可以不发消息。"
+    )
+
+
+@dataclass(slots=True)
+class TransportConfig:
+    """底层通讯模块配置（OneBot v11 反向 WebSocket）。"""
+
+    mode: str = "onebot_ws"  # "onebot_ws" | "mock"
+    ws_host: str = "127.0.0.1"
+    ws_port: int = 8090
+    ws_path: str = "/onebot/v11/ws"
+    access_token: str = ""
+    send_interval_min_sec: float = 0.8  # 连发多条短句之间的最小拟人间隔
+    send_interval_max_sec: float = 2.2
+
+
+@dataclass(slots=True)
+class LLMSourceConfig:
+    """可复用的模型服务商 / 中转站连接源配置（供各角色按名称引用）。"""
+
+    api_base: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    api_key_env: str = ""  # 可选：指定从哪个环境变量读取 API Key（如 SILICONFLOW_API_KEY）
+    timeout_sec: float = 60.0
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class LLMRouteConfig:
+    """单个逻辑对话模型路由配置（OpenAI-Compatible）。"""
+
+    source: str = ""  # 推荐：引用 [llm.sources.<name>] 中的源名称
+    api_base: str = ""  # 也可直接填写以覆盖 source
+    api_key: str = ""
+    model: str = "gpt-4o-mini"
+    temperature: float = 0.7
+    max_tokens: int = 1024
+    timeout_sec: float | None = None
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class EmbeddingRouteConfig:
+    """可选的远程 Embedding API 路由配置（未启用或失败时自动降级为纯 FTS5）。"""
+
+    enabled: bool = False
+    source: str = ""  # 引用 [llm.sources.<name>]
+    api_base: str = ""
+    api_key: str = ""
+    model: str = ""
+    dimensions: int | None = None
+    timeout_sec: float | None = None
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class LLMConfig:
+    """多模型路由配置：支持从独立 models.toml 加载 Provider 源 + 按角色引用。"""
+
+    provider: str = "openai"  # "openai" | "mock"
+    models_file: str = "models.toml"  # 独立模型供应商与密钥文件（列入 .gitignore 防泄露）
+    sources: dict[str, LLMSourceConfig] = field(default_factory=dict)
+    main: LLMRouteConfig = field(default_factory=LLMRouteConfig)
+    skim: LLMRouteConfig | None = None  # 为 None 时复用 main
+    memory: LLMRouteConfig | None = None  # 为 None 时复用 main
+    embedding: EmbeddingRouteConfig | None = None  # 可选远程向量模型
+
+    def _resolve_connection(
+        self,
+        source_name: str,
+        api_base: str,
+        api_key: str,
+        timeout_sec: float | None,
+        extra_headers: dict[str, str],
+    ) -> tuple[str, str, float, dict[str, str]]:
+        src = self.sources.get(source_name) if source_name else None
+        resolved_base = api_base or (src.api_base if src else "") or "https://api.openai.com/v1"
+        resolved_key = api_key or (src.api_key if src else "")
+        if not resolved_key and src and src.api_key_env:
+            resolved_key = os.environ.get(src.api_key_env, "")
+        if not resolved_key:
+            resolved_key = os.environ.get("OPENAI_API_KEY", "")
+        resolved_timeout = (
+            timeout_sec
+            if timeout_sec is not None
+            else (src.timeout_sec if src else 60.0)
+        )
+        headers: dict[str, str] = {}
+        if src and src.extra_headers:
+            headers.update(src.extra_headers)
+        if extra_headers:
+            headers.update(extra_headers)
+        return resolved_base, resolved_key, resolved_timeout, headers
+
+    def route(self, role: str) -> LLMRouteConfig:
+        """解析指定逻辑角色的最终生效连接配置（自动合并所引用的 source）。"""
+        raw = self.main
+        if role == "skim" and self.skim is not None:
+            raw = self.skim
+        elif role == "memory" and self.memory is not None:
+            raw = self.memory
+
+        base, key, timeout, headers = self._resolve_connection(
+            raw.source, raw.api_base, raw.api_key, raw.timeout_sec, raw.extra_headers
+        )
+        return LLMRouteConfig(
+            source=raw.source,
+            api_base=base,
+            api_key=key,
+            model=raw.model,
+            temperature=raw.temperature,
+            max_tokens=raw.max_tokens,
+            timeout_sec=timeout,
+            extra_headers=headers,
+        )
+
+    def resolve_embedding(self) -> EmbeddingRouteConfig | None:
+        """若已启用 Embedding 路由则返回合并 source 后的完整配置，否则返回 None。"""
+        raw = self.embedding
+        if raw is None or not raw.enabled or not raw.model:
+            return None
+        base, key, timeout, headers = self._resolve_connection(
+            raw.source, raw.api_base, raw.api_key, raw.timeout_sec, raw.extra_headers
+        )
+        return EmbeddingRouteConfig(
+            enabled=True,
+            source=raw.source,
+            api_base=base,
+            api_key=key,
+            model=raw.model,
+            dimensions=raw.dimensions,
+            timeout_sec=timeout,
+            extra_headers=headers,
+        )
+
+
+@dataclass(slots=True)
+class RhythmConfig:
+    """节律状态机配置（ACTIVE / RESTING / SLEEPING）。"""
+
+    active_tick_min_sec: float = 5.0
+    active_tick_max_sec: float = 10.0
+    rest_tick_min_sec: float = 120.0
+    rest_tick_max_sec: float = 480.0
+    sleep_tick_min_sec: float = 1200.0
+    sleep_tick_max_sec: float = 3000.0
+    active_idle_decay_sec: float = 180.0  # 活跃期无互动超过该时间滑回休息期
+    message_debounce_sec: float = 3.0  # 收到普通消息后的最小静默防抖时间
+    sleep_start_hour: int = 1  # 凌晨 1:00 进入睡眠基线时段
+    sleep_end_hour: int = 8  # 早 8:00 退出睡眠基线时段
+    rest_maintenance_interval_sec: float = 600.0  # 休息期维护任务间隔
+
+
+@dataclass(slots=True)
+class HorizonConfig:
+    """三层视野分辨率与交接原文配置。"""
+
+    handoff_tail_count: int = 8  # 两次唤醒交接自动附带的最后 5-10 句原文
+    open_chat_latest_count: int = 8  # 进群默认展示的最新原文条数
+    scroll_page_size: int = 12  # 相对向上翻一屏的条数
+    near_max_messages: int = 60  # 近景高清原文最大回溯条数
+    near_max_age_sec: int = 2 * 3600  # 近景高清原文最大回溯时间（2小时）
+    mid_max_messages: int = 400  # 中景模糊速览最大回溯条数（超过进入远景“翻不到”）
+    mid_max_age_sec: int = 3 * 86400  # 中景模糊速览最大回溯时间（3天）
+
+
+@dataclass(slots=True)
+class SessionConfig:
+    """单次 Agent Session 的预算护栏与连聊参数。"""
+
+    max_duration_sec: float = 600.0  # 单次 Session 最长持续时间（10 分钟）
+    max_steps: int = 24  # 单次 Session 最大工具/思考步数
+    soft_limit_ratio: float = 0.85  # 达到预算 85% 注入温和收尾提醒
+    max_messages_sent: int = 12  # 单次 Session 最大发送消息条数（防刷屏护栏）
+    default_listen_wait_sec: float = 25.0  # listen_chat 默认等待回复时间
+    max_listen_wait_sec: float = 60.0  # listen_chat 允许的最大单次等待时间
+    listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
+    stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
+
+
+@dataclass(slots=True)
+class MemoryConfig:
+    """记忆系统与随机联想配置。"""
+
+    enable_background_consolidation: bool = True
+    serendipity_count: int = 1  # 非紧急唤醒时随机联想抽样条数（0 表示关闭）
+    recall_default_top_k: int = 6
+    default_half_life_days: float = 14.0  # 默认记忆衰减半衰期
+    archive_score_threshold: float = 0.12  # 衰减到该阈值以下转入软归档
+
+
+@dataclass(slots=True)
+class PromptsConfig:
+    """可组合提示词目录与各层级入口路径配置（支持 {other.md} 互相引用与多档案切换）。"""
+
+    base_dir: Path = field(default_factory=lambda: Path("prompts"))
+    hot_reload: bool = True  # True 表示每次 Session 醒来实时读取磁盘文件，无需重启
+    system: str = "profiles/kat_default.md"
+    wake_observation: str = "runtime/wake_observation.md"
+    skim_subagent: str = "subagents/skim_chat.md"
+    memory_consolidate: str = "subagents/memory_consolidate.md"
+    soft_limit_hint: str = "runtime/soft_limit_hint.md"
+    no_tool_reminder: str = "runtime/no_tool_reminder.md"
+
+    def get_path(self, key: str) -> str:
+        val = getattr(self, key, "")
+        return str(val) if val else ""
+
+
+@dataclass(slots=True)
+class KatBotConfig:
+    """KatBot 顶层配置聚合对象。"""
+
+    data_dir: Path = field(default_factory=lambda: Path("data"))
+    skills_dir: Path = field(default_factory=lambda: Path("skills"))
+    log_level: str = "INFO"
+    bot: BotIdentityConfig = field(default_factory=BotIdentityConfig)
+    prompts: PromptsConfig = field(default_factory=PromptsConfig)
+    transport: TransportConfig = field(default_factory=TransportConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    rhythm: RhythmConfig = field(default_factory=RhythmConfig)
+    horizon: HorizonConfig = field(default_factory=HorizonConfig)
+    session: SessionConfig = field(default_factory=SessionConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "katbot.db"
+
+
+def _merge_dataclass(instance: Any, data: dict[str, Any] | None) -> Any:
+    """将字典中的已知字段安全合并到 dataclass 实例中。"""
+    if not data:
+        return instance
+    for key, value in data.items():
+        if hasattr(instance, key):
+            setattr(instance, key, value)
+    return instance
+
+
+def _build_llm_source(data: dict[str, Any] | None) -> LLMSourceConfig:
+    src = LLMSourceConfig()
+    _merge_dataclass(src, data)
+    return src
+
+
+def _build_llm_route(data: dict[str, Any] | None) -> LLMRouteConfig:
+    route = LLMRouteConfig()
+    _merge_dataclass(route, data)
+    return route
+
+
+def _build_embedding_route(data: dict[str, Any] | None) -> EmbeddingRouteConfig:
+    emb = EmbeddingRouteConfig()
+    _merge_dataclass(emb, data)
+    # 若用户在 [llm.embedding] 中填写了 model 且未显式写 enabled = false，默认自动启用
+    if data and "enabled" not in data and emb.model:
+        emb.enabled = True
+    return emb
+
+
+def load_config(path: str | Path | None = None) -> KatBotConfig:
+    """从 TOML 文件加载配置；若路径为空或文件不存在则返回默认配置。"""
+    cfg = KatBotConfig()
+    if path is None:
+        return cfg
+
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise FileNotFoundError(f"配置文件不存在: {config_path}")
+
+    with config_path.open("rb") as f:
+        raw = tomllib.load(f)
+
+    if "data_dir" in raw:
+        cfg.data_dir = Path(raw["data_dir"])
+    if "skills_dir" in raw:
+        cfg.skills_dir = Path(raw["skills_dir"])
+    if "log_level" in raw:
+        cfg.log_level = str(raw["log_level"])
+
+    _merge_dataclass(cfg.bot, raw.get("bot"))
+    prompts_raw = dict(raw.get("prompts") or {})
+    if "base_dir" in prompts_raw:
+        prompts_raw["base_dir"] = Path(prompts_raw["base_dir"])
+    _merge_dataclass(cfg.prompts, prompts_raw)
+    _merge_dataclass(cfg.transport, raw.get("transport"))
+    _merge_dataclass(cfg.rhythm, raw.get("rhythm"))
+    _merge_dataclass(cfg.horizon, raw.get("horizon"))
+    _merge_dataclass(cfg.session, raw.get("session"))
+    _merge_dataclass(cfg.memory, raw.get("memory"))
+
+    llm_raw = raw.get("llm") or {}
+    if "provider" in llm_raw:
+        cfg.llm.provider = str(llm_raw["provider"])
+    if "models_file" in llm_raw:
+        cfg.llm.models_file = str(llm_raw["models_file"])
+
+    # 1. 优先从独立的 models.toml（默认与 config.toml 同目录，已加入 .gitignore）加载模型供应商及密钥
+    if cfg.llm.models_file:
+        models_path = Path(cfg.llm.models_file)
+        if not models_path.is_absolute():
+            models_path = config_path.parent / models_path
+        if models_path.is_file():
+            with models_path.open("rb") as mf:
+                models_raw = tomllib.load(mf)
+            # 同时兼容顶层 [sources.<name>] 与 [llm.sources.<name>] 两种写法
+            ext_sources = models_raw.get("sources") or (models_raw.get("llm") or {}).get("sources") or {}
+            if isinstance(ext_sources, dict):
+                for name, src_data in ext_sources.items():
+                    if isinstance(src_data, dict):
+                        cfg.llm.sources[str(name)] = _build_llm_source(src_data)
+
+    # 2. 再合并主配置文件内联的 [llm.sources.<name>]（若存在则覆盖同名源）
+    sources_raw = llm_raw.get("sources") or {}
+    if isinstance(sources_raw, dict):
+        for name, src_data in sources_raw.items():
+            if isinstance(src_data, dict):
+                cfg.llm.sources[str(name)] = _build_llm_source(src_data)
+    cfg.llm.main = _build_llm_route(llm_raw.get("main"))
+    if "skim" in llm_raw:
+        cfg.llm.skim = _build_llm_route(llm_raw.get("skim"))
+    if "memory" in llm_raw:
+        cfg.llm.memory = _build_llm_route(llm_raw.get("memory"))
+    if "embedding" in llm_raw:
+        cfg.llm.embedding = _build_embedding_route(llm_raw.get("embedding"))
+
+    # 允许通过环境变量覆盖敏感 Token
+    if not cfg.transport.access_token:
+        cfg.transport.access_token = os.environ.get("KATBOT_ONEBOT_TOKEN", "")
+
+    return cfg

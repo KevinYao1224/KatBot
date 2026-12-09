@@ -1,0 +1,15 @@
+# KatBot 模型供应商与密钥配置文件模板
+# 使用方式：复制为 models.toml 并填入真实 API Key（models.toml 已加入 .gitignore，不会提交到 Git）
+
+[sources.opencode_zen]
+api_base = "https://opencode.ai/inference/openai/v1"
+api_key = ""
+api_key_env = "OPENCODE_API_KEY"
+timeout_sec = 60.0
+
+[sources.siliconflow]
+# 硅基流动免费/低成本 Embedding 与模型源（推荐搭配 BAAI/bge-m3）
+api_base = "https://api.siliconflow.cn/v1"
+api_key = ""
+api_key_env = "SILICONFLOW_API_KEY"
+timeout_sec = 30.0

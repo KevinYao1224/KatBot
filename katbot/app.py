@@ -1,0 +1,237 @@
+"""KatBot 顶层应用装配器（KatBotApp）：将 Plane 1 与 Plane 2 清晰粘合在一起。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from .bus import AsyncEventBus
+from .capabilities.base import Capability
+from .capabilities.fun_dice import FunDiceCapability
+from .config import KatBotConfig
+from .llm.base import BaseLLMClient
+from .llm.mock_llm import MockLLMClient
+from .llm.openai_client import OpenAICompatibleLLMClient
+from .memory.manager import MemoryManager
+from .prompts.manager import PromptManager
+from .runtime.context import WakeContextBuilder
+from .runtime.rhythm import RhythmEngine
+from .runtime.scheduler import CognitiveScheduler
+from .runtime.session import AgentSessionRunner, SessionOutcome, TraceCallback
+from .skills.manager import SkillManager
+from .store.db import KatBotDB
+from .store.models import Message, WakeReason, WakeSignal
+from .tools.builtin_chat import register_chat_tools
+from .tools.builtin_memory import register_memory_and_skill_tools
+from .tools.registry import ToolBroker
+from .transport.base import BaseTransport
+from .transport.mock import MockTransport
+from .transport.onebot_ws import OneBotReverseWSTransport
+
+logger = logging.getLogger(__name__)
+
+
+class KatBotApp:
+    """KatBot 运行时顶层容器。
+
+    扩展方式（源码级）：
+    在构造 KatBotApp 时传入自定义 `capabilities=[...]` 列表，或在启动前调用
+    `app.register_capability(MyCapability())` 即可独立接入小型功能扩展。
+    """
+
+    def __init__(
+        self,
+        cfg: KatBotConfig,
+        *,
+        transport: BaseTransport | None = None,
+        llm: BaseLLMClient | None = None,
+        capabilities: list[Capability] | None = None,
+        on_trace: TraceCallback | None = None,
+    ) -> None:
+        self.cfg = cfg
+
+        # ---------- Plane 1：底座与能力层 ----------
+        self.db = KatBotDB(cfg.db_path)
+        self.bus = AsyncEventBus()
+        self.prompts = PromptManager(cfg.prompts)
+        for issue in self.prompts.validate_all():
+            logger.warning("提示词自检提醒: %s", issue)
+
+        self.llm: BaseLLMClient = llm or self._build_llm(cfg)
+        self.transport: BaseTransport = transport or self._build_transport(cfg)
+        self.memory = MemoryManager(
+            self.db, self.llm, cfg.memory, cfg.horizon, prompts=self.prompts
+        )
+        self.skills = SkillManager(cfg.skills_dir)
+        self.broker = ToolBroker()
+        self.capabilities: list[Capability] = []
+
+        # 注册内置核心工具（聊天视野 / 连聊 / 退场 / 记忆 / 计划 / Skill）
+        register_chat_tools(
+            self.broker,
+            cfg=self.cfg,
+            db=self.db,
+            transport=self.transport,
+            llm=self.llm,
+            bus=self.bus,
+            prompts=self.prompts,
+        )
+        register_memory_and_skill_tools(
+            self.broker,
+            db=self.db,
+            memory=self.memory,
+            skills=self.skills,
+        )
+
+        # 默认挂载内置示例源码扩展，也可由外部完全自定义传入
+        for cap in (capabilities if capabilities is not None else [FunDiceCapability()]):
+            self.register_capability(cap)
+
+        # ---------- Plane 2：调度与认知会话层 ----------
+        self.rhythm = RhythmEngine(cfg.rhythm)
+        self.context_builder = WakeContextBuilder(
+            cfg=self.cfg,
+            db=self.db,
+            memory=self.memory,
+            skills=self.skills,
+            rhythm=self.rhythm,
+            prompts=self.prompts,
+        )
+        self.session_runner = AgentSessionRunner(
+            cfg=self.cfg,
+            llm=self.llm,
+            broker=self.broker,
+            context_builder=self.context_builder,
+            memory=self.memory,
+            bus=self.bus,
+            prompts=self.prompts,
+            on_trace=on_trace,
+        )
+        self.scheduler = CognitiveScheduler(
+            cfg=self.cfg,
+            db=self.db,
+            bus=self.bus,
+            rhythm=self.rhythm,
+            runner=self.session_runner,
+            memory=self.memory,
+            wake_blocks_provider=self._collect_capability_wake_blocks,
+            rest_maintenance_hook=self._run_capability_rest_ticks,
+        )
+
+        # 连接双平面异步通道：
+        # 1) Transport 收消息 -> 异步落库 + 投递唤醒/新消息信号
+        self.transport.set_on_message(self._handle_incoming_message)
+        # 2) Session 结束 -> 异步交由记忆系统后台沉淀（所见即所记）
+        self.bus.on_session_closed(self.memory.handle_session_closed)
+
+    @staticmethod
+    def _build_llm(cfg: KatBotConfig) -> BaseLLMClient:
+        if cfg.llm.provider == "mock":
+            return MockLLMClient()
+        return OpenAICompatibleLLMClient(cfg.llm)
+
+    @staticmethod
+    def _build_transport(cfg: KatBotConfig) -> BaseTransport:
+        if cfg.transport.mode == "mock":
+            return MockTransport()
+        return OneBotReverseWSTransport(cfg.transport, cfg.bot)
+
+    def register_capability(self, cap: Capability) -> None:
+        """源码级接入一个小型功能扩展。"""
+        self.capabilities.append(cap)
+        self.broker.register_many(cap.tools(self))
+        for sk in cap.skills(self):
+            self.skills.register(sk)
+
+    async def _collect_capability_wake_blocks(self) -> list[str]:
+        blocks: list[str] = []
+        for cap in self.capabilities:
+            try:
+                blocks.extend(await cap.build_wake_blocks(self))
+            except Exception:
+                logger.exception("Capability %s build_wake_blocks 异常", cap.name)
+        return blocks
+
+    async def _run_capability_rest_ticks(self) -> None:
+        for cap in self.capabilities:
+            try:
+                await cap.on_rest_tick(self)
+            except Exception:
+                logger.exception("Capability %s on_rest_tick 异常", cap.name)
+
+    async def _handle_incoming_message(self, msg: Message, chat_name: str) -> None:
+        """Plane 1 入站主路径：毫秒级落盘 + 非阻塞派发，绝不等待大模型。"""
+        saved = self.db.append_message(msg, chat_name=chat_name)
+        # 通知正在 listen_chat 的连续对话等待器
+        self.bus.notify_chat_message(saved)
+
+        # 旁路通知源码扩展（非阻塞异步派发）
+        for cap in self.capabilities:
+            asyncio.create_task(self._safe_cap_on_message(cap, saved))
+
+        # 判断是否属于需要立即唤醒 / 旁路打断的特殊消息
+        is_admin = saved.sender_id in self.cfg.bot.admin_ids
+        is_special_private = (
+            saved.chat_type == "private"
+            and saved.sender_id in self.cfg.bot.special_private_ids
+        )
+
+        if is_admin:
+            self.scheduler.submit_signal(
+                WakeSignal(
+                    reason=WakeReason.ADMIN_MESSAGE,
+                    priority=80,
+                    chat_id=saved.chat_id,
+                    summary=f"管理员 {saved.sender_name} 在 {chat_name} 发来消息",
+                    interrupt_active=True,
+                )
+            )
+        elif is_special_private:
+            self.scheduler.submit_signal(
+                WakeSignal(
+                    reason=WakeReason.SPECIAL_PRIVATE,
+                    priority=70,
+                    chat_id=saved.chat_id,
+                    summary=f"{saved.sender_name} 发来私聊消息",
+                    interrupt_active=True,
+                )
+            )
+        elif saved.is_at_bot:
+            self.scheduler.submit_signal(
+                WakeSignal(
+                    reason=WakeReason.AT_BOT,
+                    priority=50,
+                    chat_id=saved.chat_id,
+                    summary=f"{saved.sender_name} 在 {chat_name} @ 了你",
+                    interrupt_active=True,
+                )
+            )
+        # 其他普通群聊/普通私聊消息仅静默留在蓄水池中，等待节律心跳自然查阅
+
+    async def _safe_cap_on_message(self, cap: Capability, msg: Message) -> None:
+        try:
+            await cap.on_message(msg, self)
+        except Exception:
+            logger.exception("Capability %s on_message 异常", cap.name)
+
+    async def trigger_manual_wake(
+        self,
+        reason: WakeReason = WakeReason.HEARTBEAT,
+        summary: str = "手动触发唤醒",
+        chat_id: str | None = None,
+    ) -> SessionOutcome:
+        """供仿真器、调试或自定义 Hook 直接触发一次清醒周期。"""
+        return await self.scheduler.run_session_once(
+            WakeSignal(reason=reason, priority=30, chat_id=chat_id, summary=summary)
+        )
+
+    async def start(self) -> None:
+        await self.transport.start()
+        await self.scheduler.start()
+
+    async def stop(self) -> None:
+        await self.scheduler.stop()
+        await self.transport.stop()
+        await self.bus.wait_background_tasks(timeout=5.0)
+        await self.llm.close()
+        self.db.close()

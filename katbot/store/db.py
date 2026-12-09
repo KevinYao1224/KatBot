@@ -1,0 +1,781 @@
+"""单文件 SQLite (WAL) 存储实现：承载消息流、游标、长期记忆(FTS5)、速览缓存与状态。"""
+
+from __future__ import annotations
+
+import array
+import json
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from .models import ChatInfo, HandoffState, MemoryItem, Message, PlanItem, UnreadSummary
+
+
+def pack_embedding(vector: list[float] | None) -> bytes | None:
+    """将浮点向量序列化为紧凑的 float32 字节串（4 字节/维，零外部依赖）。"""
+    if not vector:
+        return None
+    return array.array("f", vector).tobytes()
+
+
+def unpack_embedding(blob: bytes | None) -> array.array:
+    """将 SQLite BLOB 反序列化为 float32 数组。"""
+    arr = array.array("f")
+    if blob:
+        arr.frombytes(blob)
+    return arr
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_RE = re.compile(r"[a-zA-Z0-9_]+")
+
+
+def tokenize_for_fts(text: str) -> str:
+    """零依赖中英文混合分词器（供 SQLite FTS5 使用）。
+
+    策略：
+    - 英文/数字按词保留小写；
+    - 连续中文生成 unigram + bigram，确保不装外部扩展也能准确命中中文词组与短语。
+    """
+    if not text:
+        return ""
+    tokens: list[str] = []
+    for m in _ASCII_RE.findall(text.lower()):
+        tokens.append(m)
+    for seg in _CJK_RE.findall(text):
+        if len(seg) == 1:
+            tokens.append(seg)
+        else:
+            for i in range(len(seg)):
+                tokens.append(seg[i])
+                if i + 1 < len(seg):
+                    tokens.append(seg[i : i + 2])
+    return " ".join(tokens)
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id TEXT PRIMARY KEY,
+    chat_type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    last_active_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    chat_type TEXT NOT NULL,
+    platform_msg_id TEXT NOT NULL DEFAULT '',
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    is_self INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    reply_to_seq INTEGER,
+    is_at_bot INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, created_at);
+
+CREATE TABLE IF NOT EXISTS chat_cursors (
+    chat_id TEXT PRIMARY KEY,
+    last_read_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'fact',
+    content TEXT NOT NULL,
+    keywords TEXT NOT NULL DEFAULT '',
+    search_tokens TEXT NOT NULL DEFAULT '',
+    embedding BLOB,
+    importance REAL NOT NULL DEFAULT 0.5,
+    confidence REAL NOT NULL DEFAULT 0.8,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    last_accessed_at REAL NOT NULL,
+    expires_at REAL,
+    status TEXT NOT NULL DEFAULT 'active'
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(status, scope_type, scope_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    search_tokens,
+    content='memories',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, search_tokens) VALUES (new.id, new.search_tokens);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, search_tokens)
+    VALUES ('delete', old.id, old.search_tokens);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, search_tokens)
+    VALUES ('delete', old.id, old.search_tokens);
+    INSERT INTO memories_fts(rowid, search_tokens) VALUES (new.id, new.search_tokens);
+END;
+
+CREATE TABLE IF NOT EXISTS skim_cache (
+    chat_id TEXT NOT NULL,
+    start_seq INTEGER NOT NULL,
+    end_seq INTEGER NOT NULL,
+    impression TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (chat_id, start_seq, end_seq)
+);
+
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT NOT NULL,
+    due_at REAL,
+    chat_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runtime_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+
+class KatBotDB:
+    """轻量单文件 SQLite 数据访问层。"""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._conn.executescript(SCHEMA_SQL)
+        self._ensure_migrations()
+        self._conn.commit()
+
+    def _ensure_migrations(self) -> None:
+        """轻量向前迁移：为旧版数据库自动补齐新增列（如 memories.embedding）。"""
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if "embedding" not in cols:
+            self._conn.execute("ALTER TABLE memories ADD COLUMN embedding BLOB")
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # ------------------------------------------------------------------
+    # 会话与消息流（Append-Only + 游标）
+    # ------------------------------------------------------------------
+
+    def upsert_chat(self, chat_id: str, chat_type: str, name: str, now: float | None = None) -> None:
+        ts = now if now is not None else time.time()
+        self._conn.execute(
+            """
+            INSERT INTO chats(chat_id, chat_type, name, last_active_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+                last_active_at = MAX(chats.last_active_at, excluded.last_active_at)
+            """,
+            (chat_id, chat_type, name or chat_id, ts),
+        )
+        self._conn.commit()
+
+    def get_chat(self, chat_id: str) -> ChatInfo | None:
+        row = self._conn.execute(
+            "SELECT chat_id, chat_type, name, last_active_at FROM chats WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return ChatInfo(
+            chat_id=row["chat_id"],
+            chat_type=row["chat_type"],
+            name=row["name"],
+            last_active_at=row["last_active_at"],
+        )
+
+    def resolve_chat_id(self, chat_ref: str) -> str | None:
+        """支持通过精确 chat_id 或模糊群名/昵称定位 chat_id（降低模型调用门槛）。"""
+        row = self._conn.execute(
+            "SELECT chat_id FROM chats WHERE chat_id = ?",
+            (chat_ref,),
+        ).fetchone()
+        if row:
+            return str(row["chat_id"])
+        row = self._conn.execute(
+            "SELECT chat_id FROM chats WHERE name = ? ORDER BY last_active_at DESC LIMIT 1",
+            (chat_ref,),
+        ).fetchone()
+        if row:
+            return str(row["chat_id"])
+        row = self._conn.execute(
+            "SELECT chat_id FROM chats WHERE name LIKE ? ORDER BY last_active_at DESC LIMIT 1",
+            (f"%{chat_ref}%",),
+        ).fetchone()
+        return str(row["chat_id"]) if row else None
+
+    def append_message(self, msg: Message, chat_name: str = "") -> Message:
+        """无条件将消息写入本地消息流并返回带自增 seq 的 Message。"""
+        self.upsert_chat(msg.chat_id, msg.chat_type, chat_name or msg.chat_id, msg.created_at)
+        cur = self._conn.execute(
+            """
+            INSERT INTO messages(
+                chat_id, chat_type, platform_msg_id, sender_id, sender_name,
+                is_self, content, reply_to_seq, is_at_bot, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                msg.chat_id,
+                msg.chat_type,
+                msg.platform_msg_id,
+                msg.sender_id,
+                msg.sender_name,
+                1 if msg.is_self else 0,
+                msg.content,
+                msg.reply_to_seq,
+                1 if msg.is_at_bot else 0,
+                msg.created_at,
+            ),
+        )
+        msg.seq = int(cur.lastrowid)
+        # 机器人自己发出的消息自动推进已读游标，避免把自己说的话算成未读
+        if msg.is_self:
+            self._advance_cursor_no_commit(msg.chat_id, msg.seq, msg.created_at)
+        self._conn.commit()
+        return msg
+
+    def _row_to_message(self, row: sqlite3.Row) -> Message:
+        return Message(
+            seq=int(row["seq"]),
+            chat_id=row["chat_id"],
+            chat_type=row["chat_type"],
+            platform_msg_id=row["platform_msg_id"],
+            sender_id=row["sender_id"],
+            sender_name=row["sender_name"],
+            is_self=bool(row["is_self"]),
+            content=row["content"],
+            reply_to_seq=row["reply_to_seq"],
+            is_at_bot=bool(row["is_at_bot"]),
+            created_at=float(row["created_at"]),
+        )
+
+    def get_read_cursor(self, chat_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT last_read_seq FROM chat_cursors WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        return int(row["last_read_seq"]) if row else 0
+
+    def _advance_cursor_no_commit(self, chat_id: str, seq: int, ts: float | None = None) -> None:
+        now = ts if ts is not None else time.time()
+        self._conn.execute(
+            """
+            INSERT INTO chat_cursors(chat_id, last_read_seq, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                last_read_seq = MAX(chat_cursors.last_read_seq, excluded.last_read_seq),
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, seq, now),
+        )
+
+    def advance_read_cursor(self, chat_id: str, seq: int) -> None:
+        self._advance_cursor_no_commit(chat_id, seq)
+        self._conn.commit()
+
+    def get_latest_seq(self, chat_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        return int(row["max_seq"]) if row else 0
+
+    def count_messages_after(self, chat_id: str, seq: int, exclude_self: bool = False) -> int:
+        sql = "SELECT COUNT(*) AS cnt FROM messages WHERE chat_id = ? AND seq > ?"
+        if exclude_self:
+            sql += " AND is_self = 0"
+        row = self._conn.execute(sql, (chat_id, seq)).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_latest_messages(self, chat_id: str, limit: int) -> list[Message]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ?
+            ORDER BY seq DESC
+            LIMIT ?
+            """,
+            (chat_id, limit),
+        ).fetchall()
+        return [self._row_to_message(r) for r in reversed(rows)]
+
+    def get_messages_after(self, chat_id: str, after_seq: int, limit: int = 50) -> list[Message]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND seq > ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (chat_id, after_seq, limit),
+        ).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    def get_messages_before(self, chat_id: str, before_seq: int, limit: int) -> list[Message]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND seq < ?
+            ORDER BY seq DESC
+            LIMIT ?
+            """,
+            (chat_id, before_seq, limit),
+        ).fetchall()
+        return [self._row_to_message(r) for r in reversed(rows)]
+
+    def get_messages_range(
+        self, chat_id: str, start_seq: int, end_seq: int, limit: int = 200
+    ) -> list[Message]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND seq >= ? AND seq <= ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (chat_id, start_seq, end_seq, limit),
+        ).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    def get_messages_around_time(
+        self, chat_id: str, target_ts: float, window_sec: float = 1800.0, limit: int = 40
+    ) -> list[Message]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND created_at BETWEEN ? AND ?
+            ORDER BY ABS(created_at - ?) ASC
+            LIMIT ?
+            """,
+            (chat_id, target_ts - window_sec, target_ts + window_sec, target_ts, limit),
+        ).fetchall()
+        msgs = [self._row_to_message(r) for r in rows]
+        msgs.sort(key=lambda m: m.seq)
+        return msgs
+
+    def search_recent_messages(
+        self,
+        chat_id: str,
+        keyword: str,
+        min_seq: int = 0,
+        min_ts: float = 0.0,
+        limit: int = 12,
+    ) -> list[Message]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE chat_id = ? AND seq >= ? AND created_at >= ? AND content LIKE ?
+            ORDER BY seq DESC
+            LIMIT ?
+            """,
+            (chat_id, min_seq, min_ts, f"%{keyword}%", limit),
+        ).fetchall()
+        return [self._row_to_message(r) for r in reversed(rows)]
+
+    def get_unread_summaries(self) -> list[UnreadSummary]:
+        """获取所有存在未读消息的会话红点摘要（按最新消息时间倒序）。"""
+        rows = self._conn.execute(
+            """
+            SELECT
+                c.chat_id,
+                c.chat_type,
+                c.name AS chat_name,
+                COUNT(m.seq) AS unread_count,
+                MAX(m.is_at_bot) AS has_at_bot,
+                MAX(m.created_at) AS latest_at,
+                MAX(m.seq) AS latest_seq
+            FROM chats c
+            JOIN messages m ON m.chat_id = c.chat_id
+            LEFT JOIN chat_cursors cur ON cur.chat_id = c.chat_id
+            WHERE m.is_self = 0 AND m.seq > COALESCE(cur.last_read_seq, 0)
+            GROUP BY c.chat_id
+            HAVING unread_count > 0
+            ORDER BY has_at_bot DESC, latest_at DESC
+            """
+        ).fetchall()
+        return [
+            UnreadSummary(
+                chat_id=r["chat_id"],
+                chat_type=r["chat_type"],
+                chat_name=r["chat_name"],
+                unread_count=int(r["unread_count"]),
+                has_at_bot=bool(r["has_at_bot"]),
+                latest_at=float(r["latest_at"]),
+                latest_seq=int(r["latest_seq"]),
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Skim Subagent 速览缓存
+    # ------------------------------------------------------------------
+
+    def get_skim_cache(self, chat_id: str, start_seq: int, end_seq: int) -> str | None:
+        row = self._conn.execute(
+            """
+            SELECT impression FROM skim_cache
+            WHERE chat_id = ? AND start_seq = ? AND end_seq = ?
+            """,
+            (chat_id, start_seq, end_seq),
+        ).fetchone()
+        return str(row["impression"]) if row else None
+
+    def set_skim_cache(self, chat_id: str, start_seq: int, end_seq: int, impression: str) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO skim_cache(chat_id, start_seq, end_seq, impression, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chat_id, start_seq, end_seq, impression, time.time()),
+        )
+        self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # 长期记忆（SQLite + FTS5）
+    # ------------------------------------------------------------------
+
+    def _row_to_memory(self, row: sqlite3.Row) -> MemoryItem:
+        return MemoryItem(
+            id=int(row["id"]),
+            scope_type=row["scope_type"],
+            scope_id=row["scope_id"],
+            category=row["category"],
+            content=row["content"],
+            keywords=row["keywords"],
+            importance=float(row["importance"]),
+            confidence=float(row["confidence"]),
+            access_count=int(row["access_count"]),
+            created_at=float(row["created_at"]),
+            last_accessed_at=float(row["last_accessed_at"]),
+            expires_at=float(row["expires_at"]) if row["expires_at"] is not None else None,
+            status=row["status"],
+        )
+
+    def add_memory(
+        self, item: MemoryItem, *, embedding: list[float] | None = None
+    ) -> MemoryItem:
+        tokens = tokenize_for_fts(f"{item.content} {item.keywords}")
+        emb_blob = pack_embedding(embedding)
+        cur = self._conn.execute(
+            """
+            INSERT INTO memories(
+                scope_type, scope_id, category, content, keywords, search_tokens,
+                embedding, importance, confidence, access_count, created_at,
+                last_accessed_at, expires_at, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item.scope_type,
+                item.scope_id,
+                item.category,
+                item.content,
+                item.keywords,
+                tokens,
+                emb_blob,
+                item.importance,
+                item.confidence,
+                item.access_count,
+                item.created_at,
+                item.last_accessed_at,
+                item.expires_at,
+                item.status,
+            ),
+        )
+        item.id = int(cur.lastrowid)
+        self._conn.commit()
+        return item
+
+    def update_memory(
+        self,
+        memory_id: int,
+        *,
+        content: str | None = None,
+        keywords: str | None = None,
+        importance: float | None = None,
+        confidence: float | None = None,
+        status: str | None = None,
+        embedding: list[float] | None = None,
+    ) -> None:
+        row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        if not row:
+            return
+        new_content = content if content is not None else row["content"]
+        new_keywords = keywords if keywords is not None else row["keywords"]
+        new_tokens = tokenize_for_fts(f"{new_content} {new_keywords}")
+        new_emb = pack_embedding(embedding) if embedding is not None else row["embedding"]
+        self._conn.execute(
+            """
+            UPDATE memories
+            SET content = ?, keywords = ?, search_tokens = ?, embedding = ?,
+                importance = ?, confidence = ?, status = ?, last_accessed_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_content,
+                new_keywords,
+                new_tokens,
+                new_emb,
+                importance if importance is not None else row["importance"],
+                confidence if confidence is not None else row["confidence"],
+                status if status is not None else row["status"],
+                time.time(),
+                memory_id,
+            ),
+        )
+        self._conn.commit()
+
+    def list_active_memory_embeddings(
+        self, *, limit: int = 2000
+    ) -> list[tuple[MemoryItem, bytes]]:
+        """读取全部带向量的活跃记忆（供内存余弦相似度检索）。"""
+        now = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE status = 'active'
+              AND embedding IS NOT NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY last_accessed_at DESC
+            LIMIT ?
+            """,
+            (now, limit),
+        ).fetchall()
+        return [(self._row_to_memory(r), bytes(r["embedding"])) for r in rows]
+
+    def touch_memories(self, memory_ids: list[int]) -> None:
+        """记忆被召回时刷新访问计数与最后访问时间（访问强化）。"""
+        if not memory_ids:
+            return
+        now = time.time()
+        placeholders = ",".join("?" for _ in memory_ids)
+        self._conn.execute(
+            f"""
+            UPDATE memories
+            SET access_count = access_count + 1, last_accessed_at = ?
+            WHERE id IN ({placeholders})
+            """,
+            [now, *memory_ids],
+        )
+        self._conn.commit()
+
+    def list_active_memories(
+        self,
+        *,
+        limit: int = 200,
+    ) -> list[MemoryItem]:
+        now = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY last_accessed_at DESC LIMIT ?
+            """,
+            (now, limit),
+        ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def search_memories_fts(
+        self,
+        query: str,
+        *,
+        limit: int = 25,
+    ) -> list[tuple[MemoryItem, float]]:
+        """使用 FTS5 进行中英文检索；若分词结果为空或命中不足，则自动用 LIKE 兜底。"""
+        now = time.time()
+        raw_tokens = [t for t in tokenize_for_fts(query).split() if t]
+        results: list[tuple[MemoryItem, float]] = []
+        seen_ids: set[int] = set()
+
+        if raw_tokens:
+            # 过滤双引号防止 FTS 语法错误，用 OR 提升召回率，bm25 负责词频重合度排序
+            safe_terms = [f'"{t.replace(chr(34), "")}"' for t in raw_tokens[:24]]
+            fts_expr = " OR ".join(safe_terms)
+            sql = """
+                SELECT m.*, bm25(memories_fts) AS rank_score
+                FROM memories_fts
+                JOIN memories m ON m.id = memories_fts.rowid
+                WHERE memories_fts MATCH ?
+                  AND m.status = 'active'
+                  AND (m.expires_at IS NULL OR m.expires_at > ?)
+                ORDER BY rank_score ASC LIMIT ?
+            """
+            try:
+                rows = self._conn.execute(sql, (fts_expr, now, limit)).fetchall()
+                for r in rows:
+                    item = self._row_to_memory(r)
+                    # SQLite bm25 越小（越负）越相关，映射到 (0, 1]
+                    bm25_val = abs(float(r["rank_score"]))
+                    rel = bm25_val / (1.0 + bm25_val) if bm25_val > 0 else 0.35
+                    results.append((item, rel))
+                    seen_ids.add(item.id)
+            except sqlite3.OperationalError:
+                pass
+
+        # LIKE 兜底，保证极端短词也能捞出结果
+        if len(results) < limit and query.strip():
+            like_sql = """
+                SELECT * FROM memories
+                WHERE status = 'active'
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND (content LIKE ? OR keywords LIKE ?)
+                ORDER BY importance DESC, last_accessed_at DESC LIMIT ?
+            """
+            for r in self._conn.execute(
+                like_sql, (now, f"%{query.strip()}%", f"%{query.strip()}%", limit)
+            ).fetchall():
+                item = self._row_to_memory(r)
+                if item.id not in seen_ids:
+                    results.append((item, 0.45))
+                    seen_ids.add(item.id)
+
+        return results[:limit]
+
+    # ------------------------------------------------------------------
+    # 计划栈（Plans）
+    # ------------------------------------------------------------------
+
+    def add_plan(
+        self, content: str, due_at: float | None = None, chat_id: str | None = None
+    ) -> PlanItem:
+        now = time.time()
+        cur = self._conn.execute(
+            """
+            INSERT INTO plans(content, due_at, chat_id, status, created_at)
+            VALUES (?, ?, ?, 'pending', ?)
+            """,
+            (content, due_at, chat_id, now),
+        )
+        self._conn.commit()
+        return PlanItem(
+            id=int(cur.lastrowid),
+            content=content,
+            due_at=due_at,
+            chat_id=chat_id,
+            status="pending",
+            created_at=now,
+        )
+
+    def list_pending_plans(self, limit: int = 10) -> list[PlanItem]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM plans
+            WHERE status = 'pending'
+            ORDER BY COALESCE(due_at, 9999999999) ASC, created_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            PlanItem(
+                id=int(r["id"]),
+                content=r["content"],
+                due_at=float(r["due_at"]) if r["due_at"] is not None else None,
+                chat_id=r["chat_id"],
+                status=r["status"],
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_due_plans(self, now: float | None = None) -> list[PlanItem]:
+        ts = now if now is not None else time.time()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM plans
+            WHERE status = 'pending' AND due_at IS NOT NULL AND due_at <= ?
+            ORDER BY due_at ASC
+            """,
+            (ts,),
+        ).fetchall()
+        return [
+            PlanItem(
+                id=int(r["id"]),
+                content=r["content"],
+                due_at=float(r["due_at"]),
+                chat_id=r["chat_id"],
+                status=r["status"],
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def update_plan_status(self, plan_id: int, status: str) -> None:
+        self._conn.execute("UPDATE plans SET status = ? WHERE id = ?", (status, plan_id))
+        self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # 运行时状态（Handoff 交接、节律状态持久化）
+    # ------------------------------------------------------------------
+
+    def get_state(self, key: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT value_json FROM runtime_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if not row:
+            return None
+        return json.loads(row["value_json"])
+
+    def set_state(self, key: str, value: dict[str, Any]) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO runtime_state(key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            (key, json.dumps(value, ensure_ascii=False), time.time()),
+        )
+        self._conn.commit()
+
+    def load_handoff(self) -> HandoffState:
+        raw = self.get_state("handoff")
+        if not raw:
+            return HandoffState()
+        return HandoffState(
+            short_term_memo=raw.get("short_term_memo", ""),
+            mood=raw.get("mood", "平静"),
+            last_focus_chat_id=raw.get("last_focus_chat_id"),
+            last_focus_chat_name=raw.get("last_focus_chat_name", ""),
+            verbatim_tail=list(raw.get("verbatim_tail", [])),
+            updated_at=float(raw.get("updated_at", time.time())),
+        )
+
+    def save_handoff(self, handoff: HandoffState) -> None:
+        self.set_state(
+            "handoff",
+            {
+                "short_term_memo": handoff.short_term_memo,
+                "mood": handoff.mood,
+                "last_focus_chat_id": handoff.last_focus_chat_id,
+                "last_focus_chat_name": handoff.last_focus_chat_name,
+                "verbatim_tail": handoff.verbatim_tail,
+                "updated_at": handoff.updated_at,
+            },
+        )
