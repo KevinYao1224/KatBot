@@ -27,6 +27,7 @@ class ChatInfo:
     chat_type: str  # "group" | "private"
     name: str
     last_active_at: float = field(default_factory=time.time)
+    status: str = "active"  # "active" | "left"
 
 
 @dataclass(slots=True)

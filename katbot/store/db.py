@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS chats (
     chat_id TEXT PRIMARY KEY,
     chat_type TEXT NOT NULL,
     name TEXT NOT NULL,
-    last_active_at REAL NOT NULL
+    last_active_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -169,13 +170,20 @@ class KatBotDB:
         self._conn.commit()
 
     def _ensure_migrations(self) -> None:
-        """轻量向前迁移：为旧版数据库自动补齐新增列（如 memories.embedding）。"""
-        cols = {
+        """轻量向前迁移：为旧版数据库自动补齐新增列（如 memories.embedding、chats.status）。"""
+        mem_cols = {
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(memories)").fetchall()
         }
-        if "embedding" not in cols:
+        if "embedding" not in mem_cols:
             self._conn.execute("ALTER TABLE memories ADD COLUMN embedding BLOB")
+
+        chat_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(chats)").fetchall()
+        }
+        if "status" not in chat_cols:
+            self._conn.execute("ALTER TABLE chats ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
 
     def close(self) -> None:
         self._conn.close()
@@ -184,23 +192,32 @@ class KatBotDB:
     # 会话与消息流（Append-Only + 游标）
     # ------------------------------------------------------------------
 
-    def upsert_chat(self, chat_id: str, chat_type: str, name: str, now: float | None = None) -> None:
+    def upsert_chat(
+        self,
+        chat_id: str,
+        chat_type: str,
+        name: str,
+        now: float | None = None,
+        *,
+        status: str = "active",
+    ) -> None:
         ts = now if now is not None else time.time()
         self._conn.execute(
             """
-            INSERT INTO chats(chat_id, chat_type, name, last_active_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO chats(chat_id, chat_type, name, last_active_at, status)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
                 name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
-                last_active_at = MAX(chats.last_active_at, excluded.last_active_at)
+                last_active_at = MAX(chats.last_active_at, excluded.last_active_at),
+                status = excluded.status
             """,
-            (chat_id, chat_type, name or chat_id, ts),
+            (chat_id, chat_type, name or chat_id, ts, status),
         )
         self._conn.commit()
 
     def get_chat(self, chat_id: str) -> ChatInfo | None:
         row = self._conn.execute(
-            "SELECT chat_id, chat_type, name, last_active_at FROM chats WHERE chat_id = ?",
+            "SELECT chat_id, chat_type, name, last_active_at, status FROM chats WHERE chat_id = ?",
             (chat_id,),
         ).fetchone()
         if not row:
@@ -210,7 +227,71 @@ class KatBotDB:
             chat_type=row["chat_type"],
             name=row["name"],
             last_active_at=row["last_active_at"],
+            status=row["status"],
         )
+
+    def mark_chat_left(self, chat_id: str) -> None:
+        """将已退出或被移出的群标记为 left，并清零未读游标以免残留红点。"""
+        now = time.time()
+        self._conn.execute(
+            "UPDATE chats SET status = 'left', last_active_at = MAX(last_active_at, ?) WHERE chat_id = ?",
+            (now, chat_id),
+        )
+        latest = self.get_latest_seq(chat_id)
+        if latest > 0:
+            self._advance_cursor_no_commit(chat_id, latest, now)
+        self._conn.commit()
+
+    def sync_active_groups(self, active_groups: list[tuple[str, str]]) -> dict[str, int]:
+        """根据 OneBot get_group_list 同步当前在群列表：新群建档/激活，已不在的旧群标为 left。"""
+        now = time.time()
+        active_ids: set[str] = set()
+        for chat_id, group_name in active_groups:
+            active_ids.add(chat_id)
+            self._conn.execute(
+                """
+                INSERT INTO chats(chat_id, chat_type, name, last_active_at, status)
+                VALUES (?, 'group', ?, ?, 'active')
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+                    status = 'active'
+                """,
+                (chat_id, group_name or chat_id, now),
+            )
+
+        marked_left = 0
+        existing_rows = self._conn.execute(
+            "SELECT chat_id FROM chats WHERE chat_type = 'group' AND status = 'active'"
+        ).fetchall()
+        for row in existing_rows:
+            cid = str(row["chat_id"])
+            if cid not in active_ids:
+                self._conn.execute("UPDATE chats SET status = 'left' WHERE chat_id = ?", (cid,))
+                latest = self.get_latest_seq(cid)
+                if latest > 0:
+                    self._advance_cursor_no_commit(cid, latest, now)
+                marked_left += 1
+
+        self._conn.commit()
+        return {"active": len(active_ids), "marked_left": marked_left}
+
+    def list_chats(self, *, include_left: bool = False, limit: int = 30) -> list[ChatInfo]:
+        """列出当前活跃的群聊与私聊会话（按最近活跃时间倒序）。"""
+        sql = "SELECT chat_id, chat_type, name, last_active_at, status FROM chats"
+        if not include_left:
+            sql += " WHERE status = 'active'"
+        sql += " ORDER BY last_active_at DESC LIMIT ?"
+        rows = self._conn.execute(sql, (limit,)).fetchall()
+        return [
+            ChatInfo(
+                chat_id=r["chat_id"],
+                chat_type=r["chat_type"],
+                name=r["name"],
+                last_active_at=float(r["last_active_at"]),
+                status=r["status"],
+            )
+            for r in rows
+        ]
 
     def resolve_chat_id(self, chat_ref: str) -> str | None:
         """支持通过精确 chat_id 或模糊群名/昵称定位 chat_id（降低模型调用门槛）。"""
@@ -415,7 +496,7 @@ class KatBotDB:
             FROM chats c
             JOIN messages m ON m.chat_id = c.chat_id
             LEFT JOIN chat_cursors cur ON cur.chat_id = c.chat_id
-            WHERE m.is_self = 0 AND m.seq > COALESCE(cur.last_read_seq, 0)
+            WHERE c.status = 'active' AND m.is_self = 0 AND m.seq > COALESCE(cur.last_read_seq, 0)
             GROUP BY c.chat_id
             HAVING unread_count > 0
             ORDER BY has_at_bot DESC, latest_at DESC

@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable
 from ..store.models import Message
 
 IncomingCallback = Callable[[Message, str], Awaitable[None]]
+GroupEventCallback = Callable[[str, str, str, str], Awaitable[None]]
+GroupsSyncCallback = Callable[[list[tuple[str, str]]], Awaitable[None]]
 
 
 class BaseTransport(ABC):
@@ -15,18 +17,38 @@ class BaseTransport(ABC):
 
     约定：
     - 收到外部消息时，通过注册的 on_message 回调异步上报 `(Message, chat_name)`；
+    - 收到进群/退群事件时，通过 on_group_event 回调上报 `(event_type, chat_id, chat_name, detail)`；
+    - 建立连接后可通过 on_groups_sync 同步当前完整在群列表 `[(chat_id, group_name), ...]`；
     - 对外发送动作（发消息、贴表情、戳一戳）均通过异步方法暴露给中间工具层调用。
     """
 
     def __init__(self) -> None:
         self._on_message: IncomingCallback | None = None
+        self._on_group_event: GroupEventCallback | None = None
+        self._on_groups_sync: GroupsSyncCallback | None = None
 
     def set_on_message(self, callback: IncomingCallback) -> None:
         self._on_message = callback
 
+    def set_on_group_event(self, callback: GroupEventCallback) -> None:
+        self._on_group_event = callback
+
+    def set_on_groups_sync(self, callback: GroupsSyncCallback) -> None:
+        self._on_groups_sync = callback
+
     async def _dispatch_incoming(self, msg: Message, chat_name: str) -> None:
         if self._on_message is not None:
             await self._on_message(msg, chat_name)
+
+    async def _dispatch_group_event(
+        self, event_type: str, chat_id: str, chat_name: str, detail: str = ""
+    ) -> None:
+        if self._on_group_event is not None:
+            await self._on_group_event(event_type, chat_id, chat_name, detail)
+
+    async def _dispatch_groups_sync(self, groups: list[tuple[str, str]]) -> None:
+        if self._on_groups_sync is not None:
+            await self._on_groups_sync(groups)
 
     @abstractmethod
     async def start(self) -> None:

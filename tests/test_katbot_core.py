@@ -785,6 +785,59 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db_after.close()
 
+    async def test_group_join_leave_sync_and_list_chats(self) -> None:
+        """验证启动群列表同步、进新群感知、退群标记与禁发保护以及 list_chats 工具。"""
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(tool_calls=[ToolCall("g1", "list_chats", {})]),
+                LLMResponse(
+                    tool_calls=[ToolCall("g2", "send_message", {"chat_id": "group:8001", "text": "旧群还能发吗"})]
+                ),
+                LLMResponse(
+                    tool_calls=[ToolCall("g3", "open_chat", {"chat_id": "group:8003"})]
+                ),
+                LLMResponse(
+                    tool_calls=[ToolCall("g4", "close_session", {"short_term_memo": "看过群列表和新群"})]
+                ),
+            ]
+        )
+        app, transport = self._build_app(llm)
+        try:
+            # 1. 启动同步：当前在 group:8001 与 group:8002
+            await transport.inject_groups_sync([("group:8001", "老群A"), ("group:8002", "老群B")])
+            self.assertEqual(len(app.db.list_chats()), 2)
+
+            # 2. 模拟退出老群A（并给老群A先塞一条未读验证红点会被清零）
+            await transport.inject_message(
+                chat_id="group:8001",
+                chat_name="老群A",
+                sender_id="u1",
+                sender_name="路人",
+                content="再见",
+            )
+            await transport.inject_group_left("group:8001", "老群A")
+            self.assertEqual(app.db.get_chat("group:8001").status, "left")
+            self.assertEqual(app.db.get_unread_summaries(), [])
+
+            # 3. 模拟刚被拉进新群C
+            await transport.inject_group_joined("group:8003", "新群C")
+            self.assertEqual(app.db.get_chat("group:8003").status, "active")
+
+            await app.trigger_manual_wake()
+            final_msgs = llm.call_history[-1]["messages"]
+            tool_outputs = [m["content"] for m in final_msgs if m["role"] == "tool"]
+
+            # list_chats 应包含老群B与新群C，不含已退出的老群A
+            self.assertIn("老群B", tool_outputs[0])
+            self.assertIn("新群C", tool_outputs[0])
+            self.assertNotIn("老群A", tool_outputs[0])
+            # 向已退出的老群A发消息应直接被拦截提示
+            self.assertIn("已经不在群", tool_outputs[1])
+            # 打开新群C能看到刚入群的系统动态
+            self.assertIn("刚刚加入了群【新群C】", tool_outputs[2])
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

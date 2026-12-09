@@ -126,8 +126,10 @@ class KatBotApp:
         )
 
         # 连接双平面异步通道：
-        # 1) Transport 收消息 -> 异步落库 + 投递唤醒/新消息信号
+        # 1) Transport 收消息与进退群动态 -> 异步落库 + 投递唤醒/新消息信号
         self.transport.set_on_message(self._handle_incoming_message)
+        self.transport.set_on_group_event(self._handle_group_event)
+        self.transport.set_on_groups_sync(self._handle_groups_sync)
         # 2) Session 结束 -> 异步交由记忆系统后台沉淀（所见即所记）
         self.bus.on_session_closed(self.memory.handle_session_closed)
 
@@ -216,6 +218,48 @@ class KatBotApp:
                 )
             )
         # 其他普通群聊/普通私聊消息仅静默留在蓄水池中，等待节律心跳自然查阅
+
+    async def _handle_groups_sync(self, groups: list[tuple[str, str]]) -> None:
+        """启动连上 LLBot 后同步当前在群列表，自动对齐离线期间的进/退群。"""
+        res = self.db.sync_active_groups(groups)
+        logger.info(
+            "已同步当前在群列表：活跃群 %d 个，标记已退出旧群 %d 个",
+            res["active"],
+            res["marked_left"],
+        )
+
+    async def _handle_group_event(
+        self, event_type: str, chat_id: str, chat_name: str, detail: str
+    ) -> None:
+        """处理机器人自身的进群与退群/被踢通知。"""
+        if event_type == "joined":
+            self.db.upsert_chat(chat_id, "group", chat_name, status="active")
+            notice_msg = Message(
+                chat_id=chat_id,
+                chat_type="group",
+                sender_id="system",
+                sender_name="系统动态",
+                content=f"你刚刚加入了群【{chat_name}】",
+                is_self=False,
+            )
+            self.db.append_message(notice_msg, chat_name=chat_name)
+            logger.info("感知到加入新群: %s (%s)", chat_name, chat_id)
+            self.scheduler.submit_signal(
+                WakeSignal(
+                    reason=WakeReason.CUSTOM_HOOK,
+                    priority=35,
+                    chat_id=chat_id,
+                    summary=f"刚加入了新群【{chat_name}】，可以决定要不要进群冒个泡或先潜水观察",
+                    interrupt_active=False,
+                )
+            )
+        elif event_type == "left":
+            chat_info = self.db.get_chat(chat_id)
+            label = chat_info.name if chat_info else chat_name
+            self.db.mark_chat_left(chat_id)
+            logger.info("感知到已离开/被移出群: %s (%s, %s)", label, chat_id, detail)
+            if self.scheduler.is_session_active:
+                self.bus.push_notice(f"你已退出或被移出群【{label}】({chat_id})", interrupt_listen=False)
 
     async def _safe_cap_on_message(self, cap: Capability, msg: Message) -> None:
         try:

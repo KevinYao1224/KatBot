@@ -164,6 +164,8 @@ class OneBotReverseWSTransport(BaseTransport):
 
         logger.info("OneBot 客户端（LLBot）已建立反向 WS 连接")
         self._ws = websocket
+        # 连上后异步同步一次完整在群列表，自动对齐离线期间的进/退群变化
+        asyncio.create_task(self._sync_group_list())
         try:
             async for raw in websocket:
                 try:
@@ -212,12 +214,37 @@ class OneBotReverseWSTransport(BaseTransport):
         except Exception:
             return f"群{group_id}"
 
+    async def _sync_group_list(self) -> None:
+        """向 OneBot 拉取当前在群列表，过滤白名单后同步给上层。"""
+        await asyncio.sleep(0.5)
+        try:
+            res = await self._call_api("get_group_list", {}, timeout=10.0)
+            items = res.get("data") or []
+            if not isinstance(items, list):
+                return
+            groups: list[tuple[str, str]] = []
+            for g in items:
+                if not isinstance(g, dict) or not g.get("group_id"):
+                    continue
+                gid = str(g["group_id"])
+                if self._bot_cfg.allowed_groups and gid not in self._bot_cfg.allowed_groups:
+                    continue
+                gname = str(g.get("group_name") or f"群{gid}")
+                self._group_names[gid] = gname
+                groups.append((f"group:{gid}", gname))
+            await self._dispatch_groups_sync(groups)
+        except Exception as exc:
+            logger.warning("同步 OneBot 群列表失败（不影响后续消息收发）: %s", exc)
+
     async def _handle_event(self, event: dict[str, Any]) -> None:
         self_id = str(event.get("self_id") or self._bot_cfg.self_id)
         if self_id and self_id != "0" and self._bot_cfg.self_id in ("", "0"):
             self._bot_cfg.self_id = self_id
 
         post_type = event.get("post_type")
+        if post_type == "notice":
+            await self._handle_notice_event(event, self_id)
+            return
         if post_type != "message":
             return
 
@@ -269,6 +296,29 @@ class OneBotReverseWSTransport(BaseTransport):
                 raw=event,
             )
             await self._dispatch_incoming(msg, sender_name)
+
+    async def _handle_notice_event(self, event: dict[str, Any], self_id: str) -> None:
+        """处理 OneBot v11 群成员变动通知：仅关心机器人自身的进群与退群/被踢事件。"""
+        notice_type = str(event.get("notice_type") or "")
+        target_uid = str(event.get("user_id") or "")
+        if not target_uid or target_uid != self_id:
+            return
+
+        group_id = str(event.get("group_id") or "")
+        if not group_id:
+            return
+
+        sub_type = str(event.get("sub_type") or "")
+        chat_id = f"group:{group_id}"
+
+        if notice_type == "group_increase":
+            if self._bot_cfg.allowed_groups and group_id not in self._bot_cfg.allowed_groups:
+                return
+            group_name = await self._resolve_group_name(group_id)
+            await self._dispatch_group_event("joined", chat_id, group_name, sub_type)
+        elif notice_type == "group_decrease":
+            group_name = self._group_names.pop(group_id, f"群{group_id}")
+            await self._dispatch_group_event("left", chat_id, group_name, sub_type)
 
     async def send_message(
         self,

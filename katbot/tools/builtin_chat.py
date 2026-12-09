@@ -313,6 +313,10 @@ def register_chat_tools(
         if ctx.messages_sent_count >= cfg.session.max_messages_sent:
             return "本轮已经发了不少话了，先别刷屏，准备收尾吧。"
 
+        chat_info_pre = db.get_chat(chat_id)
+        if chat_info_pre is not None and chat_info_pre.status == "left":
+            return f"你已经不在群【{chat_info_pre.name}】里了，没法发消息。"
+
         # 过时检查（Stale Check）：防止深度思考期间群聊刷屏导致答非所问
         vp = ctx.viewports.get(chat_id)
         force = bool(args.get("force", False))
@@ -489,6 +493,26 @@ def register_chat_tools(
         }
         return "本次清醒周期已收尾，状态已交接，准备进入空闲/休息。"
 
+    # ------------------------------------------------------------------
+    # Tool 9: list_chats —— 翻看自己当前所在的活跃群聊与最近私聊通讯录
+    # ------------------------------------------------------------------
+    async def handle_list_chats(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
+        limit = max(1, min(50, int(args.get("limit") or 20)))
+        chats = db.list_chats(include_left=False, limit=limit)
+        if not chats:
+            return "目前通讯录里还没有活跃的群聊或私聊记录。"
+        unread_map = {u.chat_id: u.unread_count for u in db.get_unread_summaries()}
+        now = time.time()
+        lines = []
+        for c in chats:
+            kind = "群聊" if c.chat_type == "group" else "私聊"
+            unread = unread_map.get(c.chat_id, 0)
+            u_tag = f" | {unread} 条未读" if unread > 0 else ""
+            lines.append(
+                f"- [{kind}] {c.name} ({c.chat_id}){u_tag} · 最近活跃 {format_relative_time(c.last_active_at, now)}"
+            )
+        return "当前所在的活跃会话列表：\n" + "\n".join(lines)
+
     broker.register_many(
         [
             ToolSpec(
@@ -624,6 +648,18 @@ def register_chat_tools(
                     },
                 },
                 handler=handle_listen_chat,
+                core=True,
+            ),
+            ToolSpec(
+                name="list_chats",
+                description="翻看自己目前所在的活跃群聊与最近私聊列表（已退出的群不会出现在这里），适合想主动串群看看时调用。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "description": "最多列出多少个会话（默认 20）"}
+                    },
+                },
+                handler=handle_list_chats,
                 core=True,
             ),
             ToolSpec(

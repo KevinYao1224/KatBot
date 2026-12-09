@@ -54,6 +54,22 @@ class MockTransport(BaseTransport):
         await self._dispatch_incoming(msg, chat_name)
         return msg
 
+    async def inject_group_joined(
+        self, chat_id: str, chat_name: str, detail: str = "invite"
+    ) -> None:
+        """模拟机器人刚被拉进一个新群。"""
+        await self._dispatch_group_event("joined", chat_id, chat_name, detail)
+
+    async def inject_group_left(
+        self, chat_id: str, chat_name: str, detail: str = "kick_me"
+    ) -> None:
+        """模拟机器人退出或被移出某个群。"""
+        await self._dispatch_group_event("left", chat_id, chat_name, detail)
+
+    async def inject_groups_sync(self, groups: list[tuple[str, str]]) -> None:
+        """模拟启动握手时同步全量群列表。"""
+        await self._dispatch_groups_sync(groups)
+
     async def send_message(
         self,
         chat_id: str,
