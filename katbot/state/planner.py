@@ -393,11 +393,15 @@ class ActiveBoutEnvelope:
 
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
         ts = now if now is not None else time.time()
+        elapsed = max(0.0, ts - self.started_at) if (self.active and self.started_at > 0) else 0.0
         return {
             "bout_id": self.bout_id,
             "active": self.active,
             "started_at": self.started_at,
             "planned_end_at": self.planned_end_at,
+            "elapsed_sec": round(elapsed, 1),
+            "elapsed_min": round(elapsed / 60.0, 1),
+            "planned_duration_sec": round(self.planned_duration_sec, 1),
             "planned_duration_min": round(self.planned_duration_sec / 60.0, 1),
             "remaining_min": round(self.remaining_sec(ts) / 60.0, 1),
             "bout_token_budget": round(self.bout_token_budget, 0),
@@ -1421,7 +1425,10 @@ class RhythmPlanner:
         m_cfg = self._cfg.memory
         if not m_cfg.enable_background_consolidation or m_cfg.consolidation_schedule != "sleep_nightly":
             return False
-        meta = self._db.get_state("sleep_consolidation_meta")
+        meta = (
+            self._db.get_state("sleep_consolidation_state")
+            or self._db.get_state("sleep_consolidation_meta")
+        )
         if isinstance(meta, dict):
             last_run = float(meta.get("last_run_at") or 0.0)
             if last_run > 0 and (now - last_run) < 14.0 * 3600.0:

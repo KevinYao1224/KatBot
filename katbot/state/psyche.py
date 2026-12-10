@@ -805,19 +805,33 @@ class PsycheStateManager:
     def maybe_decay(self, now: float | None = None) -> RhythmState:
         ts = now if now is not None else time.time()
         was_active = self.rhythm.state == RhythmState.ACTIVE
-        active_end_at: float | None = None
         planner = self.energy_engine.planner
-        if (
-            was_active
-            and getattr(self._energy_cfg, "planner_enabled", True)
-            and planner is not None
-        ):
-            plan = planner.evaluate(ts)
-            if plan.current_bout.active:
-                active_end_at = plan.current_bout.planned_end_at
-        new_st = self.rhythm.maybe_decay(ts, active_end_at=active_end_at)
-        if was_active and new_st != RhythmState.ACTIVE and planner is not None:
-            planner.end_active_bout(ts)
+        planner_on = bool(getattr(self._energy_cfg, "planner_enabled", True) and planner is not None)
+        if not planner_on:
+            return self.rhythm.maybe_decay(ts)
+
+        off = self.energy_engine.get_console_month_offset()
+        had_stored_bout = bool(
+            planner._parse_bout(planner._load_runtime_state(ts)["bout"]).active
+        )
+        plan = planner.evaluate(ts, month_offset=off)
+        if was_active:
+            if had_stored_bout and not plan.current_bout.active:
+                # 规划器已因到点自动结束该波次，同步把节律状态收敛回 RESTING/SLEEPING
+                self.rhythm.exit_active(ts)
+                return self.rhythm.state
+            active_end_at = (
+                plan.current_bout.planned_end_at if plan.current_bout.active else None
+            )
+            new_st = self.rhythm.maybe_decay(ts, active_end_at=active_end_at)
+            if new_st != RhythmState.ACTIVE and plan.current_bout.active:
+                planner.end_active_bout(ts, month_offset=off)
+            return new_st
+
+        new_st = self.rhythm.maybe_decay(ts)
+        if plan.current_bout.active:
+            # 防止重启或异常路径留下“rhythm=RESTING/SLEEPING 但 bout.active=True”的孤儿波次
+            planner.end_active_bout(ts, month_offset=off)
         return new_st
 
     def is_sleeping(self) -> bool:

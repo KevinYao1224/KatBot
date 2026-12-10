@@ -67,6 +67,8 @@ class CognitiveScheduler:
         self._last_error_at: float = 0.0
         self._error_backoff_base_sec: float = 2.0
         self._fatal_event: asyncio.Event = asyncio.Event()
+        self._reschedule_event: asyncio.Event = asyncio.Event()
+        self._reschedule_run_tick: bool = False
 
     @property
     def is_session_active(self) -> bool:
@@ -120,11 +122,20 @@ class CognitiveScheduler:
             last_ts = max(self._last_at_wake_by_chat.values(), default=0.0)
         return last_ts > 0.0 and (ts - last_ts) < at_cooldown
 
+    def reschedule(self, *, run_tick_now: bool = False) -> None:
+        """节律/排期/配置变更时立即打断当前长休眠等待，重新按最新节律计算下次心跳延迟。"""
+        if run_tick_now:
+            self._reschedule_run_tick = True
+        self._reschedule_event.set()
+
     async def start(self) -> None:
         if self._running:
             return
+        self._state.maybe_decay_rhythm()
         self._running = True
         self._fatal_event.clear()
+        self._reschedule_event.clear()
+        self._reschedule_run_tick = False
         self._consecutive_errors = 0
         self._main_task = asyncio.create_task(self._loop(), name="katbot-scheduler")
         self._main_task.add_done_callback(self._on_main_task_done)
@@ -191,11 +202,46 @@ class CognitiveScheduler:
         self._bus.emit_wake(signal)
         return True
 
+    async def _wait_wake_or_reschedule(self, delay: float) -> tuple[WakeSignal | None, bool]:
+        """等待唤醒信号、超时进入心跳，或被外部节律/排期变更提前打断重算延迟。
+
+        返回 `(signal, skip_tick)`：`skip_tick=True` 表示仅重算延迟不立即跑心跳。
+        """
+        if self._reschedule_event.is_set():
+            self._reschedule_event.clear()
+            run_tick = self._reschedule_run_tick
+            self._reschedule_run_tick = False
+            return None, not run_tick
+
+        wake_task = asyncio.create_task(self._bus.get_wake(timeout=delay))
+        resched_task = asyncio.create_task(self._reschedule_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {wake_task, resched_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if wake_task in done:
+                return wake_task.result(), False
+
+            self._reschedule_event.clear()
+            run_tick = self._reschedule_run_tick
+            self._reschedule_run_tick = False
+            return None, not run_tick
+        except BaseException:
+            wake_task.cancel()
+            resched_task.cancel()
+            raise
+
     async def _loop(self) -> None:
         while self._running:
             try:
                 delay = self._state.compute_next_tick_delay()
-                signal = await self._bus.get_wake(timeout=delay)
+                signal, skip_tick = await self._wait_wake_or_reschedule(delay)
                 if not self._running:
                     break
 
@@ -204,7 +250,7 @@ class CognitiveScheduler:
                     chosen = max(batch, key=lambda s: (s.priority, s.created_at))
                     # 不再强行拉入 ACTIVE：即使收到管理员/特殊私聊或 @，也由模型在 Session 中自主决定是否进入 ACTIVE
                     await self.run_session_once(chosen)
-                else:
+                elif not skip_tick:
                     await self._handle_heartbeat_tick()
                 self._consecutive_errors = 0
             except asyncio.CancelledError:

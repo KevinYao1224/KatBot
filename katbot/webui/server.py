@@ -422,6 +422,7 @@ class WebUIServer:
                 res["cost"] = self._app.cfg.llm.estimate_effective_tokens_cost(
                     amount, self._app.cfg.energy
                 )
+                self._app.scheduler.reschedule()
                 await self._write_json(writer, 200, {"ok": True, **res})
                 return
 
@@ -437,6 +438,7 @@ class WebUIServer:
                 except ValueError as exc:
                     await self._write_json(writer, 400, {"error": str(exc)})
                     return
+                self._app.scheduler.reschedule()
                 await self._write_json(
                     writer, 200, {"ok": True, **res, "state": self._build_config_state()}
                 )
@@ -467,6 +469,7 @@ class WebUIServer:
                 except (FileNotFoundError, ValueError) as exc:
                     await self._write_json(writer, 400, {"error": str(exc)})
                     return
+                self._app.scheduler.reschedule()
                 await self._write_json(
                     writer, 200, {"ok": True, **res, "state": self._build_config_state()}
                 )
@@ -524,6 +527,8 @@ class WebUIServer:
                 except Exception as exc:
                     await self._write_json(writer, 400, {"error": f"配置包导入失败: {exc}"})
                     return
+                if apply_now:
+                    self._app.scheduler.reschedule()
                 await self._write_json(
                     writer, 200, {"ok": True, **res, "state": self._build_config_state()}
                 )
@@ -1119,7 +1124,7 @@ class WebUIServer:
         now = time.time()
         state = app.state
         rhythm = state.psyche.rhythm
-        rhythm.maybe_decay(now)
+        state.maybe_decay_rhythm(now)
 
         # 同时计算非活跃态与活跃态两套 Token 双池精力配额
         e_rest = state.psyche.energy_engine.evaluate(now, is_active=False)

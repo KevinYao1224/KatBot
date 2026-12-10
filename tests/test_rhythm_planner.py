@@ -634,6 +634,109 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_7_rhythm_bout_sync_reschedule_and_webui_fields(self) -> None:
+        """验证 v1.16.2 节律与活跃波次双向一致性、调度器提前打断长休眠及 WebUI 展示字段对齐。"""
+        import asyncio
+        import time
+        import httpx
+
+        now_hr = dt.datetime.now().hour
+        cfg = _make_planner_cfg(self._tmp_dir / "t7", self._repo_root)
+        cfg.rhythm.sleep_start_hour = (now_hr + 4) % 24
+        cfg.rhythm.sleep_end_hour = (now_hr + 7) % 24
+        cfg.rhythm.active_idle_decay_sec = 120.0
+        cfg.rhythm.message_debounce_sec = 0.0
+        cfg.webui.enabled = True
+        cfg.webui.port = 0
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            await app.start()
+            assert app.webui is not None
+            base = app.webui.url
+            planner = app.state.psyche.energy_engine.planner
+            assert planner is not None
+
+            # 1. ActiveBoutEnvelope.to_dict 包含 elapsed_sec / elapsed_min / planned_duration_sec / planned_duration_min
+            t0 = time.time() - 180.0
+            bout = planner.start_active_bout(now=t0, source="console", force=True)
+            assert bout is not None
+            app.state.psyche.rhythm.enter_active(t0)
+            bd = bout.to_dict(t0 + 180.0)
+            self.assertAlmostEqual(bd["elapsed_sec"], 180.0, delta=0.5)
+            self.assertAlmostEqual(bd["elapsed_min"], 3.0, delta=0.1)
+            self.assertGreater(bd["planned_duration_sec"], 0.0)
+            self.assertAlmostEqual(bd["planned_duration_sec"] / 60.0, bd["planned_duration_min"], delta=0.2)
+
+            # 2. 空闲超过 active_idle_decay_sec 后，请求 WebUI /api/overview 必须同步收敛 rhythm 与 bout（绝不分裂）
+            async with httpx.AsyncClient(base_url=base, timeout=5.0) as client:
+                r_ov = await client.get("/api/overview")
+                self.assertEqual(r_ov.status_code, 200)
+                ov = r_ov.json()
+                self.assertEqual(ov["psyche"]["rhythm"]["state"], "resting")
+                self.assertFalse(ov["rhythm_plan"]["current_bout"]["active"])
+
+                # 3. 反向一致性：波次自然到期时 maybe_decay_rhythm 必须把 ACTIVE 同步切回 RESTING
+                t_exp = time.time() - 3600.0
+                b2 = planner.start_active_bout(now=t_exp, source="console", force=True)
+                assert b2 is not None
+                app.state.psyche.rhythm.enter_active(time.time())
+                self.assertEqual(app.state.psyche.rhythm.state.value, "active")
+                app.state.maybe_decay_rhythm(time.time())
+                self.assertEqual(app.state.psyche.rhythm.state.value, "resting")
+                self.assertFalse(planner.evaluate().current_bout.active)
+
+                # 4. 孤儿波次自愈：若数据库残留 active bout 但 rhythm=RESTING，maybe_decay_rhythm 自动收口
+                b3 = planner.start_active_bout(now=time.time(), source="console", force=True)
+                assert b3 is not None
+                self.assertEqual(app.state.psyche.rhythm.state.value, "resting")
+                app.state.maybe_decay_rhythm(time.time())
+                self.assertFalse(planner.evaluate().current_bout.active)
+
+                # 5. sleep_consolidation_state 键名对齐：已执行夜间整理后不再重复预留 sleep_reserve_tokens
+                app.db.set_state(
+                    "sleep_consolidation_state",
+                    {"last_run_at": time.time(), "last_run_day": "2026-12-10", "last_stats": {}},
+                )
+                self.assertFalse(planner._sleep_consolidation_needed(time.time()))
+
+                # 6. 调度器处于长 RESTING 休眠时，WebUI 点击 start_bout 应立即打断休眠并在短时间内触发活跃心跳唤醒
+                app.db.upsert_chat("group:777", "group", "节律测试群")
+                app.db.append_message(
+                    Message(
+                        chat_id="group:777",
+                        chat_type="group",
+                        sender_id="u1",
+                        sender_name="阿明",
+                        content="有人在吗",
+                        created_at=time.time() - 10.0,
+                    )
+                )
+                r_start = await client.post(
+                    "/api/console/action",
+                    json={"action": "planner_action", "sub_action": "start_bout"},
+                )
+                self.assertEqual(r_start.status_code, 200)
+                self.assertEqual(r_start.json()["rhythm_state"], "active")
+                self.assertTrue(r_start.json()["plan"]["current_bout"]["active"])
+
+                # 等待至多 2 秒，确认调度器被 reschedule 打断长休眠并执行了至少 1 轮唤醒（而非卡死 45 分钟）
+                woke = False
+                for _ in range(40):
+                    lw = app.state.short_term.load_last_wake()
+                    if lw is not None and lw.started_at > 0:
+                        woke = True
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue(woke, "手动开启活跃波次后调度器应立即打断长休眠并执行心跳唤醒")
+
+                # 7. 前端模板使用 elapsed_min / planned_duration_min 与 sc.pending_spans
+                html = (await client.get("/")).text
+                self.assertIn("bout.elapsed_min", html)
+                self.assertIn("bout.planned_duration_min", html)
+                self.assertIn("sc.pending_spans", html)
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

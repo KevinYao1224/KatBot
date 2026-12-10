@@ -1,6 +1,6 @@
-# KatBot v1.16.1 — Agent 开发交接与项目总览
+# KatBot v1.16.2 — Agent 开发交接与项目总览
 
-> **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前 `v1.16.1` 已落地基线及后续计划。具体架构图、表结构与实现细节请直接阅读 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
+> **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前 `v1.16.2` 已落地基线及后续计划。具体架构图、表结构与实现细节请直接阅读 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
 
 ---
 
@@ -40,7 +40,7 @@
 
 ---
 
-## 3. 当前基线与核心模块（v1.16.1）
+## 3. 当前基线与核心模块（v1.16.2）
 
 ### 3.1 当前行为与系统基线
 - **预算与节律（`RhythmPlanner` + `VariantCostEstimator`）**：已彻底撤除旧虚拟社交电量、四池 ODE、5h/小憩滞回锁与 `15m` 防刷屏刹车；改为两层第一性原理变体单耗估算（静态底盘 + `rest_peek` / `rest_light` / `direct_call` / `active_turn` / `sleep_consolidate` 五类变体在线 Winsorize EMA 校准，支持 `[calibration].variants_json` 配置包共享）+ 星期/昼夜加权日额度（默认周末 `1.5x`、安静日结余 100% 滚入剩余月池）+ 会话后滚动节律规划（`ActiveBoutEnvelope` 活跃波次、`ACTIVE_ARMED` 0-Token 蓄势点火、冷场假启动保护、`RESTING` 轻巡检 + `enter_active` 提前兑换波次）。
@@ -63,7 +63,7 @@
 | **五层提示词与子代理** | `katbot/prompts/` (`manager.py`, `catalog.py`, `preview.py`), `katbot/subagents/registry.py`, `prompts/Basic/`, `prompts/SleepyCat/` | 五层正交包结构 + `subagents/`（`skim_chat`、`sleep_consolidate`、`memory_extract`、`memory_dedup`）；`pack.toml` 多级 `extends`、`{other.md}` / `{Basic/...}` 引用、`{{#if}}` 条件块、`tools/overrides.toml` 描述覆写、热重载与场景只读预览 |
 | **工具、Skill 与源码扩展** | `katbot/tools/` (`registry.py`, `builtin_chat.py`, `builtin_memory.py`), `katbot/skills/manager.py`, `skills/`, `katbot/capabilities/` | 12 个常驻核心工具（`read_chat`/`glance_keyword`/`send_message`/`react_or_poke`/`listen_chat`/`close_session`/`load_skill`/`memory`/`note_impression`/`check_person`/`update_person_impression`/`rename_person`，支持单步只读 `asyncio.gather` 并发）+ `skills/*.md` 渐进式按需挂载 + `Capability` 源码扩展 |
 | **内置四台 WebUI** | `katbot/webui/` (`server.py`, `console_routes.py`, `prompt_routes.py`, `dashboard.html`) | 纯标准库 `asyncio`（默认 `127.0.0.1:3090`，内置 CSRF 防护）：**监控台**（节律/预算推演/用量/记忆检索与全量清空/用户画像/会话/轨迹）、**配置台**（参数热改/配置包/v3 状态包）、**提示词工坊**（五层文件树/DAG 引用透视/Tools & Skills/Subagents/全量场景模拟器与 Diff）、**调试台**（状态干预/睡眠整理/批量清空记忆与档案/Console Message/审计日志） |
-| **仿真与自动化测试** | `katbot/cli_sim.py`, `tests/`（20 个按领域拆分的测试文件，131 项离线用例） | 离线 CLI 仿真器（`--sim` / `--real-llm`）；全领域回归覆盖入站路由、QQ 表情、视野与引用护栏、节律预算规划器、思考档位、昼夜记忆、Prompt Studio、状态恢复与 WebUI 接口 |
+| **仿真与自动化测试** | `katbot/cli_sim.py`, `tests/`（20 个按领域拆分的测试文件，132 项离线用例） | 离线 CLI 仿真器（`--sim` / `--real-llm`）；全领域回归覆盖入站路由、QQ 表情、视野与引用护栏、节律预算规划器、思考档位、昼夜记忆、Prompt Studio、状态恢复与 WebUI 接口 |
 
 **当前线上基线**：测试云主机 `ubuntu@118.25.94.205` 目录 `~/QQBot/katbot`（systemd 用户服务 `qqbot-katbot.service`，私有 `config.toml`/`models.toml` 留存本机），主/速览/记忆模型为 `qwen3.8-flash`，Embedding 为硅基流动 `BAAI/bge-m3`。
 

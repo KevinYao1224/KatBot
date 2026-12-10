@@ -1,4 +1,4 @@
-# KatBot `v1.16.1`
+# KatBot `v1.16.2`
 
 一个独立、极简、拟人化、非工具向的实验性 QQ 机器人运行时（Python `asyncio` + 单文件 SQLite WAL）。
 

@@ -2003,8 +2003,8 @@
         statusHeadline = '月预算已耗尽';
         statusPill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(239,68,68,0.16);color:#f87171">⛔ 本月额度已用完，暂停所有计费调用</div>`;
       } else if (bout.active) {
-        const elapMin = Math.round((bout.elapsed_sec || 0) / 60);
-        const totMin = Math.max(1, Math.round((bout.planned_duration_sec || 1200) / 60));
+        const elapMin = Math.round(bout.elapsed_min != null ? Number(bout.elapsed_min) : ((bout.elapsed_sec || 0) / 60));
+        const totMin = Math.max(1, Math.round(bout.planned_duration_min != null ? Number(bout.planned_duration_min) : ((bout.planned_duration_sec || 1200) / 60)));
         statusHeadline = `活跃中 ${elapMin}/${totMin}m`;
         statusPill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(52,211,153,0.14);color:#34d399">🔥 波次 #${bout.bout_id || 1} 水群中：已发 ${bout.messages_sent || 0} 句 (${bout.turns_count || 0} 轮) · 波次余量 ${Math.round(bout.remaining_tokens || 0).toLocaleString()} eff</div>`;
       } else if (plan.is_sleeping_window) {
@@ -2086,7 +2086,7 @@
           <div class="kv"><div class="k">今日有效额度 (${esc(plan.awake_day_key || '-')}${plan.fed_today > 0 ? ` · 含投喂+${Number(plan.fed_today).toLocaleString()}` : ''})</div><div class="v">${Math.round(dayEff).toLocaleString()} eff（已用 ${Math.round(plan.used_today || 0).toLocaleString()} · 剩 ${Math.round(dayRem).toLocaleString()}）</div></div>
           <div class="kv"><div class="k">今日剩余预算四分池</div><div class="v" style="font-size:12px">活跃 ${Math.round(plan.planned_active_budget_tokens || 0).toLocaleString()} · 巡检 ${Math.round(plan.planned_rest_budget_tokens || 0).toLocaleString()} · @预留 ${Math.round(plan.reactive_reserve_tokens || 0).toLocaleString()} · 睡眠整理 ${Math.round(plan.sleep_reserve_tokens || 0).toLocaleString()}</div></div>
           <div class="kv"><div class="k">单次活跃波次包络 & 休息巡检节拍</div><div class="v">${Math.round(plan.effective_bout_minutes || 0)} 分钟 (~${Math.round(plan.per_bout_token_budget || 0).toLocaleString()} eff) · 休息每 ${plan.rest_tick_min ?? '-'} 分钟巡检 (约剩 ${Math.round(plan.expected_rest_peeks_remaining || 0)} 次)</div></div>
-          <div class="kv"><div class="k">夜间睡眠整理 & 主动挑话题</div><div class="v" style="font-size:12px">待整理片段 ${sc.unconsolidated_count ?? 0} 条 · 主动话题 ${pro.enabled ? `今日 ${pro.today_count}/${pro.target_per_day} (${proTop})` : '已关闭'}</div></div>
+          <div class="kv"><div class="k">夜间睡眠整理 & 主动挑话题</div><div class="v" style="font-size:12px">待整理片段 ${sc.pending_spans ?? sc.unconsolidated_count ?? 0} 条 · 主动话题 ${pro.enabled ? `今日 ${pro.today_count}/${pro.target_per_day} (${proTop})` : '已关闭'}</div></div>
         </div>
         ${variantsRowsHtml ? `
           <div class="kpi-label" style="margin-bottom:5px">5 类会话变体单耗估算表（静态提示词+工具底盘 ${plan.static_prefix_tokens || 0} tok · 随提示词/思考档位自动联动 + 实测 EMA 校准）</div>

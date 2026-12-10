@@ -1,4 +1,4 @@
-# KatBot 架构设计文档（v1.16.1）
+# KatBot 架构设计文档（v1.16.2）
 
 > **项目定位**：一个独立、轻量、拟人化、非工具向的实验性 QQ 机器人运行时（Standalone Cognitive Bot Runtime）。  
 > **核心理念**：以“坦荡知道自己由 LLM 驱动的普通群友机器人”为定位，不采用“来一条消息就回一条”的被动客服管线，而是通过**异步双平面解耦**、**第一性原理预算与节律规划**、**三层有限视野**与**昼夜双轨主观记忆**驱动有界生命周期的 Agent Session。  
@@ -195,7 +195,7 @@ stateDiagram-v2
 
 ---
 
-## 5. 目录结构（v1.16.1）
+## 5. 目录结构（v1.16.2）
 
 ```text
 KatBot/
@@ -205,7 +205,7 @@ KatBot/
 ├── AGENTS.md                   # 开发者与 AI Agent 交接总览与不可违背红线
 ├── README.md                   # 项目简介、快速上手与常用 CLI 命令
 ├── docs/
-│   └── ARCHITECTURE.md         # 本文档：v1.16.1 完整架构设计说明
+│   └── ARCHITECTURE.md         # 本文档：v1.16.2 完整架构设计说明
 ├── prompts/                    # 五层正交提示词包（Basic 基础包 + 扩展包）
 │   ├── README.md
 │   ├── Basic/                  # persona / harness / tools / state / context / subagents
@@ -231,5 +231,5 @@ KatBot/
 │   ├── capabilities/           # 源码级极简 Capability 扩展基类与示例（fun_dice.py）
 │   ├── runtime/                # SessionPolicy、Rhythm、Scheduler、WakeContextBuilder、SessionRunner
 │   └── webui/                  # 纯 asyncio 四台 WebUI（server / console_routes / prompt_routes / dashboard.html）
-└── tests/                      # 20 个按领域拆分的离线自动化测试模块（131 项用例）
+└── tests/                      # 20 个按领域拆分的离线自动化测试模块（132 项用例）
 ```

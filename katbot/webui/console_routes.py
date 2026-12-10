@@ -77,6 +77,8 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
             wake_now=wake_now,
             summary=console_message or f"开发者刚通过调试台投喂了 +{amount:,} Token",
         )
+        if not woke:
+            app.scheduler.reschedule()
         return {"ok": True, "action": action, "woke_now": woke, **res}
 
     if action == "mood_adjust":
@@ -140,6 +142,8 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
         woke = _maybe_trigger_wake(
             app, wake_now=wake_now, summary=console_message or "开发者在调试台调整了你的精力额度"
         )
+        if not woke:
+            app.scheduler.reschedule()
         return {"ok": True, "action": action, "woke_now": woke, **res}
 
     if action in ("memory_add", "memory_update", "memory_delete"):
@@ -207,6 +211,8 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
         woke = _maybe_trigger_wake(
             app, wake_now=wake_now, summary=console_message or "开发者在调试台切换了你的节律状态"
         )
+        if not woke:
+            app.scheduler.reschedule(run_tick_now=(res.get("rhythm_state") == "active"))
         return {"ok": True, "action": action, "woke_now": woke, **res}
 
     if action == "console_message":
@@ -242,9 +248,11 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
         bout_dict: dict[str, Any] | None = None
 
         if sub == "start_bout":
-            app.state.psyche.rhythm.enter_active(now)
             bout = planner.start_active_bout(now=now, source="console", month_offset=off, force=True)
-            bout_dict = bout.to_dict(now) if bout is not None else None
+            if bout is None:
+                raise ValueError("本月预算已耗尽，无法开启新的活跃波次")
+            app.state.psyche.rhythm.enter_active(now)
+            bout_dict = bout.to_dict(now)
             plan = planner.evaluate(now=now, month_offset=off)
         elif sub == "end_bout":
             if app.state.psyche.rhythm.state == RhythmState.ACTIVE:
@@ -275,6 +283,8 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
             wake_now=wake_now,
             summary=console_message or f"开发者在调试台执行了节律规划操作 ({sub})",
         )
+        if not woke:
+            app.scheduler.reschedule(run_tick_now=(sub == "start_bout"))
         return {
             "ok": True,
             "action": action,

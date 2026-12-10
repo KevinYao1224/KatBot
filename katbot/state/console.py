@@ -812,18 +812,25 @@ class DeveloperConsoleManager:
         if key not in mapping:
             raise ValueError("target_state 仅支持 active / resting / sleeping")
         new_st = mapping[key]
-        rhythm.state = new_st
-        rhythm._one_shot_override_sec = None
         planner = self._psyche.energy_engine.planner
+        planner_on = bool(getattr(self._cfg.energy, "planner_enabled", True) and planner is not None)
         st_bat = self._psyche.energy_engine._load_battery(ts)
         if new_st == RhythmState.ACTIVE:
+            if planner_on and planner is not None:
+                bout = planner.start_active_bout(
+                    ts, source="console", month_offset=st_bat.month_offset, force=True
+                )
+                if bout is None:
+                    raise ValueError("本月预算已耗尽，无法切入 ACTIVE 活跃状态")
+            rhythm.state = new_st
+            rhythm._one_shot_override_sec = None
             rhythm.active_since = ts
             rhythm.last_interaction_at = ts
-            if planner is not None:
-                planner.start_active_bout(ts, source="console", month_offset=st_bat.month_offset, force=True)
         else:
+            rhythm.state = new_st
+            rhythm._one_shot_override_sec = None
             rhythm.active_since = 0.0
-            if planner is not None:
+            if planner_on and planner is not None:
                 planner.end_active_bout(ts, month_offset=st_bat.month_offset)
 
         changes = {"rhythm": {"before": before_state, "after": new_st.value}}
