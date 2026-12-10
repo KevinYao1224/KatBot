@@ -197,7 +197,7 @@ consolidation_batch_min_msgs = 16
 # tokens_per_peek = 6000.0
 # source_model = "qwen3.8-flash"
 # prompt_pack = "Basic"
-# thinking_mode = "dynamic"
+# thinking_mode = "low|active:medium,multi_chat:medium"
 # sample_waves = 10.0
 
 [profiles]
@@ -267,6 +267,28 @@ max_listen_calls_group = 1
 max_listen_calls_private = 3
 # 思考期间群里突然新刷超过该条数时触发过时提醒
 stale_check_threshold = 12
+
+[thinking]
+# 基于场景的思考档位策略（全量以 low 为基准点；可选值："off" | "minimal" | "low" | "medium" | "high"）
+# 1. 主对话基础档位（覆盖项留空 "" 表示继承 default）
+default = "low"
+resting_heartbeat = ""        # RESTING 普通心跳巡检（默认跟随 low；省钱可改 "off" / "minimal"）
+direct_call = ""              # 群 @Bot / 普通私聊 / 特别关注私聊
+admin = ""                    # 开发者私聊 / 群 @
+proactive = ""                # 主动挑起话题 / 计划提醒到点
+# 2. 复杂场景自动提档（与基础档位取更高者；留空 "" 表示不额外提档）
+active = "medium"             # 处于 ACTIVE 活跃水群状态时
+multi_chat = "medium"         # 并发处理 >= 2 个活跃会话（多群并发唤醒 / 跨群回复）时
+multi_step = ""               # 进入 Step 2+ 深入回合时
+# 3. 后台子任务独立档位
+sleep_consolidate = "medium"  # 深夜全局睡眠记忆整理（每天最多 1 次）
+memory_consolidate = "off"    # 日间/按次常规记忆巩固
+skim = "off"                  # read_chat(action="skim") 中景速览压缩
+# 4. Qwen / DeepSeek-v3 等 budget 类模型各档位 Token 上限
+budget_minimal = 256
+budget_low = 512
+budget_medium = 1536
+budget_high = 4096
 
 [memory]
 enable_background_consolidation = true

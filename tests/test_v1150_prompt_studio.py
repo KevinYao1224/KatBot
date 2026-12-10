@@ -75,7 +75,7 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
         """验证五层结构 DAG 剖析、正反向引用、{{#if}} 条件块与草稿溯源渲染。"""
         from katbot import __version__
 
-        self.assertEqual(__version__, "1.15.0")
+        self.assertEqual(__version__, "1.15.1")
         pm = PromptManager(PromptsConfig(base_dir=self._prompts_dir, pack="SleepyCat"))
         self.assertEqual(pm.validate_all(), [])
 

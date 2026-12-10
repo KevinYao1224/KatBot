@@ -6,8 +6,9 @@ import json
 import logging
 from typing import Any
 
-from ..config import LLMConfig
+from ..config import LLMConfig, LLMRouteConfig, ThinkingConfig
 from .base import BaseLLMClient, LLMBudgetExhausted, LLMResponse, ToolCall
+from .thinking import normalize_thinking_level, thinking_budget_for_level
 
 logger = logging.getLogger(__name__)
 
@@ -15,8 +16,13 @@ logger = logging.getLogger(__name__)
 class OpenAICompatibleLLMClient(BaseLLMClient):
     """支持 OpenAI / DeepSeek / Qwen / OpenCode-Zen 等兼容接口的异步客户端。"""
 
-    def __init__(self, cfg: LLMConfig) -> None:
+    def __init__(
+        self,
+        cfg: LLMConfig,
+        thinking_cfg: ThinkingConfig | None = None,
+    ) -> None:
         self._cfg = cfg
+        self._thinking_cfg = thinking_cfg
         self._client: Any = None
 
     def _ensure_client(self) -> Any:
@@ -49,14 +55,51 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         call_override: bool | None,
         route_default: bool | None,
     ) -> bool | None:
+        if route_default is False:
+            return False
         if call_override is not None:
             return bool(call_override)
         if route_default is not None:
             return bool(route_default)
-        # 后台子模型（memory / skim）默认关闭深度思考，防止单次后台调用烧掉数千思考 Token
+        # 后台子模型（memory / skim）未显式传档位时默认关闭思考
         if role in ("memory", "skim"):
             return False
         return None
+
+    def _resolve_thinking_spec(
+        self,
+        role: str,
+        route: LLMRouteConfig,
+        thinking_level: str | None,
+        enable_thinking: bool | None,
+    ) -> tuple[str | None, int | None]:
+        """解析最终生效的 `(level, qwen_budget)`。
+
+        优先级：
+        1. 路由硬总闸 `route.enable_thinking is False` -> 强制 `("off", 0)`；
+        2. 调用方显式传入的 `thinking_level`（由 `[thinking]` 场景策略算出）；
+        3. 兼容旧调用的 `enable_thinking` / `route.enable_thinking` / 角色默认。
+        """
+        if route.enable_thinking is False:
+            return "off", 0
+        if thinking_level is not None and str(thinking_level).strip():
+            lv = normalize_thinking_level(thinking_level, default="low")
+            budget = thinking_budget_for_level(
+                self._thinking_cfg,
+                lv,
+                route_budget=route.thinking_budget,
+            )
+            return lv, budget
+        flag = self._resolve_thinking_flag(role, enable_thinking, route.enable_thinking)
+        if flag is None:
+            return None, None
+        if not flag:
+            return "off", 0
+        lv = normalize_thinking_level(route.thinking_effort, default="low")
+        if lv == "off":
+            lv = "low"
+        budget = max(0, int(route.thinking_budget or 0))
+        return lv, budget
 
     async def chat(
         self,
@@ -67,6 +110,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         temperature: float | None = None,
         max_tokens: int | None = None,
         enable_thinking: bool | None = None,
+        thinking_level: str | None = None,
         usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
         route = self._cfg.route(role)
@@ -85,17 +129,17 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        think_flag = self._resolve_thinking_flag(role, enable_thinking, route.enable_thinking)
+        resolved_level, resolved_budget = self._resolve_thinking_spec(
+            role, route, thinking_level, enable_thinking
+        )
         think_mode = self._resolve_thinking_mode(route.model, route.thinking_param_mode)
-        if think_flag is not None and think_mode == "qwen":
-            payload["enable_thinking"] = think_flag
-            if think_flag and int(route.thinking_budget or 0) > 0:
-                payload["thinking_budget"] = int(route.thinking_budget)
-        elif think_flag is not None and think_mode == "openai":
-            effort = str(route.thinking_effort or "low").strip().lower()
-            if effort not in ("minimal", "low", "medium", "high"):
-                effort = "low"
-            payload["reasoning_effort"] = effort if think_flag else "none"
+        if resolved_level is not None and think_mode == "qwen":
+            think_on = resolved_level != "off"
+            payload["enable_thinking"] = think_on
+            if think_on and resolved_budget and int(resolved_budget) > 0:
+                payload["thinking_budget"] = int(resolved_budget)
+        elif resolved_level is not None and think_mode == "openai":
+            payload["reasoning_effort"] = "none" if resolved_level == "off" else resolved_level
 
         self._check_request_guard()
         client = self._ensure_client()
@@ -118,8 +162,11 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
 
         meta_out = dict(usage_meta or {})
-        if "thinking_enabled" not in meta_out:
-            meta_out["thinking_enabled"] = bool(think_flag) if think_flag is not None else (reasoning_tokens > 0)
+        if resolved_level is not None:
+            meta_out["thinking_level"] = resolved_level
+            meta_out["thinking_enabled"] = resolved_level != "off"
+        elif "thinking_enabled" not in meta_out:
+            meta_out["thinking_enabled"] = reasoning_tokens > 0
 
         self._emit_usage(
             role=role,

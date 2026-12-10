@@ -53,14 +53,21 @@ class MockLLMClient(BaseLLMClient):
         temperature: float | None = None,
         max_tokens: int | None = None,
         enable_thinking: bool | None = None,
+        thinking_level: str | None = None,
         usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
+        eff_enable = (
+            (str(thinking_level).strip().lower() not in ("", "off", "none"))
+            if thinking_level is not None
+            else enable_thinking
+        )
         self.call_history.append(
             {
                 "role": role,
                 "messages": list(messages),
                 "tools": tools,
-                "enable_thinking": enable_thinking,
+                "enable_thinking": eff_enable,
+                "thinking_level": thinking_level,
                 "usage_meta": dict(usage_meta or {}),
             }
         )
@@ -87,8 +94,10 @@ class MockLLMClient(BaseLLMClient):
             resp = self._script.popleft()
             if resp.usage:
                 meta_out = dict(usage_meta or {})
+                if thinking_level is not None and "thinking_level" not in meta_out:
+                    meta_out["thinking_level"] = str(thinking_level).strip().lower()
                 if "thinking_enabled" not in meta_out:
-                    meta_out["thinking_enabled"] = bool(enable_thinking)
+                    meta_out["thinking_enabled"] = bool(eff_enable)
                 self._emit_usage(
                     role=role,
                     model="mock-llm",

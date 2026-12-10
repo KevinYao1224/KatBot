@@ -1024,6 +1024,11 @@
           <div class="form-grid" id="cfg-session-form"></div>
         </div>
       </div>
+      <div class="card">
+        <div class="card-title"><span>思考档位策略（Thinking Tiers）</span><span class="badge b-purple">全量 low 基准 · 场景自动提/降档</span></div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px">统一控制主对话与后台子任务的 CoT 思考量（自动映射到 Qwen thinking_budget 与 OpenAI/Claude/DS-v4 reasoning_effort）；提档场景与基础档位取更高者。</div>
+        <div class="form-grid" id="cfg-thinking-form"></div>
+      </div>
       <div class="grid-2">
         <div class="card">
           <div class="card-title"><span>三层翻阅视野与动态扩界（Horizon）</span><span class="badge b-purple">近景 / 中景 / 动态倍率</span></div>
@@ -2579,6 +2584,16 @@
         if (f.type === 'bool') {
           return `<label class="field-check"><input type="checkbox" id="${prefix}-${f.k}" ${val ? 'checked' : ''} /> ${esc(f.label)}</label>`;
         }
+        if (f.type === 'select') {
+          const cur = String(val ?? '');
+          const opts = (f.options || []).map((o) => `<option value="${esc(o.v)}" ${cur === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+          return `
+            <div class="field">
+              <label><span>${esc(f.label)}</span><span class="mono muted">${esc(f.k)}</span></label>
+              <select id="${prefix}-${f.k}">${opts}</select>
+            </div>
+          `;
+        }
         return `
           <div class="field">
             <label><span>${esc(f.label)}</span><span class="mono muted">${esc(f.k)}</span></label>
@@ -2594,6 +2609,7 @@
         const el = $(`${prefix}-${f.k}`);
         if (!el) continue;
         if (f.type === 'bool') out[f.k] = Boolean(el.checked);
+        else if (f.type === 'select') out[f.k] = String(el.value ?? '');
         else if (f.type === 'int') out[f.k] = parseInt(el.value || '0', 10);
         else out[f.k] = parseFloat(el.value || '0');
       }
@@ -2683,8 +2699,36 @@
       { k: 'rolling_compact_enabled', label: '启用滚动 Compact 定长循环 (O(N))', type: 'bool' },
       { k: 'compact_max_chars', label: '滚动工作记忆字数上限 (默认400)', type: 'int', step: 50 },
       { k: 'compact_breadcrumb_steps', label: '近期动作流水保留步数', type: 'int', step: 1 },
-      { k: 'dynamic_thinking_enabled', label: '模型自主按需开启 Thinking (Step1关闭)', type: 'bool' },
       { k: 'active_window_token_budget', label: '单次 ACTIVE 窗口软预算 (eff Token)', type: 'int', step: 5000 },
+    ];
+
+    const THINKING_TIER_OPTS = [
+      { v: 'off', label: 'off（关闭思考）' },
+      { v: 'minimal', label: 'minimal（极轻思考）' },
+      { v: 'low', label: 'low（低档 · 推荐基准）' },
+      { v: 'medium', label: 'medium（中档）' },
+      { v: 'high', label: 'high（高档）' },
+    ];
+    const THINKING_OVERRIDE_OPTS = [
+      { v: '', label: '（继承 default 基准）' },
+      ...THINKING_TIER_OPTS,
+    ];
+    const THINKING_FIELDS = [
+      { k: 'default', label: '主对话全量基准档位', type: 'select', options: THINKING_TIER_OPTS },
+      { k: 'resting_heartbeat', label: '休息期普通心跳巡检（可单独降档）', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'direct_call', label: '群 @Bot / 私聊唤醒', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'admin', label: '开发者私聊 / 群 @', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'proactive', label: '主动挑起话题 / 计划到点', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'active', label: 'ACTIVE 活跃水群状态（自动提档）', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'multi_chat', label: '多群并发 / 跨群回复 >=2 会话（自动提档）', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'multi_step', label: 'Step 2+ 多步深入回合（自动提档）', type: 'select', options: THINKING_OVERRIDE_OPTS },
+      { k: 'sleep_consolidate', label: '深夜全局睡眠记忆整理（每天≤1次）', type: 'select', options: THINKING_TIER_OPTS },
+      { k: 'memory_consolidate', label: '日间/实时常规记忆巩固', type: 'select', options: THINKING_TIER_OPTS },
+      { k: 'skim', label: '中景聊天速览压缩 (skim)', type: 'select', options: THINKING_TIER_OPTS },
+      { k: 'budget_minimal', label: 'Qwen/DS-v3 minimal 上限 (tok)', type: 'int', step: 64 },
+      { k: 'budget_low', label: 'Qwen/DS-v3 low 上限 (tok)', type: 'int', step: 64 },
+      { k: 'budget_medium', label: 'Qwen/DS-v3 medium 上限 (tok)', type: 'int', step: 128 },
+      { k: 'budget_high', label: 'Qwen/DS-v3 high 上限 (tok)', type: 'int', step: 256 },
     ];
 
     const HORIZON_FIELDS = [
@@ -2821,6 +2865,7 @@
       const cfg = data.config || {};
       renderFormFields('cfg-rhythm-form', 'cr', RHYTHM_FIELDS, cfg.rhythm || {});
       renderFormFields('cfg-session-form', 'cs', SESSION_FIELDS, cfg.session || {});
+      renderFormFields('cfg-thinking-form', 'ct', THINKING_FIELDS, cfg.thinking || {});
       renderFormFields('cfg-horizon-form', 'ch', HORIZON_FIELDS, cfg.horizon || {});
       const pmBox = $('cfg-profiles-memory-form');
       pmBox.innerHTML = '';
@@ -3519,7 +3564,7 @@
           <div class="muted" style="font-size:12.5px;margin-bottom:10px">${esc(s.description)}</div>
           <div class="kv-grid" style="margin-bottom:10px">
             <div class="kv"><div class="k">绑定模型（role: ${esc(s.llm_role)}）</div><div class="v">${esc(s.model)}</div></div>
-            <div class="kv"><div class="k">默认采样与长度</div><div class="v">T=${s.default_temperature} · max=${s.default_max_tokens}</div></div>
+            <div class="kv"><div class="k">默认采样、长度与思考档位</div><div class="v">T=${s.default_temperature} · max=${s.default_max_tokens} · 思考=${esc(s.thinking_level || 'off')}</div></div>
             <div class="kv"><div class="k">提示词模板</div><div class="v">${esc(s.resolved_pack || state.psPack)}/${esc(s.resolved_path)}</div></div>
             <div class="kv"><div class="k">输出契约</div><div class="v">${esc(s.output_format.toUpperCase())}</div></div>
           </div>
@@ -3864,11 +3909,19 @@
         `;
       }).join('');
 
+      const levelSummary = (th.by_level || []).length
+        ? (th.by_level || []).map((lv) => `${lv.level}:${lv.calls}次(${lv.share_pct}%)`).join(' · ')
+        : `开启 ${(th.overall_rate * 100).toFixed(1)}%`;
+      const sceneRows = (th.by_scene || []).length
+        ? (th.by_scene || []).slice(0, 6).map((sc) => `${esc(sc.scene)}(${esc(sc.level)})×${sc.calls}`).join(' · ')
+        : '暂无场景分布';
+
       box.innerHTML = `
         <div class="kv-grid" style="margin-bottom:10px">
           <div class="kv">
-            <div class="k">模型主动开启 Thinking 比例（Step 2+）</div>
-            <div class="v">${(th.request_rate * 100).toFixed(1)}% <span class="muted" style="font-size:12px">(${th.requested_steps}/${th.eligible_steps} 可选步 · 全局 ${(th.overall_rate * 100).toFixed(1)}%)</span></div>
+            <div class="k">思考档位分布（主对话 + 子任务）</div>
+            <div class="v" style="font-size:13px">${esc(levelSummary)}</div>
+            <div class="muted" style="font-size:11px;margin-top:2px">场景：${sceneRows}</div>
           </div>
           <div class="kv">
             <div class="k">单步均耗对比（开思考 vs 不思考）</div>
@@ -4020,6 +4073,7 @@
         const res = await postJson('/api/config', {
           rhythm: collectFormFields('cr', RHYTHM_FIELDS),
           session: collectFormFields('cs', SESSION_FIELDS),
+          thinking: collectFormFields('ct', THINKING_FIELDS),
           horizon: collectFormFields('ch', HORIZON_FIELDS),
           profiles: collectFormFields('cp', PROFILE_FIELDS),
           memory: collectFormFields('cm', MEMORY_FIELDS),
@@ -4027,7 +4081,7 @@
         state.configState = res.state;
         renderConfigRhythm(res.state);
         renderConfigCost(res.state);
-        showToast('toast-cfg-rhythm', true, '活跃节律、单轮预算、视野与 @ 门控配置已热生效并持久化！');
+        showToast('toast-cfg-rhythm', true, '节律、思考档位策略、单轮预算、视野与 @ 门控配置已热生效并持久化！');
       } catch (e) {
         showToast('toast-cfg-rhythm', false, `保存失败：${e.message}`);
       }

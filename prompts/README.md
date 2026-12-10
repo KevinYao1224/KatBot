@@ -15,7 +15,7 @@ prompts/
 │   │   ├── voice.md                # 说话手感、节奏与少量范例
 │   │   └── relations.md            # 对开发者、熟人与群友的态度
 │   ├── harness/                    # 【2. 框架理解与响应层】KatBot 运行时机制
-│   │   ├── runtime_model.md        # CoT 不可见、滚动 memo、按需思考、安全边界
+│   │   ├── runtime_model.md        # CoT 不可见、滚动 memo、安全边界
 │   │   ├── social_pacing.md        # 区分对象、主动接茬、连发与潜水准则
 │   │   ├── wake_active.md          # 活跃期醒来行动指引
 │   │   ├── wake_resting.md         # 休息期醒来行动指引

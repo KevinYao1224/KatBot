@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..llm.thinking import resolve_subtask_thinking
+
 if TYPE_CHECKING:
     from ..config import KatBotConfig
     from ..prompts.manager import PromptManager
@@ -157,6 +159,12 @@ class SubagentRegistry:
                 if rp and rrel:
                     resolved_pack = rp
                     resolved_rel = rrel.as_posix()
+            subtask_key = (
+                "skim"
+                if spec.id == "skim_chat"
+                else ("sleep_consolidate" if spec.id == "sleep_consolidate" else "memory_consolidate")
+            )
+            th_level, _ = resolve_subtask_thinking(getattr(cfg, "thinking", None), subtask_key)
             out.append(
                 {
                     "id": spec.id,
@@ -165,6 +173,7 @@ class SubagentRegistry:
                     "llm_role": spec.llm_role,
                     "model": route.model,
                     "source": route.source,
+                    "thinking_level": th_level,
                     "prompt_key": spec.prompt_key,
                     "prompt_path": rel_path,
                     "resolved_pack": resolved_pack,

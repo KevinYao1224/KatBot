@@ -21,8 +21,9 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..config import BotIdentityConfig, HorizonConfig, MemoryConfig
+from ..config import BotIdentityConfig, HorizonConfig, MemoryConfig, ThinkingConfig
 from ..llm.base import BaseLLMClient
+from ..llm.thinking import resolve_subtask_thinking
 from ..store.db import KatBotDB, tokenize_for_fts, unpack_embedding
 from ..store.models import HandoffState, MemoryItem, ObservedSpan, PlanItem, SessionClosedEvent
 from ..utils import format_relative_time
@@ -179,6 +180,7 @@ class LongTermMemoryState:
         short_term: ShortTermStateManager | None = None,
         *,
         profiles: PeopleStateManager | None = None,  # 向后兼容旧构造参数名
+        thinking_cfg: ThinkingConfig | None = None,
     ) -> None:
         self._db = db
         self._llm = llm
@@ -186,6 +188,7 @@ class LongTermMemoryState:
         self._horizon = horizon_cfg
         self._prompts = prompts
         self._bot_cfg = bot_cfg
+        self._thinking_cfg = thinking_cfg
         self._people = people if people is not None else profiles
         self._short_term = short_term or ShortTermStateManager(
             db, horizon_cfg, bot_cfg=bot_cfg, people=self._people
@@ -1175,6 +1178,9 @@ class LongTermMemoryState:
                 system_prompt = _CONSOLIDATION_SYSTEM_PROMPT
 
             day_key = self._local_day_key(ts)
+            sleep_level, sleep_scene = resolve_subtask_thinking(
+                self._thinking_cfg, "sleep_consolidate"
+            )
             try:
                 resp = await self._llm.chat_safe(
                     [
@@ -1184,7 +1190,13 @@ class LongTermMemoryState:
                     role="memory",
                     temperature=0.25,
                     max_tokens=1200,
-                    usage_meta={"session_id": f"sleep_{day_key}"},
+                    thinking_level=sleep_level,
+                    usage_meta={
+                        "session_id": f"sleep_{day_key}",
+                        "thinking_level": sleep_level,
+                        "thinking_scene": sleep_scene,
+                        "thinking_enabled": sleep_level != "off",
+                    },
                 )
             except Exception as exc:
                 logger.exception("夜晚睡眠全局记忆整理调用失败（已保留待整理队列供下次重试）")
@@ -1389,6 +1401,9 @@ class LongTermMemoryState:
                 if self._prompts is not None
                 else _CONSOLIDATION_SYSTEM_PROMPT
             )
+            mem_level, mem_scene = resolve_subtask_thinking(
+                self._thinking_cfg, "memory_consolidate"
+            )
             try:
                 resp = await self._llm.chat_safe(
                     [
@@ -1398,7 +1413,13 @@ class LongTermMemoryState:
                     role="memory",
                     temperature=0.2,
                     max_tokens=800,
-                    usage_meta={"session_id": event.session_id},
+                    thinking_level=mem_level,
+                    usage_meta={
+                        "session_id": event.session_id,
+                        "thinking_level": mem_level,
+                        "thinking_scene": mem_scene,
+                        "thinking_enabled": mem_level != "off",
+                    },
                 )
             except Exception:
                 # 仅在 llm.chat 成功后清空蓄水池；失败时保留待巩固区间（上限 50 段）供下次重试
@@ -1478,6 +1499,9 @@ class LongTermMemoryState:
             if self._prompts is not None
             else _CONSOLIDATION_STAGE2_PROMPT
         )
+        mem_level2, mem_scene2 = resolve_subtask_thinking(
+            self._thinking_cfg, "memory_consolidate"
+        )
         resp2 = await self._llm.chat_safe(
             [
                 {"role": "system", "content": stage2_system},
@@ -1486,7 +1510,13 @@ class LongTermMemoryState:
             role="memory",
             temperature=0.1,
             max_tokens=800,
-            usage_meta={"session_id": session_id},
+            thinking_level=mem_level2,
+            usage_meta={
+                "session_id": session_id,
+                "thinking_level": mem_level2,
+                "thinking_scene": mem_scene2,
+                "thinking_enabled": mem_level2 != "off",
+            },
         )
         data2 = _extract_json(resp2.content)
         if not isinstance(data2, dict):

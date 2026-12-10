@@ -1540,12 +1540,21 @@ class WebUIServer:
                 int(sb.get("cached_tokens") or 0),
                 int(sb.get("completion_tokens") or 0),
             )
+        t_cfg = self._app.cfg.thinking
         return {
             "now": now,
             "hours": int(hours),
             "rolling_compact_enabled": bool(self._app.cfg.session.rolling_compact_enabled),
             "compact_max_chars": int(self._app.cfg.session.compact_max_chars),
-            "dynamic_thinking_enabled": bool(self._app.cfg.session.dynamic_thinking_enabled),
+            "dynamic_thinking_enabled": False,
+            "thinking_policy": {
+                "default": t_cfg.default,
+                "active": t_cfg.active,
+                "multi_chat": t_cfg.multi_chat,
+                "sleep_consolidate": t_cfg.sleep_consolidate,
+                "memory_consolidate": t_cfg.memory_consolidate,
+                "skim": t_cfg.skim,
+            },
             **raw,
         }
 

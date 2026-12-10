@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
 from ..llm.base import BaseLLMClient, LLMBudgetExhausted
+from ..llm.thinking import resolve_main_thinking
 from ..prompts.manager import PromptManager
 from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
 from ..tools.registry import ToolBroker, ToolExecutionContext
@@ -130,7 +131,6 @@ class AgentSessionRunner:
         rolling_compact_on = bool(self._cfg.session.rolling_compact_enabled)
         compact_max_chars = max(120, int(self._cfg.session.compact_max_chars or 400))
         breadcrumb_cap = max(2, int(self._cfg.session.compact_breadcrumb_steps or 6))
-        dynamic_thinking_on = bool(self._cfg.session.dynamic_thinking_enabled)
 
         self._trace(
             "session_start",
@@ -148,11 +148,9 @@ class AgentSessionRunner:
         any_llm_succeeded = False
         preview_committed = False
 
-        # v1.8.0 滚动 Compact 工作记忆 + 单步按需 Thinking 状态
+        # 滚动 Compact 工作记忆状态
         rolling_compact = ""
         breadcrumbs: list[str] = []
-        next_step_thinking = False
-        next_step_thinking_requested = False
 
         def _clip_compact(text: str) -> str:
             cleaned = " ".join((text or "").strip().split())
@@ -205,29 +203,32 @@ class AgentSessionRunner:
 
                 steps += 1
                 visible_tools = self._broker.get_openai_tools(ctx)
-                # Step 1 永远关闭 Thinking；Step 2+ 仅在模型上步显式请求 think_next=true 时单步开启并自动复位
-                if dynamic_thinking_on:
-                    step_thinking: bool | None = False if steps == 1 else bool(next_step_thinking)
-                    step_thinking_req = False if steps == 1 else bool(next_step_thinking_requested)
-                else:
-                    step_thinking = None
-                    step_thinking_req = False
-                next_step_thinking = False
-                next_step_thinking_requested = False
+                # 基于 [thinking] 场景策略决定本步思考档位（全量 low 基准 + 按场景自动提/降档）
+                active_chat_count = max(len(ctx.viewports), 1 if ctx.focus_chat_id else 0)
+                step_level, step_scene = resolve_main_thinking(
+                    self._cfg.thinking,
+                    wake_reason=signal.reason,
+                    is_admin_wake=bool(ctx.is_admin_wake),
+                    is_active=bool(ctx.session_active_mode),
+                    chat_count=active_chat_count,
+                    step_index=steps,
+                )
 
                 usage_meta = {
                     "session_id": session_id,
                     "wake_reason": signal.reason.value,
                     "step_index": steps,
-                    "thinking_enabled": bool(step_thinking) if step_thinking is not None else False,
-                    "thinking_requested": step_thinking_req,
+                    "thinking_level": step_level,
+                    "thinking_scene": step_scene,
+                    "thinking_enabled": step_level != "off",
+                    "thinking_requested": False,
                     "compact_chars": len(rolling_compact) if steps >= 2 else 0,
                 }
                 resp = await self._llm.chat_safe(
                     messages,
                     tools=visible_tools,
                     role="main",
-                    enable_thinking=step_thinking,
+                    thinking_level=step_level,
                     usage_meta=usage_meta,
                 )
                 any_llm_succeeded = True
@@ -259,9 +260,6 @@ class AgentSessionRunner:
                     m_val = tc.arguments.get("memo")
                     if isinstance(m_val, str) and m_val.strip():
                         extracted_memo = m_val.strip()
-                    if bool(tc.arguments.get("think_next", False)):
-                        next_step_thinking = True
-                        next_step_thinking_requested = True
                 if not extracted_memo and (resp.content or "").strip():
                     extracted_memo = resp.content.strip()
                 if extracted_memo:

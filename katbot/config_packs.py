@@ -25,6 +25,7 @@ from .config import (
     KatBotConfig,
     LLMRouteConfig,
 )
+from .llm.thinking import normalize_thinking_level
 from .state.psyche import resolve_validated_budgets
 
 logger = logging.getLogger(__name__)
@@ -162,6 +163,23 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "compact_breadcrumb_steps",
         "dynamic_thinking_enabled",
         "active_window_token_budget",
+    ),
+    "thinking": (
+        "default",
+        "resting_heartbeat",
+        "direct_call",
+        "admin",
+        "proactive",
+        "active",
+        "multi_chat",
+        "multi_step",
+        "sleep_consolidate",
+        "memory_consolidate",
+        "skim",
+        "budget_minimal",
+        "budget_low",
+        "budget_medium",
+        "budget_high",
     ),
     "horizon": (
         "handoff_tail_count",
@@ -660,6 +678,24 @@ def apply_sanitized_payload_to_config(
                 coerced = v if v in ("sleep_nightly", "realtime", "off") else "sleep_nightly"
             elif sec == "memory" and f == "sleep_consolidation_min_interval_hours":
                 coerced = max(1.0, min(168.0, float(coerced)))
+            elif sec == "thinking" and f == "default":
+                coerced = normalize_thinking_level(coerced, default="low")
+            elif sec == "thinking" and f in (
+                "resting_heartbeat",
+                "direct_call",
+                "admin",
+                "proactive",
+                "active",
+                "multi_chat",
+                "multi_step",
+            ):
+                coerced = normalize_thinking_level(coerced, allow_empty=True)
+            elif sec == "thinking" and f == "sleep_consolidate":
+                coerced = normalize_thinking_level(coerced, default="medium")
+            elif sec == "thinking" and f in ("memory_consolidate", "skim"):
+                coerced = normalize_thinking_level(coerced, default="off")
+            elif sec == "thinking" and f.startswith("budget_"):
+                coerced = max(0, min(16384, int(coerced)))
             elif sec == "memory" and f == "sleep_consolidation_max_transcript_chars":
                 coerced = max(600, min(16000, int(coerced)))
             elif sec == "memory" and f == "sleep_consolidation_max_recent_memories":

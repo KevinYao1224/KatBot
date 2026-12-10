@@ -192,7 +192,7 @@ class KatBotApp:
     def _build_llm(cfg: KatBotConfig) -> BaseLLMClient:
         if cfg.llm.provider == "mock":
             return MockLLMClient()
-        return OpenAICompatibleLLMClient(cfg.llm)
+        return OpenAICompatibleLLMClient(cfg.llm, thinking_cfg=cfg.thinking)
 
     @staticmethod
     def _build_transport(cfg: KatBotConfig) -> BaseTransport:
