@@ -155,7 +155,9 @@ class RhythmEngine:
         self.enter_active(now)
 
     @staticmethod
-    def resolve_next_mode(next_mode: str = "", next_wake_hint: str = "") -> str:
+    def resolve_next_mode(
+        next_mode: str = "", next_wake_hint: str = "", *, default: str = "rest"
+    ) -> str:
         mode = (next_mode or "").strip().lower()
         if mode in ("rest", "sleep", "active", "active_soon"):
             return mode
@@ -166,7 +168,7 @@ class RhythmEngine:
             return "active"
         if hint == "sleep":
             return "sleep"
-        return "rest"
+        return default if default in ("rest", "sleep", "active", "active_soon") else "rest"
 
     def on_session_finished(
         self,

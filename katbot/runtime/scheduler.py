@@ -13,14 +13,16 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
-from ..state.manager import BotState
 from ..store.db import KatBotDB
 from ..store.models import WakeReason, WakeSignal
 from .session import AgentSessionRunner, SessionOutcome
+
+if TYPE_CHECKING:
+    from ..state.manager import BotState
 
 logger = logging.getLogger(__name__)
 

@@ -15,24 +15,20 @@ import asyncio
 import datetime
 import time
 
+from typing import TYPE_CHECKING
+
 from ..config import KatBotConfig
 from ..prompts.manager import PromptManager
 from ..skills.manager import SkillManager
-from ..state.manager import BotState
 from ..store.db import KatBotDB
 from ..store.models import MemoryItem, Message, UnreadSummary, WakeReason, WakeSignal
 from ..tools.builtin_chat import format_messages_verbatim
 from ..tools.registry import ChatViewport, ToolExecutionContext
 from ..utils import format_relative_time
+from .policy import SessionPolicy
 
-_HIGH_INTENT_WAKE_REASONS = {
-    WakeReason.AT_BOT,
-    WakeReason.ADMIN_MESSAGE,
-    WakeReason.SPECIAL_PRIVATE,
-    WakeReason.ACTIVE_CYCLE,
-    WakeReason.PLAN_DUE,
-    WakeReason.PROACTIVE_TOPIC,
-}
+if TYPE_CHECKING:
+    from ..state.manager import BotState
 
 _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -95,6 +91,11 @@ class WakeContextBuilder:
     ) -> str:
         """v1.9.0 异步构建多群并发醒来快照：先通知清理选中群旧 Outbox，再单次批量混合 RAG 融合为统一印象。"""
         now = time.time()
+        policy = (
+            ctx.policy
+            if (ctx is not None and ctx.policy is not None)
+            else self._state.resolve_policy(signal, now, include_catchup=False)
+        )
         # 1. 按并发上限与字符预算打包 1~G 个优先会话（先对全部选中会话触发旧 Outbox 取消，再读快照）
         unreads = self._db.get_unread_summaries()
         ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
@@ -103,6 +104,7 @@ class WakeContextBuilder:
             ranked_unreads=[u for u, _ in ranked_unreads],
             now=now,
             ctx=ctx,
+            policy=policy,
             on_chats_selected=on_chats_selected,
         )
         # 2. v1.11.0 0-Embedding 人物标签直查（优先挂出在场人物的锚定长期记忆）+ 远期混合 RAG 补充
@@ -131,6 +133,7 @@ class WakeContextBuilder:
             now=now,
             extra_blocks=extra_blocks,
             ctx=ctx,
+            policy=policy,
             preloaded_rag_items=merged_preload,
             prebuilt_unreads=ranked_unreads,
             prebuilt_preview=preview_section,
@@ -166,6 +169,7 @@ class WakeContextBuilder:
         now: float,
         extra_blocks: list[str] | None,
         ctx: ToolExecutionContext | None,
+        policy: SessionPolicy | None = None,
         preloaded_rag_items: list[MemoryItem] | None = None,
         prebuilt_unreads: list[tuple[UnreadSummary, object]] | None = None,
         prebuilt_preview: str | None = None,
@@ -177,71 +181,19 @@ class WakeContextBuilder:
         weekday = _WEEKDAYS_CN[dt.weekday()]
         time_str = f"{dt.strftime('%Y-%m-%d %H:%M')} ({weekday})"
 
-        # 一次性从统一状态模块采集全部状态快照，并消费待展示的开发者投喂特殊事件
-        snap = self._state.build_wake_snapshot(signal, now, consume_feeds=True)
+        eff_policy = (
+            policy
+            if policy is not None
+            else (
+                ctx.policy
+                if (ctx is not None and ctx.policy is not None)
+                else self._state.resolve_policy(signal, now, include_catchup=False)
+            )
+        )
 
-        r_val = snap.psyche.rhythm_state.value
-        if r_val == "active":
-            heartbeat_desc = (
-                "活跃期巡检（当前处于 ACTIVE，单轮允许连续发言约 7-8 条并配合 listen_chat 持续连聊；"
-                "支持多群批读/跨群错峰回复/贴表情与退场 notes 维护中期记忆池；"
-                "聊完可在 close_session 选 next_mode='rest' 退出活跃，或选 'active_soon' 歇十几秒再来一轮）"
-            )
-            direct_wake_guidance = (
-                "（优先回应主触发会话；既然已醒来且下方同步展开了其他未读群，也可顺手用同一套多群批读/跨群错峰回复/贴表情及退场 notes 维护中期记忆池；"
-                "当前处于 ACTIVE，单轮可发 7–8 条，私聊 1v1 或明确追问可按需 listen_chat）"
-            )
-        elif r_val == "sleeping":
-            heartbeat_desc = (
-                "深夜休眠期迷迷糊糊瞥一眼手机（当前处于 SLEEPING，只看一眼直接潜水或极简回一句后选 next_mode='sleep'/'rest' 继续睡）"
-            )
-            direct_wake_guidance = (
-                "（当前处于 SLEEPING，请优先简短回应主触发消息，有要记的事可顺手带 notes，完事选 next_mode='sleep'/'rest' 继续睡）"
-            )
-        else:
-            heartbeat_desc = (
-                "休息期上线刷群（与活跃期使用同一套多群批读/跨群错峰回复/顺手贴表情或戳一戳及退场 notes 维护中期记忆池能力，"
-                "仅单轮配额更紧[单群≤2/跨群≤4，纯轻互动不占文字配额]、优先 1–2 步高效处理完后按 next_mode='rest' 回归休息节律；"
-                "若真撞上想连续对聊的话题可带 enter_active=true 或 next_mode='active'/'active_soon' 转入活跃）"
-            )
-            direct_wake_guidance = (
-                "（优先回应主触发会话；既然已醒来且下方同步展开了其他未读群，也可在同一轮用 send_message(messages=[...], and_close=true, notes={...}) "
-                "顺手跨群回句/贴表情并维护中期记忆池[单群≤2/跨群≤4，纯轻互动不占文字配额]；"
-                "私聊 1v1 期待立即续聊时可 listen_chat，否则完事按 next_mode='rest' 回归休息，想连聊可带 enter_active=true）"
-            )
-        reason_map = {
-            WakeReason.HEARTBEAT: heartbeat_desc,
-            WakeReason.AT_BOT: (
-                "有人发来私聊找你"
-                if (signal.meta or {}).get("is_private_dm")
-                else "有人在群里直接 @ 了你"
-            ),
-            WakeReason.ADMIN_MESSAGE: (
-                "收到管理员发来的私聊消息"
-                if (signal.meta or {}).get("is_private_dm")
-                else "管理员在群里 @ 了你"
-            ),
-            WakeReason.SPECIAL_PRIVATE: (
-                "收到特别关注对象的私聊消息"
-                if (signal.meta or {}).get("is_private_dm", True)
-                else "特别关注对象在群里 @ 了你"
-            ),
-            WakeReason.PLAN_DUE: "自己之前定下的一个小计划到点了",
-            WakeReason.PROACTIVE_TOPIC: (
-                "难得有点闲且精力心情不错，突然想主动去群里冒个泡、随口挑个有意思的话头"
-                "（千万别强行尬聊、别编造虚假人类生活经历，如果点进去发现实在没啥想说的也可以直接 close_session 潜水）"
-            ),
-            WakeReason.ACTIVE_CYCLE: (
-                "休息够了精力充沛，自然上线刷刷群水一会儿（当前已切入 ACTIVE 活跃模式，可以痛快连聊或串群逛逛；"
-                "聊尽兴或群里冷场时在 close_session 选 next_mode='rest' 自然下线蓄电即可）"
-            ),
-            WakeReason.CUSTOM_HOOK: "外部触发事件唤醒",
-        }
-        reason_desc = reason_map.get(signal.reason, signal.reason.value)
-        if signal.summary:
-            reason_desc += f"（{signal.summary}）"
-        if signal.reason not in (WakeReason.HEARTBEAT, WakeReason.ACTIVE_CYCLE):
-            reason_desc += direct_wake_guidance
+        # 一次性从统一状态模块采集全部状态快照，并消费待展示的开发者投喂特殊事件
+        snap = self._state.build_wake_snapshot(signal, now, consume_feeds=True, policy=eff_policy)
+        reason_desc = eff_policy.wake_reason_text
 
         # 开发者投喂特殊事件 + 源码扩展注入的额外状态块
         cleaned_extras: list[str] = []
@@ -269,6 +221,7 @@ class WakeContextBuilder:
                 ranked_unreads=[u for u, _ in ranked_unreads],
                 now=now,
                 ctx=ctx,
+                policy=eff_policy,
             )
 
         if ranked_unreads:
@@ -414,31 +367,28 @@ class WakeContextBuilder:
         ranked_unreads: list[UnreadSummary],
         now: float,
         ctx: ToolExecutionContext | None,
+        policy: SessionPolicy | None = None,
         on_chats_selected: Any | None = None,
     ) -> tuple[str, list[str], list[str], set[str]]:
-        """v1.9.0/v1.11.0 多群并发醒来预览：展开 1~G 个高优会话，返回 (preview_text, rag_queries, present_speaker_ids, previewed_ids)。"""
-        h_cfg = self._cfg.horizon
-        if not h_cfg.wake_preview_enabled:
+        """v1.12.0 统一由 SessionPolicy 驱动的多群并发醒来预览，返回 (preview_text, rag_queries, present_speaker_ids, previewed_ids)。"""
+        eff_policy = (
+            policy
+            if policy is not None
+            else (
+                ctx.policy
+                if (ctx is not None and ctx.policy is not None)
+                else self._state.resolve_policy(signal, now, include_catchup=False)
+            )
+        )
+        if not eff_policy.preview_enabled:
             return "", [], [], set()
 
-        high_intent = signal.reason in _HIGH_INTENT_WAKE_REASONS
-        raw_limit = (
-            int(h_cfg.wake_preview_active_messages or 0)
-            if high_intent
-            else int(h_cfg.wake_preview_messages or 0)
-        )
+        raw_limit = eff_policy.preview_msgs_per_chat
         if raw_limit <= 0:
             return "", [], [], set()
-        single_char_budget = (
-            int(h_cfg.wake_preview_active_max_chars or 900)
-            if high_intent
-            else int(h_cfg.wake_preview_max_chars or 450)
-        )
-        max_chats = max(1, int(h_cfg.wake_preview_max_chats or 1))
-        total_char_budget = max(
-            single_char_budget,
-            int(h_cfg.wake_preview_total_max_chars or 1600),
-        )
+        single_char_budget = eff_policy.preview_chars_per_chat
+        max_chats = eff_policy.preview_max_chats
+        total_char_budget = eff_policy.preview_total_max_chars
         max_fetch = max(1, raw_limit)
 
         # 选出最多 max_chats 个待展开会话（主触发会话优先，其余按未读注意力优先级补齐）

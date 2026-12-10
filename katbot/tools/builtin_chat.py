@@ -310,17 +310,60 @@ def register_chat_tools(
         return eff_near_msgs, eff_near_age, eff_mid_msgs, eff_mid_age
 
     def _maybe_elevate_active(ctx: ToolExecutionContext, requested: bool) -> str:
-        """若模型显式请求 enter_active=true 且当前尚非 ACTIVE，则尝试切入活跃连聊并升级本轮配额。"""
+        """若模型显式请求 enter_active=true 且当前尚非 ACTIVE，则尝试切入活跃连聊并同步升级 ctx.policy 与本轮配额。"""
         if not requested or ctx.session_active_mode or state is None:
             return ""
         upgraded = state.elevate_session_to_active(is_admin_wake=ctx.is_admin_wake)
         if upgraded is None:
             return "（当前 Token 精力告急，暂不允许切入 ACTIVE 连聊，请简短收尾或直接潜水）"
         ctx.session_active_mode = True
+        ctx.policy = upgraded.policy
         ctx.max_messages_override = upgraded.max_messages
         ctx.max_steps_override = upgraded.max_steps
         ctx.max_duration_override = upgraded.max_duration
         return f"（已主动进入 ACTIVE 活跃连聊模式，本轮连续发言上限升级为 {upgraded.max_messages} 条）"
+
+    def _resolve_send_caps(ctx: ToolExecutionContext) -> tuple[int, int]:
+        """v1.12.0 统一解析 (per_chat_cap, total_cap)，单发与批量发信共用完全相同的配额口径。"""
+        if ctx.policy is not None:
+            per_chat = ctx.policy.per_chat_max_messages
+            total = ctx.policy.total_max_messages
+            # 若调用方/单测手动覆写了 ctx.max_messages_override，尊重显式覆写
+            if ctx.max_messages_override is not None and ctx.max_messages_override != per_chat:
+                per_chat = int(ctx.max_messages_override)
+                if per_chat <= 0:
+                    return 0, 0
+                if ctx.session_active_mode or per_chat < int(cfg.session.max_messages_sent):
+                    total = per_chat
+                else:
+                    total = max(per_chat, int(cfg.session.rest_batch_max_messages or per_chat))
+            return per_chat, total
+
+        default_rest_cap = int(cfg.session.max_messages_sent)
+        base_per_chat = (
+            ctx.max_messages_override
+            if ctx.max_messages_override is not None
+            else (
+                cfg.session.active_max_messages_sent
+                if ctx.session_active_mode
+                else default_rest_cap
+            )
+        )
+        if base_per_chat <= 0:
+            return 0, 0
+        if ctx.session_active_mode:
+            return base_per_chat, base_per_chat
+        if ctx.max_messages_override is not None and ctx.max_messages_override < default_rest_cap:
+            return base_per_chat, base_per_chat
+        total = max(base_per_chat, int(cfg.session.rest_batch_max_messages or base_per_chat))
+        return base_per_chat, total
+
+    def _default_close_next_mode(ctx: ToolExecutionContext, *, enter_active: bool = False) -> str:
+        if enter_active or ctx.session_active_mode:
+            return "active"
+        if ctx.policy is not None:
+            return ctx.policy.default_next_mode
+        return "rest"
 
     async def _skim_transcript(text: str, ctx: ToolExecutionContext) -> tuple[str | None, str]:
         skim_system = (
@@ -697,8 +740,11 @@ def register_chat_tools(
         }
         mood_word = str(args.get("mood") or "").strip() or vibe_mood_map.get(vibe, "")
         req_next_mode = str(args.get("next_mode") or "").strip()
-        if not req_next_mode:
-            req_next_mode = "active" if bool(args.get("enter_active", False)) else "rest"
+        req_next_wake_hint = str(args.get("next_wake_hint") or "").strip()
+        if not req_next_mode and (bool(args.get("enter_active", False)) or not req_next_wake_hint):
+            req_next_mode = _default_close_next_mode(
+                ctx, enter_active=bool(args.get("enter_active", False))
+            )
         close_memo = (
             str(args.get("short_term_memo") or "").strip()
             or str(ctx.rolling_memo or "").strip()
@@ -710,9 +756,9 @@ def register_chat_tools(
             "mood": mood_word,
             "session_vibe": vibe,
             "next_mode": req_next_mode,
-            "next_wake_hint": str(args.get("next_wake_hint") or "").strip(),
+            "next_wake_hint": req_next_wake_hint,
         }
-        return req_next_mode
+        return req_next_mode or req_next_wake_hint or "rest"
 
     async def handle_send_message(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         raw_batch = args.get("messages")
@@ -736,27 +782,31 @@ def register_chat_tools(
 
         elevated_note = _maybe_elevate_active(ctx, bool(args.get("enter_active", False)))
 
-        max_msgs = (
-            ctx.max_messages_override
-            if ctx.max_messages_override is not None
-            else (
-                cfg.session.active_max_messages_sent
-                if ctx.session_active_mode
-                else cfg.session.max_messages_sent
-            )
-        )
-        if max_msgs <= 0:
+        per_chat_cap, total_cap = _resolve_send_caps(ctx)
+        if per_chat_cap <= 0 or total_cap <= 0:
             return "最近说话太密、社交电量已耗尽，本轮进入静默冷却，请直接调用 close_session 潜水。"
-        if ctx.messages_sent_count >= max_msgs:
+        if ctx.messages_sent_count >= total_cap:
             if ctx.session_active_mode:
                 return (
-                    f"本轮活跃连聊已发满 {max_msgs} 条消息配额，请调用 close_session 收尾"
+                    f"本轮活跃连聊已发满 {total_cap} 条消息配额，请调用 close_session 收尾"
                     "（可设 next_mode='rest' 退出活跃期，或设 next_mode='active_soon' 歇十几秒再来一轮）。"
                 )
             return (
-                f"非活跃态本轮已发满 {max_msgs} 条消息配额。若打算收手请调用 close_session(next_mode='rest')；"
+                f"非活跃态本轮已发满 {total_cap} 条总消息配额。若打算收手请调用 close_session(next_mode='rest')；"
                 "若真想进入活跃连聊多说几句，可在 send_message 或 listen_chat 时带 enter_active=true。"
             )
+        if ctx.sent_count_by_chat.get(chat_id, 0) >= per_chat_cap:
+            if ctx.session_active_mode:
+                return (
+                    f"本轮活跃连聊已发满 {per_chat_cap} 条消息配额，请调用 close_session 收尾"
+                    "（可设 next_mode='rest' 退出活跃期，或设 next_mode='active_soon' 歇十几秒再来一轮）。"
+                )
+            return (
+                f"非活跃态该会话已发满 {per_chat_cap} 条单群配额（跨群总配额 {ctx.messages_sent_count}/{total_cap}）。"
+                "可顺手去其他群简短回一句或 close_session(next_mode='rest')；"
+                "若真想在该群连续深聊，可带 enter_active=true。"
+            )
+        max_msgs = total_cap
 
         # 过时检查（Stale Check）：防止深度思考期间群聊刷屏导致答非所问
         vp = ctx.viewports.get(chat_id)
@@ -848,29 +898,9 @@ def register_chat_tools(
     ) -> str:
         """v1.9.0 跨群/跨支线批量发信包：支持 text / react / #m 精确引用，交由 Plane 1 PacedOutbox 错峰发射。"""
         elevated_note = _maybe_elevate_active(ctx, bool(args.get("enter_active", False)))
-        default_rest_cap = int(cfg.session.max_messages_sent)
-        base_per_chat = (
-            ctx.max_messages_override
-            if ctx.max_messages_override is not None
-            else (
-                cfg.session.active_max_messages_sent
-                if ctx.session_active_mode
-                else default_rest_cap
-            )
-        )
-        if base_per_chat <= 0:
+        per_chat_cap, total_cap = _resolve_send_caps(ctx)
+        if per_chat_cap <= 0 or total_cap <= 0:
             return "最近说话太密、社交电量已耗尽，本轮进入静默冷却，请直接调用 close_session 潜水。"
-
-        if ctx.session_active_mode:
-            total_cap = base_per_chat
-            per_chat_cap = base_per_chat
-        else:
-            per_chat_cap = base_per_chat
-            # 若疲惫/防话痨刹车/低电量已将本轮配额压低至低于默认 max_messages_sent，严格服从刹车上限
-            if ctx.max_messages_override is not None and ctx.max_messages_override < default_rest_cap:
-                total_cap = base_per_chat
-            else:
-                total_cap = max(per_chat_cap, int(cfg.session.rest_batch_max_messages or per_chat_cap))
 
         default_chat_ref = str(args.get("chat_id") or "").strip()
         force = bool(args.get("force", False))
@@ -1220,11 +1250,17 @@ def register_chat_tools(
             or (chat_info_pre is not None and chat_info_pre.chat_type == "private")
         )
         if not ctx.is_admin_wake:
-            listen_limit = (
-                int(cfg.session.max_listen_calls_private)
-                if is_private
-                else int(cfg.session.max_listen_calls_group)
-            )
+            if ctx.policy is not None:
+                listen_limit_opt = (
+                    ctx.policy.max_listen_private if is_private else ctx.policy.max_listen_group
+                )
+                listen_limit = -1 if listen_limit_opt is None else int(listen_limit_opt)
+            else:
+                listen_limit = (
+                    int(cfg.session.max_listen_calls_private)
+                    if is_private
+                    else int(cfg.session.max_listen_calls_group)
+                )
             cur_calls = ctx.listen_calls_private if is_private else ctx.listen_calls_group
             if listen_limit >= 0 and cur_calls >= listen_limit:
                 return (
@@ -1318,13 +1354,17 @@ def register_chat_tools(
             if mut.has_changes:
                 notes_note = f"（中期记忆池：{mut.format_brief()}）"
 
+        req_next_mode = str(args.get("next_mode") or "").strip()
+        req_next_wake_hint = str(args.get("next_wake_hint") or "").strip()
+        if not req_next_mode and not req_next_wake_hint:
+            req_next_mode = _default_close_next_mode(ctx)
         ctx.should_close = True
         ctx.close_payload = {
             "short_term_memo": str(args.get("short_term_memo") or "").strip(),
             "mood": str(args.get("mood") or "").strip(),
             "session_vibe": str(args.get("session_vibe") or "neutral").strip().lower(),
-            "next_mode": str(args.get("next_mode") or "").strip(),
-            "next_wake_hint": str(args.get("next_wake_hint") or "").strip(),
+            "next_mode": req_next_mode,
+            "next_wake_hint": req_next_wake_hint,
         }
         return f"本次清醒周期已收尾，状态已交接，准备按你指定的节律进入下一阶段。{react_note}{notes_note}"
 

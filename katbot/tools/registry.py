@@ -13,9 +13,12 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..store.models import Message, ObservedSpan
+
+if TYPE_CHECKING:
+    from ..runtime.policy import SessionPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +63,7 @@ class ToolExecutionContext:
     max_duration_override: float | None = None  # 由 BotState 动态裁定的本轮最长持续秒数
     session_active_mode: bool = False  # 当前 Session 是否已处于 ACTIVE 活跃连聊模式
     is_admin_wake: bool = False  # 本次唤醒是否来自开发者消息
+    policy: SessionPolicy | None = None  # v1.12.0 统一 Session 策略快照（单一事实来源）
     sent_messages: list[Message] = field(default_factory=list)
     last_send_ts: float = 0.0
     should_close: bool = False

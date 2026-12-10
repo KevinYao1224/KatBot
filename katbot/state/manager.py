@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import KatBotConfig
 from ..llm.base import BaseLLMClient
+from ..runtime.policy import SessionPolicy, resolve_session_policy
 from ..store.db import KatBotDB
 from ..store.models import (
     HandoffState,
@@ -54,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class SessionBudget:
-    """由 BotState（身心稳态 + 未读/唤醒间隔补偿）统一裁定的本轮执行预算。"""
+    """由 BotState（身心稳态 + 未读/唤醒间隔补偿 + SessionPolicy）统一裁定的本轮执行预算。"""
 
     max_messages: int
     max_steps: int
@@ -62,6 +63,7 @@ class SessionBudget:
     is_active: bool
     psyche: PsycheSnapshot
     trace_summary: str
+    policy: SessionPolicy | None = None
 
 
 @dataclass(slots=True)
@@ -630,28 +632,69 @@ class BotState:
     # 面向 WakeContextBuilder 与 AgentSessionRunner 的统一接口
     # ------------------------------------------------------------------
 
+    def resolve_policy(
+        self,
+        signal: WakeSignal,
+        now: float | None = None,
+        *,
+        psyche_snap: PsycheSnapshot | None = None,
+        include_catchup: bool = True,
+    ) -> SessionPolicy:
+        """统一策略裁决入口（单一事实来源）：供 WakeContextBuilder / SessionRunner / ToolBroker 共享。"""
+        ts = now if now is not None else time.time()
+        is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
+        snap = (
+            psyche_snap
+            if psyche_snap is not None
+            else self.psyche.evaluate(
+                ts,
+                is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE),
+                is_active=is_active,
+            )
+        )
+        extra_steps = 0
+        extra_dur = 0.0
+        if include_catchup:
+            catchup = self.compute_catchup_bonus(ts)
+            extra_steps = int(catchup["extra_steps"])
+            extra_dur = float(catchup["extra_duration_sec"])
+        return resolve_session_policy(
+            signal=signal,
+            psyche=snap,
+            cfg=self._cfg,
+            extra_steps=extra_steps,
+            extra_duration_sec=extra_dur,
+        )
+
     def build_wake_snapshot(
         self,
         signal: WakeSignal,
         now: float | None = None,
         *,
         consume_feeds: bool = False,
+        policy: SessionPolicy | None = None,
     ) -> WakeStateSnapshot:
         """一次性采集本次唤醒所需的全部内部状态快照（含未消费的开发者投喂特殊事件）。"""
         ts = now if now is not None else time.time()
+        is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         psyche_snap = self.psyche.evaluate(
-            ts, is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE)
+            ts,
+            is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE),
+            is_active=is_active,
+        )
+        eff_policy = (
+            policy
+            if policy is not None
+            else self.resolve_policy(signal, ts, psyche_snap=psyche_snap, include_catchup=False)
         )
         handoff = self.short_term.load_handoff()
         last_wake = self.short_term.load_last_wake()
         pending_plans = self.plans.list_pending_sorted(limit=self.plans.max_items, now=ts)
-        if signal.reason == WakeReason.PROACTIVE_TOPIC:
-            spark_cnt = max(2, int(self._cfg.memory.serendipity_count))
-            sparks = self.long_term.sample_serendipity(count=spark_cnt)
-        elif signal.reason in (WakeReason.HEARTBEAT, WakeReason.PLAN_DUE, WakeReason.ACTIVE_CYCLE):
-            sparks = self.long_term.sample_serendipity()
-        else:
-            sparks = []
+        sparks = (
+            self.long_term.sample_serendipity(count=eff_policy.serendipity_count)
+            if eff_policy.serendipity_count > 0
+            else []
+        )
         if consume_feeds:
             console_events, legacy_feeds = self.console.consume_pending_for_wake(ts)
         else:
@@ -701,7 +744,7 @@ class BotState:
         return float(self._db.get_day_token_summary(local_day_key(now))["effective_tokens"])
 
     def begin_session(self, signal: WakeSignal, started_at: float) -> SessionBudget:
-        """Session 启动时从 Token 四池精力 + 未读/唤醒间隔补偿统一计算本轮有效预算。"""
+        """Session 启动时经由统一 SessionPolicy 裁定本轮视野、配额、步数、时长与默认退场节律。"""
         if signal.reason == WakeReason.ACTIVE_CYCLE:
             self.psyche.rhythm.mark_active_cycle_started(started_at)
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
@@ -710,33 +753,15 @@ class BotState:
             is_admin_wake=(signal.reason == WakeReason.ADMIN_MESSAGE),
             is_active=is_active,
         )
-        e = psyche_snap.energy
-        catchup = self.compute_catchup_bonus(started_at)
-        # 电量告急或充电锁时不额外发步数补偿
-        blocked_low = e.tier == "critical" or e.recharging
-        extra_steps = 0 if blocked_low else int(catchup["extra_steps"])
-        extra_dur = 0.0 if blocked_low else float(catchup["extra_duration_sec"])
-        base_dur = (
-            self._cfg.session.active_max_duration_sec
-            if is_active
-            else self._cfg.session.max_duration_sec
-        )
-        max_steps = e.effective_max_steps + extra_steps
-        max_dur = base_dur + extra_dur
-        mode_tag = "ACTIVE" if is_active else self.psyche.rhythm.state.value.upper()
-        bonus_tag = f", catchup=+{extra_steps}steps" if extra_steps > 0 else ""
-        trace_desc = (
-            f", mode={mode_tag}, energy={e.energy_pct:.0f}%({e.tier}), "
-            f"mood={psyche_snap.mood.score:.0f}, quota={e.effective_max_messages}, "
-            f"steps={max_steps}{bonus_tag}"
-        )
+        policy = self.resolve_policy(signal, started_at, psyche_snap=psyche_snap, include_catchup=True)
         return SessionBudget(
-            max_messages=e.effective_max_messages,
-            max_steps=max_steps,
-            max_duration=max_dur,
-            is_active=is_active,
+            max_messages=policy.per_chat_max_messages,
+            max_steps=policy.max_steps,
+            max_duration=policy.max_duration_sec,
+            is_active=policy.is_active,
             psyche=psyche_snap,
-            trace_summary=trace_desc,
+            trace_summary=policy.trace_summary,
+            policy=policy,
         )
 
     def elevate_session_to_active(
@@ -744,26 +769,25 @@ class BotState:
         now: float | None = None,
         *,
         is_admin_wake: bool = False,
+        signal: WakeSignal | None = None,
     ) -> SessionBudget | None:
         """由模型主动决定切入 ACTIVE；若电量告急 (<15%) 则拒绝并返回 None。"""
         ts = now if now is not None else time.time()
         if not self.psyche.enter_active(ts):
             return None
         psyche_snap = self.psyche.evaluate(ts, is_admin_wake=is_admin_wake, is_active=True)
-        e = psyche_snap.energy
-        catchup = self.compute_catchup_bonus(ts)
-        extra_steps = int(catchup["extra_steps"])
-        extra_dur = float(catchup["extra_duration_sec"])
+        eff_signal = signal or WakeSignal(
+            reason=WakeReason.ADMIN_MESSAGE if is_admin_wake else WakeReason.HEARTBEAT
+        )
+        policy = self.resolve_policy(eff_signal, ts, psyche_snap=psyche_snap, include_catchup=True)
         return SessionBudget(
-            max_messages=e.effective_max_messages,
-            max_steps=e.effective_max_steps + extra_steps,
-            max_duration=self._cfg.session.active_max_duration_sec + extra_dur,
+            max_messages=policy.per_chat_max_messages,
+            max_steps=policy.max_steps,
+            max_duration=policy.max_duration_sec,
             is_active=True,
             psyche=psyche_snap,
-            trace_summary=(
-                f", mode=ACTIVE, energy={e.energy_pct:.0f}%, quota={e.effective_max_messages}, "
-                f"steps={e.effective_max_steps + extra_steps}"
-            ),
+            trace_summary=policy.trace_summary,
+            policy=policy,
         )
 
     def finish_session(
@@ -873,9 +897,18 @@ class BotState:
             )
 
         mood_word = close_payload.get("mood") or prev_handoff.mood or "平静"
+        # v1.12.0：ACTIVE 正常收尾省略 next_mode 时默认维持 active，避免 1 轮误踢回 rest；
+        # 预算打满/超时/报错等强制退场仍安全回退 rest。
+        if close_reason == "model_closed" and was_active:
+            default_mode = "active"
+        elif close_reason == "model_closed" and self.psyche.rhythm.state == RhythmState.SLEEPING:
+            default_mode = "sleep"
+        else:
+            default_mode = "rest"
         resolved_mode = self.psyche.rhythm.resolve_next_mode(
             next_mode=str(close_payload.get("next_mode") or ""),
             next_wake_hint=str(close_payload.get("next_wake_hint") or ""),
+            default=default_mode,
         )
 
         handoff = self.short_term.build_and_save_handoff(

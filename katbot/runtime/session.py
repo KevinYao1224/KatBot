@@ -16,17 +16,19 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
 from ..llm.base import BaseLLMClient, LLMBudgetExhausted
 from ..prompts.manager import PromptManager
-from ..state.manager import BotState
 from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
 from ..tools.registry import ToolBroker, ToolExecutionContext
 from ..transport.outbox import PacedOutbox
 from .context import WakeContextBuilder
+
+if TYPE_CHECKING:
+    from ..state.manager import BotState
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +92,15 @@ class AgentSessionRunner:
 
         self._bus.pop_notices()
 
-        # 1. 先由 BotState 裁定本轮预算并完成节律切换（ACTIVE_CYCLE 在构建醒来快照前即生效，避免自相矛盾；且未读游标尚未推进）
+        # 1. 先由 BotState 经由 SessionPolicy 统一裁定本轮策略并挂到 ctx（WakeContext / Runner / Tools 单一事实来源）
         budget = self._state.begin_session(signal, started_at)
+        policy = budget.policy
+        ctx.policy = policy
+        ctx.is_admin_wake = policy.is_admin_wake if policy is not None else (signal.reason == WakeReason.ADMIN_MESSAGE)
+        ctx.session_active_mode = budget.is_active
+        ctx.max_messages_override = budget.max_messages
+        ctx.max_steps_override = budget.max_steps
+        ctx.max_duration_override = budget.max_duration
 
         def _cancel_selected_outboxes(cids: list[str]) -> None:
             if self._outbox is None:
@@ -117,17 +126,11 @@ class AgentSessionRunner:
 
         # 2. 醒来预览的已读游标、访问记录与 observed_spans 均延迟至首次 LLM 成功返回后再提交，
         #    避免首次网络/API 失败时把未看过的消息标为已读或错误送入后台记忆巩固。
-        ctx.is_admin_wake = signal.reason == WakeReason.ADMIN_MESSAGE
-        ctx.session_active_mode = budget.is_active
-        ctx.max_messages_override = budget.max_messages
-        ctx.max_steps_override = budget.max_steps
-        ctx.max_duration_override = budget.max_duration
         soft_ratio = self._cfg.session.soft_limit_ratio
         rolling_compact_on = bool(self._cfg.session.rolling_compact_enabled)
         compact_max_chars = max(120, int(self._cfg.session.compact_max_chars or 400))
         breadcrumb_cap = max(2, int(self._cfg.session.compact_breadcrumb_steps or 6))
         dynamic_thinking_on = bool(self._cfg.session.dynamic_thinking_enabled)
-        active_tok_budget = max(0, int(self._cfg.session.active_window_token_budget or 0))
 
         self._trace(
             "session_start",
@@ -187,12 +190,16 @@ class AgentSessionRunner:
                 if elapsed >= cur_max_dur:
                     close_reason = "max_duration_reached"
                     break
-                if (
-                    ctx.session_active_mode
-                    and not ctx.is_admin_wake
-                    and active_tok_budget > 0
-                    and turn_eff_tokens >= active_tok_budget
-                ):
+                live_tok_budget = (
+                    ctx.policy.token_soft_budget
+                    if ctx.policy is not None
+                    else (
+                        max(0, int(self._cfg.session.active_window_token_budget or 0))
+                        if (ctx.session_active_mode and not ctx.is_admin_wake)
+                        else 0
+                    )
+                )
+                if live_tok_budget > 0 and turn_eff_tokens >= live_tok_budget:
                     close_reason = "active_budget_reached"
                     break
 
@@ -404,11 +411,18 @@ class AgentSessionRunner:
                         cur_elapsed = time.time() - started_at
                         live_max_steps = ctx.max_steps_override or self._cfg.session.max_steps
                         live_max_dur = ctx.max_duration_override or self._cfg.session.max_duration_sec
+                        live_tok_budget = (
+                            ctx.policy.token_soft_budget
+                            if ctx.policy is not None
+                            else (
+                                max(0, int(self._cfg.session.active_window_token_budget or 0))
+                                if (ctx.session_active_mode and not ctx.is_admin_wake)
+                                else 0
+                            )
+                        )
                         near_active_budget = (
-                            ctx.session_active_mode
-                            and not ctx.is_admin_wake
-                            and active_tok_budget > 0
-                            and turn_eff_tokens >= active_tok_budget * soft_ratio
+                            live_tok_budget > 0
+                            and turn_eff_tokens >= live_tok_budget * soft_ratio
                         )
                         if not soft_reminded and (
                             steps >= int(live_max_steps * soft_ratio)
