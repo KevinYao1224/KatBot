@@ -31,6 +31,7 @@ from ..state.cli import (
 from ..state.psyche import local_day_key, resolve_validated_budgets
 from ..store.models import MemoryItem, UserProfile
 from .console_routes import build_console_events_payload, handle_console_action
+from .prompt_routes import handle_prompt_studio_get, handle_prompt_studio_post
 
 if TYPE_CHECKING:
     from ..app import KatBotApp
@@ -509,6 +510,12 @@ class WebUIServer:
                 )
                 return
 
+            ps_post = handle_prompt_studio_post(self._app, path, payload)
+            if ps_post is not None:
+                code, res_body = ps_post
+                await self._write_json(writer, code, res_body)
+                return
+
             if path == "/api/prompts/file":
                 try:
                     res = self._save_prompt_file(
@@ -774,6 +781,12 @@ class WebUIServer:
                 head_only=head_only,
                 extra_headers={"Content-Disposition": _content_disposition_attachment(filename)},
             )
+            return
+
+        ps_get = handle_prompt_studio_get(self._app, path, query)
+        if ps_get is not None:
+            code, res_body = ps_get
+            await self._write_json(writer, code, res_body, head_only=head_only)
             return
 
         if path == "/api/prompts":
@@ -1877,24 +1890,12 @@ class WebUIServer:
         safe_name = validate_pack_name(name)
         safe_ext = validate_pack_name(extends or "Basic")
         pm = self._app.prompts
-        pack_dir = (pm.base_dir / safe_name).resolve()
-        if pack_dir.exists():
-            raise ValueError(f"提示词包已存在: {safe_name}")
-        pack_dir.mkdir(parents=True, exist_ok=True)
-        (pack_dir / "pack.toml").write_text(
-            f'name = {json.dumps(safe_name, ensure_ascii=False)}\n'
-            f'extends = {json.dumps(safe_ext, ensure_ascii=False)}\n'
-            f'description = {json.dumps(description or f"自定义人格包 ({safe_name})", ensure_ascii=False)}\n',
-            encoding="utf-8",
+        pm.create_pack(
+            name=safe_name,
+            extends=safe_ext,
+            description=description,
+            persona_content=persona_content,
         )
-        persona_file = pack_dir / "personas" / "persona.md"
-        persona_file.parent.mkdir(parents=True, exist_ok=True)
-        persona_file.write_text(
-            persona_content.strip()
-            or f"你是 {{{{bot_name}}}}，这是自定义人格包【{safe_name}】。\n你可以在此覆写说话风格与人设，其余规则自动继承自 {safe_ext}。\n",
-            encoding="utf-8",
-        )
-        pm.clear_cache()
         if activate:
             mgr = ConfigPackManager(self._app.cfg)
             mgr.apply_patch({"prompts": {"pack": safe_name}}, persist=True, prompt_manager=pm)

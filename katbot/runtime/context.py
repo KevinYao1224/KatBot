@@ -15,7 +15,7 @@ import asyncio
 import datetime
 import time
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..config import KatBotConfig
 from ..prompts.manager import PromptManager
@@ -31,6 +31,12 @@ if TYPE_CHECKING:
     from ..state.manager import BotState
 
 _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_ENERGY_TIER_DESC_CN = {
+    "abundant": "精力充沛",
+    "normal": "状态平稳",
+    "tired": "有些疲惫，省着点聊",
+    "critical": "电量告急",
+}
 
 
 class WakeContextBuilder:
@@ -50,16 +56,88 @@ class WakeContextBuilder:
         self._skills = skills
         self._prompts = prompts
 
-    def build_system_prompt(self) -> str:
-        """从配置的提示词包渲染 System Prompt（支持 {other.md} 递归引用、{{bot_name}} 与 {{admins_section}}）。"""
+    def build_system_vars(self) -> dict[str, Any]:
+        return {
+            "bot_name": self._cfg.bot.name,
+            "persona_prompt": self._cfg.bot.persona_prompt.strip(),
+            "admins_list": self._cfg.bot.format_admins_list(),
+            "admins_section": self._cfg.bot.format_admins_section(),
+        }
+
+    def build_system_prompt(
+        self,
+        *,
+        pack: str | None = None,
+        draft_overrides: dict[str, str] | None = None,
+    ) -> str:
+        """从配置的提示词包渲染 System Prompt（五层静态拼装，保 KV Cache 命中）。"""
         return self._prompts.render(
             "system",
-            {
-                "bot_name": self._cfg.bot.name,
-                "persona_prompt": self._cfg.bot.persona_prompt.strip(),
-                "admins_section": self._cfg.bot.format_admins_section(),
-            },
+            self.build_system_vars(),
+            pack=pack,
+            draft_overrides=draft_overrides,
         )
+
+    def render_state_and_guidance(
+        self,
+        *,
+        time_str: str,
+        psyche: Any,
+        policy: SessionPolicy,
+        pack: str | None = None,
+        draft_overrides: dict[str, str] | None = None,
+    ) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+        """分别渲染 `state/psyche_block.md` 与 `harness/wake_{mode}.md` 模板。"""
+        e = psyche.energy
+        m = psyche.mood
+        tier_desc = _ENERGY_TIER_DESC_CN.get(e.tier, e.tier)
+        if policy.total_max_messages > policy.per_chat_max_messages:
+            quota_desc = f"单群 ≤ {policy.per_chat_max_messages} 条 / 跨群 ≤ {policy.total_max_messages} 条"
+        else:
+            quota_desc = f"单轮 ≤ {policy.total_max_messages} 条"
+
+        state_vars: dict[str, Any] = {
+            "bot_name": self._cfg.bot.name,
+            "time_str": time_str,
+            "rhythm_mode": policy.mode,
+            "rhythm_label": psyche.rhythm_label,
+            "energy_pct": int(round(e.energy_pct)),
+            "battery_pct": int(round(e.battery_pct)),
+            "energy_tier": e.tier,
+            "energy_tier_desc": tier_desc,
+            "energy_label": e.state_label,
+            "window_5h_pct": int(round(e.window_5h_pct)),
+            "month_health_pct": int(round(e.month_health * 100.0)),
+            "mood_score": int(round(m.score)),
+            "mood_label": m.label,
+            "wake_reason": policy.wake_reason_text,
+            "wake_fact": policy.wake_fact,
+            "per_chat_cap": policy.per_chat_max_messages,
+            "total_cap": policy.total_max_messages,
+            "max_steps": policy.max_steps,
+        }
+        guidance_vars: dict[str, Any] = {
+            "bot_name": self._cfg.bot.name,
+            "is_direct": policy.is_direct_wake,
+            "is_private": policy.is_private_wake,
+            "per_chat_cap": policy.per_chat_max_messages,
+            "total_cap": policy.total_max_messages,
+            "quota_desc": quota_desc,
+            "max_steps": policy.max_steps,
+            "wake_reason": policy.wake_reason_text,
+        }
+        guidance_key = (
+            "wake_active"
+            if policy.mode == "active"
+            else ("wake_sleeping" if policy.mode == "sleeping" else "wake_resting")
+        )
+        state_block = self._prompts.render(
+            "state_psyche", state_vars, pack=pack, draft_overrides=draft_overrides
+        )
+        wake_guidance = self._prompts.render(
+            guidance_key, guidance_vars, pack=pack, draft_overrides=draft_overrides
+        )
+        return state_block, wake_guidance, state_vars, guidance_vars
 
     def build_wake_observation(
         self,
@@ -296,20 +374,41 @@ class WakeContextBuilder:
         else:
             handoff_section = snap.handoff_section
 
+        # 模板化的中期记忆池空态提示（支持在 context/midterm_empty.md 自定义或留空）
+        if not snap.pending_plans:
+            plans_section = self._prompts.render(
+                "midterm_empty",
+                {
+                    "max_items": self._state.plans.max_items,
+                    "max_total_chars": self._state.plans.max_total_chars,
+                },
+            )
+        else:
+            plans_section = snap.plans_section
+
+        state_block, wake_guidance, _sv, _gv = self.render_state_and_guidance(
+            time_str=time_str,
+            psyche=snap.psyche,
+            policy=eff_policy,
+        )
+
         rendered = self._prompts.render(
             "wake_observation",
             {
                 "bot_name": self._cfg.bot.name,
+                "state_block": state_block,
                 "time_str": time_str,
                 "rhythm_state": snap.rhythm_line,
                 "wake_reason": reason_desc,
+                "wake_fact": eff_policy.wake_fact,
                 "handoff_section": handoff_section,
-                "plans_section": snap.plans_section,
+                "plans_section": plans_section,
                 "serendipity_section": impressions_section,
                 "extra_blocks_section": extra_blocks_section,
                 "unread_section": unread_section,
                 "preview_section": preview_section,
                 "skills_section": skills_section,
+                "wake_guidance": wake_guidance,
             },
         )
         # 兼容未包含 {{preview_section}} 占位符的自定义醒来模板

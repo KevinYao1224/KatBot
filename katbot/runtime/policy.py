@@ -60,9 +60,11 @@ class SessionPolicy:
     max_listen_group: int | None  # None 表示不限（开发者唤醒）
     max_listen_private: int | None
 
-    # 4. 退场默认节律与统一引导文案
+    # 4. 退场默认节律与统一唤醒事实/引导文案
     default_next_mode: str  # "active" | "rest" | "sleep"
     allow_elevate_active: bool
+    is_direct_wake: bool
+    wake_fact: str
     wake_reason_text: str
     trace_summary: str
 
@@ -90,15 +92,13 @@ def _is_private_signal(signal: WakeSignal) -> bool:
     return signal.reason == WakeReason.SPECIAL_PRIVATE
 
 
-def _build_wake_reason_text(
+def build_wake_fact(
     *,
     signal: WakeSignal,
     mode: str,
     is_private: bool,
-    per_chat_cap: int,
-    total_cap: int,
 ) -> str:
-    """用「触发事实 + 统一能力与配额引导」两段式生成唤醒说明，杜绝不同触发源漏掉批读/批发/notes 能力。"""
+    """生成纯粹的唤醒触发事实描述（不含任何工具使用指令，供 state/psyche_block.md 使用）。"""
     if signal.reason == WakeReason.HEARTBEAT:
         if mode == "active":
             fact = "活跃期巡检"
@@ -117,7 +117,7 @@ def _build_wake_reason_text(
     elif signal.reason == WakeReason.PROACTIVE_TOPIC:
         fact = (
             "难得有点闲且精力心情不错，突然想主动去群里冒个泡、随口挑个有意思的话头"
-            "（别强行尬聊或编造虚假人类经历，没啥想说可直接潜水）"
+            "（别强行尬聊，没啥想说可直接潜水）"
         )
     elif signal.reason == WakeReason.ACTIVE_CYCLE:
         fact = "休息够了精力充沛，自然上线刷刷群水一会儿"
@@ -128,7 +128,19 @@ def _build_wake_reason_text(
 
     if signal.summary:
         fact += f"（{signal.summary}）"
+    return fact
 
+
+def _build_wake_reason_text(
+    *,
+    signal: WakeSignal,
+    mode: str,
+    is_private: bool,
+    per_chat_cap: int,
+    total_cap: int,
+) -> tuple[str, bool, str]:
+    """返回 `(wake_fact, is_direct, legacy_wake_reason_text)`；具体行动引导文案已迁移至 harness/wake_*.md 模板。"""
+    fact = build_wake_fact(signal=signal, mode=mode, is_private=is_private)
     is_direct = signal.reason in (
         WakeReason.AT_BOT,
         WakeReason.ADMIN_MESSAGE,
@@ -138,31 +150,25 @@ def _build_wake_reason_text(
     prefix = "优先回应主触发会话；" if is_direct else ""
 
     if mode == "sleeping":
-        guidance = (
-            f"（{prefix}当前处于 SLEEPING，请简短处理或直接潜水，有跨轮要记的事可顺手带 notes，"
-            "完事选 next_mode='sleep'/'rest' 继续睡）"
-        )
+        guidance = f"（{prefix}当前处于 SLEEPING，简短处理或直接潜水，完事选 next_mode='sleep'/'rest'）"
     elif mode == "active":
         guidance = (
-            f"（{prefix}当前处于 ACTIVE，单轮配额≤{total_cap}条；支持多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池，"
-            "没人 @ 也可积极顺着在聊的话题插话，同一话题鼓励拆成 2-3 条不同角度短句放进同一 messages 批包连发；"
-            "私聊 1v1 或明确追问可 listen_chat；默认保持 ACTIVE 30s 巡检，想歇十几秒选 next_mode='active_soon'，聊尽兴或冷场选 next_mode='rest' 下线蓄电）"
+            f"（{prefix}当前处于 ACTIVE，单轮配额≤{total_cap}条；支持多群批读/跨群错峰回复/混排轻互动及 notes；"
+            "默认保持 ACTIVE，想歇十几秒选 active_soon，聊完选 rest）"
         )
     else:
         quota_desc = (
-            f"单群≤{per_chat_cap}/跨群≤{total_cap}，纯轻互动不占文字配额"
+            f"单群≤{per_chat_cap}/跨群≤{total_cap}"
             if total_cap > per_chat_cap
-            else f"单轮≤{total_cap}条，纯轻互动不占文字配额"
+            else f"单轮≤{total_cap}条"
         )
-        listen_hint = "私聊 1v1 期待对方紧接着回复时可 listen_chat；" if is_private else ""
+        listen_hint = "私聊 1v1 可 listen_chat；" if is_private else ""
         guidance = (
-            f"（{prefix}与活跃期共享同一套多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池能力"
-            f"[{quota_desc}]；既然已醒，看到有聊头的话题哪怕没人 @ 也鼓励顺手接茬，同一话题可拆成 2-3 条短句放进同一 messages 批包连发（不额外耗步数或电量）；"
-            f"{listen_hint}优先 1–2 步处理完后按 next_mode='rest' 回归休息节律，"
-            "若撞上想连续对聊的话题可带 enter_active=true 或 next_mode='active'/'active_soon' 转入活跃）"
+            f"（{prefix}当前处于 RESTING[{quota_desc}]；{listen_hint}"
+            "优先 1–2 步处理完按 next_mode='rest' 回归休息，想连续对聊可带 enter_active=true）"
         )
 
-    return f"{fact}{guidance}"
+    return fact, is_direct, f"{fact}{guidance}"
 
 
 def resolve_session_policy(
@@ -257,7 +263,7 @@ def resolve_session_policy(
     else:
         default_next_mode = "rest"
 
-    wake_reason_text = _build_wake_reason_text(
+    wake_fact, is_direct_wake, wake_reason_text = _build_wake_reason_text(
         signal=signal,
         mode=mode,
         is_private=is_private,
@@ -297,6 +303,8 @@ def resolve_session_policy(
         max_listen_private=max_listen_private,
         default_next_mode=default_next_mode,
         allow_elevate_active=bool(e.allow_active),
+        is_direct_wake=is_direct_wake,
+        wake_fact=wake_fact,
         wake_reason_text=wake_reason_text,
         trace_summary=trace_summary,
     )

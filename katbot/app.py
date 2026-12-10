@@ -26,6 +26,7 @@ from .state.people import PeopleStateManager
 from .state.psyche import HomeostasisMonitor, RhythmEngine
 from .store.db import KatBotDB
 from .store.models import Message, WakeReason, WakeSignal
+from .subagents.registry import SubagentRegistry
 from .tools.builtin_chat import register_chat_tools
 from .tools.builtin_memory import register_skill_tool
 from .tools.registry import ToolBroker
@@ -68,7 +69,8 @@ class KatBotApp:
         self.llm: BaseLLMClient = llm or self._build_llm(cfg)
         self.transport: BaseTransport = transport or self._build_transport(cfg)
         self.skills = SkillManager(cfg.skills_dir)
-        self.broker = ToolBroker()
+        self.subagents = SubagentRegistry()
+        self.broker = ToolBroker(prompts=self.prompts)
         self.capabilities: list[Capability] = []
         self._cap_message_tasks: set[asyncio.Task[None]] = set()
 

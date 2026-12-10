@@ -89,7 +89,7 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
 
     async def test_1_version_budget_subjective_notes_people_and_auto_familiarity(self) -> None:
         """验证 v1.14.0 版本、字符红线、退场 notes.people 主观人物印象直写与 0-Token 熟络度自动演进。"""
-        self.assertEqual(__version__, "1.14.0")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 14, 0))
         cfg = _make_v1140_config(self._tmp_dir / "t1", self._repo_root)
         llm = _SleepProbeLLM(
             main_steps=[

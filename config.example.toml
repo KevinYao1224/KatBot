@@ -33,11 +33,19 @@ hot_reload = true
 
 # 各模块包内相对路径（也可写 "OtherPack/..." 单独混搭另一个包的某个模块）
 system = "system.md"
-wake_observation = "runtime/wake_observation.md"
+wake_observation = "context/wake_observation.md"
+state_psyche = "state/psyche_block.md"
+wake_active = "harness/wake_active.md"
+wake_resting = "harness/wake_resting.md"
+wake_sleeping = "harness/wake_sleeping.md"
+midterm_empty = "context/midterm_empty.md"
+soft_limit_hint = "harness/soft_limit_hint.md"
+no_tool_reminder = "harness/no_tool_reminder.md"
 skim_subagent = "subagents/skim_chat.md"
-memory_consolidate = "subagents/memory_consolidate.md"
-soft_limit_hint = "runtime/soft_limit_hint.md"
-no_tool_reminder = "runtime/no_tool_reminder.md"
+memory_consolidate = "subagents/memory_extract.md"
+memory_dedup = "subagents/memory_dedup.md"
+sleep_consolidate = "subagents/sleep_consolidate.md"
+tool_overrides = "tools/overrides.toml"
 
 [transport]
 # "onebot_ws" 对接 LuckyLilliaBot 反向 WS；"mock" 用于离线仿真

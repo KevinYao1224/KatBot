@@ -9,16 +9,21 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..prompts.catalog import estimate_tokens
 from ..store.models import Message, ObservedSpan
 
 if TYPE_CHECKING:
+    from ..prompts.manager import PromptManager
     from ..runtime.policy import SessionPolicy
+    from ..skills.manager import SkillManager
 
 logger = logging.getLogger(__name__)
 
@@ -112,13 +117,25 @@ class ToolSpec:
     handler: ToolHandler
     core: bool = True  # True 表示常驻暴露；False 表示随 Skill 按需动态激活
 
-    def to_openai_schema(self) -> dict[str, Any]:
+    def to_openai_schema(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
+        desc = self.description
+        params = copy.deepcopy(self.parameters)
+        if isinstance(override, dict):
+            ov_desc = override.get("description")
+            if isinstance(ov_desc, str) and ov_desc.strip():
+                desc = ov_desc.strip()
+            ov_params = override.get("params")
+            props = params.get("properties") if isinstance(params, dict) else None
+            if isinstance(ov_params, dict) and isinstance(props, dict):
+                for pname, pdesc in ov_params.items():
+                    if pname in props and isinstance(props[pname], dict) and isinstance(pdesc, str) and pdesc.strip():
+                        props[pname]["description"] = pdesc.strip()
         return {
             "type": "function",
             "function": {
                 "name": self.name,
-                "description": self.description,
-                "parameters": self.parameters,
+                "description": desc,
+                "parameters": params,
             },
         }
 
@@ -126,10 +143,15 @@ class ToolSpec:
 class ToolBroker:
     """统一工具注册中心与执行代理。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, prompts: PromptManager | None = None) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self._aliases: dict[str, str] = {}
         self._compat_handlers: dict[str, ToolHandler] = {}
+        self._prompts: PromptManager | None = prompts
+
+    def set_prompt_manager(self, prompts: PromptManager | None) -> None:
+        """绑定 PromptManager 以实时加载当前提示词包的 `tools/overrides.toml` 描述覆写。"""
+        self._prompts = prompts
 
     def register_alias(self, alias: str, target_name: str) -> None:
         """注册隐藏工具名别名（不额外占用 Core Tool Schema Token，仅用于平滑向后兼容）。"""
@@ -152,13 +174,108 @@ class ToolBroker:
         resolved = self._aliases.get(name, name)
         return resolved in self._tools or resolved in self._compat_handlers
 
-    def get_openai_tools(self, ctx: ToolExecutionContext) -> list[dict[str, Any]]:
-        """返回当前 Session 可见的工具清单（常驻 Core Tools + 已加载 Skill 激活的动态 Tools）。"""
+    def get_openai_tools(
+        self,
+        ctx: ToolExecutionContext,
+        *,
+        pack: str | None = None,
+        draft_overrides: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """返回当前 Session 可见的工具清单（常驻 Core Tools + 已加载 Skill 激活的动态 Tools，自动合并描述覆写）。"""
+        overrides = (
+            self._prompts.load_tool_overrides(pack=pack, draft_overrides=draft_overrides)
+            if self._prompts is not None
+            else {}
+        )
         visible: list[dict[str, Any]] = []
         for spec in self._tools.values():
             if spec.core or spec.name in ctx.active_dynamic_tools:
-                visible.append(spec.to_openai_schema())
+                visible.append(spec.to_openai_schema(overrides.get(spec.name)))
         return visible
+
+    def describe_tools(
+        self,
+        *,
+        skills: SkillManager | None = None,
+        pack: str | None = None,
+        draft_overrides: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """向 Prompt Studio 暴露全部已注册工具的默认/生效描述、覆写状态、所属 Skill 与 Token 统计。"""
+        overrides = (
+            self._prompts.load_tool_overrides(pack=pack, draft_overrides=draft_overrides)
+            if self._prompts is not None
+            else {}
+        )
+        tool_to_skills: dict[str, list[str]] = {}
+        if skills is not None:
+            for sk in skills.list_skills():
+                for tn in sk.tools:
+                    tool_to_skills.setdefault(tn, []).append(sk.name)
+
+        tools_out: list[dict[str, Any]] = []
+        core_schemas: list[dict[str, Any]] = []
+        all_schemas: list[dict[str, Any]] = []
+
+        for spec in self._tools.values():
+            ov = overrides.get(spec.name) or {}
+            schema = spec.to_openai_schema(ov)
+            schema_json = json.dumps(schema, ensure_ascii=False)
+            if spec.core:
+                core_schemas.append(schema)
+            all_schemas.append(schema)
+
+            props = spec.parameters.get("properties") if isinstance(spec.parameters, dict) else {}
+            required_set = set(spec.parameters.get("required") or []) if isinstance(spec.parameters, dict) else set()
+            ov_params = ov.get("params") if isinstance(ov.get("params"), dict) else {}
+            params_info: list[dict[str, Any]] = []
+            if isinstance(props, dict):
+                for pname, pdef in props.items():
+                    if not isinstance(pdef, dict):
+                        continue
+                    def_desc = str(pdef.get("description") or "")
+                    ov_pdesc = str(ov_params.get(pname) or "").strip()
+                    params_info.append(
+                        {
+                            "name": pname,
+                            "type": str(pdef.get("type") or "any"),
+                            "required": pname in required_set,
+                            "enum": list(pdef.get("enum") or []),
+                            "default_description": def_desc,
+                            "override_description": ov_pdesc,
+                            "effective_description": ov_pdesc or def_desc,
+                            "is_overridden": bool(ov_pdesc),
+                        }
+                    )
+
+            ov_desc = str(ov.get("description") or "").strip()
+            tools_out.append(
+                {
+                    "name": spec.name,
+                    "core": spec.core,
+                    "unlocked_by_skills": tool_to_skills.get(spec.name, []),
+                    "default_description": spec.description,
+                    "override_description": ov_desc,
+                    "effective_description": ov_desc or spec.description,
+                    "is_overridden": bool(ov_desc or any(p["is_overridden"] for p in params_info)),
+                    "override_source_pack": ov.get("source_pack") if ov else None,
+                    "params": params_info,
+                    "schema": schema,
+                    "schema_chars": len(schema_json),
+                    "schema_est_tokens": estimate_tokens(schema_json),
+                }
+            )
+
+        core_json = json.dumps(core_schemas, ensure_ascii=False)
+        all_json = json.dumps(all_schemas, ensure_ascii=False)
+        return {
+            "core_count": len(core_schemas),
+            "ondemand_count": len(all_schemas) - len(core_schemas),
+            "core_schema_chars": len(core_json),
+            "core_schema_est_tokens": estimate_tokens(core_json),
+            "all_schema_chars": len(all_json),
+            "all_schema_est_tokens": estimate_tokens(all_json),
+            "tools": tools_out,
+        }
 
     async def execute(
         self, name: str, arguments: dict[str, Any], ctx: ToolExecutionContext

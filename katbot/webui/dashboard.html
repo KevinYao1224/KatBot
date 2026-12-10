@@ -502,6 +502,181 @@
       padding-top: 12px;
       border-top: 1px solid var(--border);
     }
+    /* ---------- Prompt Studio (提示词工坊) ---------- */
+    .ps-grid-3 {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr) 320px;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 1260px) {
+      .ps-grid-3 { grid-template-columns: 260px minmax(0, 1fr); }
+    }
+    @media (max-width: 900px) {
+      .ps-grid-3 { grid-template-columns: 1fr; }
+    }
+    .ps-layer-group { margin-bottom: 10px; }
+    .ps-layer-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      padding: 4px 6px;
+      margin-bottom: 4px;
+      border-bottom: 1px solid rgba(36, 50, 74, 0.7);
+    }
+    .ps-file-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      font-size: 12.5px;
+      margin-bottom: 3px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .ps-file-item:hover { background: var(--card-hover); border-color: rgba(58, 79, 115, 0.7); }
+    .ps-file-item.selected { background: rgba(96, 165, 250, 0.14); border-color: var(--accent); }
+    .ps-file-name {
+      font-family: var(--mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .ps-dirty-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber);
+      margin-right: 4px;
+      flex-shrink: 0;
+    }
+    .ps-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: var(--mono);
+      background: rgba(11, 16, 27, 0.7);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+      margin: 0 5px 5px 0;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .ps-chip:hover { border-color: var(--accent); background: rgba(96, 165, 250, 0.12); }
+    .ps-chip.broken { border-color: var(--red); color: var(--red); background: var(--red-soft); }
+    .ps-seg-card {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: rgba(11, 16, 27, 0.55);
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    .ps-seg-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 11px;
+      background: rgba(21, 30, 48, 0.9);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+    .ps-seg-body {
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.55;
+      margin: 0;
+      max-height: 460px;
+      overflow-y: auto;
+    }
+    .ps-stack-bar {
+      display: flex;
+      height: 14px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: #0d1422;
+      border: 1px solid var(--border);
+      margin: 8px 0 10px;
+    }
+    .ps-stack-seg { height: 100%; transition: width 0.25s ease; }
+    .ps-diff-box {
+      background: #0a0f1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-x: auto;
+      max-height: 520px;
+      overflow-y: auto;
+      white-space: pre;
+    }
+    .ps-diff-add { color: #34d399; background: rgba(52, 211, 153, 0.10); display: block; }
+    .ps-diff-del { color: #f87171; background: rgba(248, 113, 113, 0.10); display: block; }
+    .ps-diff-hdr { color: #60a5fa; font-weight: 700; display: block; }
+    .ps-btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+    .ps-btn-danger {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: rgba(248, 113, 113, 0.4);
+      color: var(--red);
+    }
+    .ps-btn-danger:hover { background: rgba(248, 113, 113, 0.24); }
+    .ps-subtabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .ps-subtab {
+      padding: 5px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: rgba(11, 16, 27, 0.6);
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ps-subtab.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .ps-tree-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .ps-tree-line:hover { background: var(--card-hover); }
+    .ps-tool-card {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 13px;
+      background: rgba(11, 16, 27, 0.5);
+      margin-bottom: 10px;
+    }
   </style>
 </head>
 <body>
@@ -511,6 +686,7 @@
       <span id="hdr-version" class="badge b-blue">v-</span>
       <div class="console-switch" id="console-switch">
         <button class="console-btn active" data-console="monitor">监控台</button>
+        <button class="console-btn" data-console="prompts">提示词工坊</button>
         <button class="console-btn" data-console="config">配置台</button>
         <button class="console-btn" data-console="debug">调试台</button>
       </div>
@@ -535,11 +711,18 @@
     <button class="tab" data-tab="traces">实时思维与工具轨迹</button>
   </nav>
 
+  <nav class="tabs" id="tabs-prompts" style="display:none">
+    <button class="tab active" data-tab="ps-editor">五层文件编辑与引用</button>
+    <button class="tab" data-tab="ps-preview">全量场景模拟器与预览</button>
+    <button class="tab" data-tab="ps-graph">引用关系全景图</button>
+    <button class="tab" data-tab="ps-subagents">Subagents 管理</button>
+    <button class="tab" data-tab="ps-tools-skills">Skills &amp; Tools 打磨</button>
+  </nav>
+
   <nav class="tabs" id="tabs-config" style="display:none">
     <button class="tab active" data-tab="cfg-models">模型选择与定价</button>
     <button class="tab" data-tab="cfg-cost">成本控制 · 四池 ODE</button>
     <button class="tab" data-tab="cfg-rhythm">活跃与节律指标</button>
-    <button class="tab" data-tab="cfg-prompts">人格与提示词包</button>
     <button class="tab" data-tab="cfg-packs">配置包管理 · 导出分享</button>
     <button class="tab" data-tab="cfg-backup">记忆与状态备份</button>
   </nav>
@@ -863,56 +1046,353 @@
       </div>
     </section>
 
-    <!-- CFG TAB 4: Persona & Prompt Packs -->
-    <section class="panel" id="panel-cfg-prompts">
+    <!-- ==================== 提示词工坊 (PROMPT STUDIO) ==================== -->
+    <!-- PS TAB 1: Five-Layer File Editor & References -->
+    <section class="panel" id="panel-ps-editor">
       <div class="card" style="margin-bottom:14px">
         <div class="card-title">
-          <span>当前激活人格提示词包与热重载</span>
-          <span id="cfg-prompt-chain-badge" class="badge b-purple">-</span>
+          <div class="row" style="gap:8px">
+            <span>提示词包管理与五层精校工作台</span>
+            <span id="ps-active-badge" class="badge b-green">运行中: -</span>
+            <span id="ps-chain-badge" class="badge b-purple">继承链: -</span>
+            <span id="ps-issues-badge" class="badge b-green">✓ 零断链</span>
+          </div>
+          <div class="row" style="gap:6px">
+            <label class="toggle-label"><input type="checkbox" id="ps-hot-reload" checked /> hot_reload</label>
+            <button class="btn ps-btn-sm" id="btn-ps-reload">刷新</button>
+          </div>
         </div>
-        <div class="search-bar" style="margin-bottom:0">
-          <select id="cfg-active-prompt-pack" style="min-width:180px"></select>
-          <label class="toggle-label"><input type="checkbox" id="cfg-prompt-hot-reload" checked /> hot_reload（改完磁盘即刻生效）</label>
-          <button class="btn btn-primary" id="btn-cfg-prompt-switch">切换激活人格包</button>
-          <button class="btn" id="btn-toggle-new-prompt-pack">+ 新建扩展人格包</button>
+        <div class="search-bar" style="margin-bottom:0;align-items:center">
+          <span class="muted" style="font-size:12.5px">当前浏览/编辑包：</span>
+          <select id="ps-pack-select" style="min-width:170px"></select>
+          <button class="btn btn-primary ps-btn-sm" id="btn-ps-activate-pack">设为运行激活包</button>
+          <button class="btn ps-btn-sm" id="btn-ps-toggle-new-pack">+ 新建 / 克隆包</button>
+          <button class="btn ps-btn-sm" id="btn-ps-toggle-new-file">+ 新建文件</button>
+          <button class="btn ps-btn-sm ps-btn-danger" id="btn-ps-delete-pack">删除当前闲置包</button>
+          <span id="ps-draft-badge" class="badge b-amber" style="display:none">未保存草稿: 0</span>
         </div>
-        <div id="new-prompt-pack-box" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
+
+        <div id="ps-new-pack-box" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
           <div class="form-grid-3" style="margin-bottom:8px">
-            <div class="field"><label>新人格包名（如 CatGirl）</label><input type="text" id="new-pp-name" placeholder="仅字母数字下划线中文" /></div>
-            <div class="field"><label>继承父包（extends）</label><select id="new-pp-extends"></select></div>
-            <div class="field"><label>简介</label><input type="text" id="new-pp-desc" placeholder="一句话人设简介" /></div>
+            <div class="field"><label>新提示词包名</label><input type="text" id="ps-new-pack-name" placeholder="如 CatGirl / ColdBot" /></div>
+            <div class="field"><label>继承父包（extends）</label><select id="ps-new-pack-extends"></select></div>
+            <div class="field"><label>完整克隆自（可选，留空仅新建覆写）</label><select id="ps-new-pack-clone"></select></div>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px">
+            <div class="field"><label>简介</label><input type="text" id="ps-new-pack-desc" placeholder="一句话人设或实验说明" /></div>
+            <div class="field" style="justify-content:flex-end">
+              <label class="toggle-label" style="margin-top:18px"><input type="checkbox" id="ps-new-pack-activate" /> 创建后立即设为激活包</label>
+            </div>
           </div>
           <div class="field" style="margin-bottom:8px">
-            <label>初始 personas/persona.md 内容（可留空生成模板）</label>
-            <textarea id="new-pp-persona" class="code-editor" style="min-height:110px"></textarea>
+            <label>初始 persona/identity.md（可留空生成默认模板）</label>
+            <textarea id="ps-new-pack-persona" class="code-editor" style="min-height:90px"></textarea>
           </div>
           <div class="row">
-            <label class="toggle-label"><input type="checkbox" id="new-pp-activate" checked /> 创建后立即激活该人格包</label>
-            <button class="btn btn-primary" id="btn-create-prompt-pack">创建人格包</button>
+            <span class="muted" style="font-size:12px">扩展包仅需覆写你想改的层级文件，其余自动沿继承链回退到父包。</span>
+            <button class="btn btn-primary ps-btn-sm" id="btn-ps-create-pack">确认创建包</button>
           </div>
         </div>
-        <div id="toast-cfg-prompts" class="feed-toast"></div>
+
+        <div id="ps-new-file-box" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
+          <div class="form-grid-3" style="margin-bottom:8px">
+            <div class="field">
+              <label>归属层级</label>
+              <select id="ps-new-file-layer">
+                <option value="persona">1. 人设性格 (persona/)</option>
+                <option value="harness">2. 框架 Harness (harness/)</option>
+                <option value="tools">3. 工具与技能 (tools/)</option>
+                <option value="state">4. 身心状态 (state/)</option>
+                <option value="context">5. 记忆与上下文 (context/)</option>
+                <option value="subagents">6. Subagents (subagents/)</option>
+              </select>
+            </div>
+            <div class="field"><label>文件名（自动补 .md）</label><input type="text" id="ps-new-file-name" placeholder="如 quirks.md 或 slang.md" /></div>
+            <div class="field" style="justify-content:flex-end">
+              <button class="btn btn-primary ps-btn-sm" id="btn-ps-create-file" style="margin-top:18px">创建并在编辑器打开</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="ps-issues-banner" style="display:none;margin-top:10px"></div>
+        <div id="toast-ps-top" class="feed-toast"></div>
       </div>
 
-      <div class="split">
+      <div class="ps-grid-3">
+        <!-- Left: Five-layer grouped file tree -->
         <div class="card">
           <div class="card-title">
-            <span>浏览与选择提示词文件</span>
-            <select id="cfg-browse-prompt-pack" style="padding:4px 8px;font-size:12px"></select>
+            <span>五层模块目录</span>
+            <span id="ps-file-count" class="badge b-muted">0 文件</span>
           </div>
-          <div id="cfg-prompt-files-list" class="scroll-box" style="max-height:460px"></div>
+          <div id="ps-file-tree" class="scroll-box" style="max-height:660px"></div>
+        </div>
+
+        <!-- Center: Code editor -->
+        <div class="card">
+          <div class="card-title">
+            <div class="row" style="gap:6px">
+              <span id="ps-editor-title" class="mono">请选择左侧文件</span>
+              <span id="ps-editor-layer-badge" class="badge b-muted">-</span>
+              <span id="ps-editor-source-badge" class="badge b-muted">-</span>
+            </div>
+            <span id="ps-editor-stats" class="muted mono" style="font-size:12px">0 字 · ~0 tok</span>
+          </div>
+          <textarea id="ps-editor-textarea" class="code-editor" style="min-height:420px" placeholder="点击左侧任意五层提示词文件开始精校。支持 Ctrl+S 快捷保存、Tab 缩进，以及不保存直接带草稿进入场景预览。"></textarea>
+          <div class="sub-actions">
+            <div class="row" style="gap:6px">
+              <button class="btn btn-primary ps-btn-sm" id="btn-ps-save-file">保存并热生效 (Ctrl+S)</button>
+              <button class="btn ps-btn-sm" id="btn-ps-preview-draft">带当前草稿去场景预览 →</button>
+              <button class="btn ps-btn-sm" id="btn-ps-toggle-parent" style="display:none">对照父包原文</button>
+              <button class="btn ps-btn-sm ps-btn-danger" id="btn-ps-revert-file" style="display:none">删除覆写并还原继承</button>
+            </div>
+            <span id="ps-editor-hint" class="muted" style="font-size:11.5px"></span>
+          </div>
+          <div id="toast-ps-editor" class="feed-toast"></div>
+
+          <div id="ps-parent-box" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
+            <div class="row" style="margin-bottom:6px">
+              <strong style="font-size:12.5px">父包原文对照（只读）</strong>
+              <span id="ps-parent-badge" class="badge b-muted">-</span>
+            </div>
+            <pre id="ps-parent-content" class="ps-seg-body" style="background:#0a0f1a;border:1px solid var(--border);border-radius:8px;max-height:240px"></pre>
+          </div>
+        </div>
+
+        <!-- Right: References & Variables Inspector -->
+        <div class="card">
+          <div class="card-title">
+            <span>引用关系与变量透视</span>
+            <span id="ps-entries-badge" class="badge b-blue">-</span>
+          </div>
+          <div class="kpi-label" style="margin-bottom:5px">本文件引用了（{include}，点击跳转）</div>
+          <div id="ps-includes-box" style="margin-bottom:12px"><span class="muted" style="font-size:12px">无</span></div>
+
+          <div class="kpi-label" style="margin-bottom:5px">被以下文件引用（反向依赖，点击跳转）</div>
+          <div id="ps-included-by-box" style="margin-bottom:12px"><span class="muted" style="font-size:12px">无</span></div>
+
+          <div class="kpi-label" style="margin-bottom:5px">本文件使用的模板变量（{{var}} / {{#if}}）</div>
+          <div id="ps-file-vars-box" style="margin-bottom:12px"><span class="muted" style="font-size:12px">无</span></div>
+
+          <details style="border-top:1px solid var(--border);padding-top:10px">
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--accent)">常用模板变量速查（点击插入光标处）</summary>
+            <div id="ps-all-vars-box" class="scroll-box" style="max-height:240px;margin-top:8px"></div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- PS TAB 2: Full-Scenario Prompt Simulator & Previewer -->
+    <section class="panel" id="panel-ps-preview">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>全量场景提示词模拟器（严格只读 · 零副作用 · 与线上拼装 100% 同源）</span>
+          <span id="ps-prev-model-badge" class="badge b-blue">-</span>
+        </div>
+        <div class="form-grid-3" style="margin-bottom:10px">
+          <div class="field">
+            <label>预览目标（主模型 / Subagent）</label>
+            <select id="ps-prev-target">
+              <option value="main">主思考模型 (Main Agent)</option>
+              <option value="subagent:skim_chat">Subagent · 聊天记录速览 (skim_chat)</option>
+              <option value="subagent:sleep_consolidate">Subagent · 夜间全局整理 (sleep_consolidate)</option>
+              <option value="subagent:memory_extract">Subagent · 实时记忆抽取 (memory_extract)</option>
+              <option value="subagent:memory_dedup">Subagent · 实时记忆去重 (memory_dedup)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>目标提示词包</label>
+            <select id="ps-prev-pack"></select>
+          </div>
+          <div class="field">
+            <label>对比基线包（可选，用于生成 Diff）</label>
+            <select id="ps-prev-compare"></select>
+          </div>
+        </div>
+
+        <div id="ps-prev-main-opts">
+          <div class="form-grid-3" style="margin-bottom:10px">
+            <div class="field">
+              <label>节律状态 (Rhythm)</label>
+              <select id="ps-prev-rhythm">
+                <option value="resting">RESTING · 休息期</option>
+                <option value="active">ACTIVE · 活跃期</option>
+                <option value="sleeping">SLEEPING · 深夜休眠</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>唤醒原因 (WakeReason)</label>
+              <select id="ps-prev-reason">
+                <option value="heartbeat">heartbeat · 例行巡检</option>
+                <option value="at_bot">at_bot · 群 @ / 普通私聊</option>
+                <option value="admin_message">admin_message · 开发者唤醒</option>
+                <option value="special_private">special_private · 特别私聊</option>
+                <option value="active_cycle">active_cycle · 自然上线水群</option>
+                <option value="proactive_topic">proactive_topic · 主动挑起话题</option>
+                <option value="plan_due">plan_due · 计划提醒到点</option>
+                <option value="custom_hook">custom_hook · 外部/入群触发</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>数据来源（live 严格只读不推游标）</label>
+              <select id="ps-prev-source">
+                <option value="mock">内置典型 QQ 样本 (Mock)</option>
+                <option value="live">当前运行库真实快照 (Live 只读)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-3" style="margin-bottom:10px">
+            <div class="field">
+              <label>精力档位</label>
+              <select id="ps-prev-energy">
+                <option value="abundant">abundant · 精力充沛 (88%)</option>
+                <option value="normal">normal · 状态平稳 (56%)</option>
+                <option value="tired">tired · 有些疲惫 (28%)</option>
+                <option value="critical">critical · 电量告急 (8%)</option>
+                <option value="live">使用当前真实精力快照</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>心情档位</label>
+              <select id="ps-prev-mood">
+                <option value="neutral">neutral · 平静 (52)</option>
+                <option value="great">great · 兴高采烈 (88)</option>
+                <option value="good">good · 开心 (72)</option>
+                <option value="boring">boring · 有点无聊 (30)</option>
+                <option value="low">low · 没兴致 (14)</option>
+                <option value="live">使用当前真实心情快照</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>模拟通过 load_skill 解锁的工具</label>
+              <div id="ps-prev-skills-checks" class="row" style="gap:8px;padding-top:4px;justify-content:flex-start"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="row" style="padding-top:6px;border-top:1px solid var(--border)">
+          <div class="row" style="gap:14px">
+            <label class="toggle-label"><input type="checkbox" id="ps-prev-private" /> 私聊会话触发 (is_private)</label>
+            <label class="toggle-label"><input type="checkbox" id="ps-prev-use-drafts" checked /> 合并编辑器中未保存草稿</label>
+            <span id="ps-prev-policy-hint" class="muted mono" style="font-size:12px"></span>
+          </div>
+          <button class="btn btn-primary" id="btn-ps-run-preview">立即生成全量提示词预览</button>
+        </div>
+        <div id="ps-prev-warnings" style="margin-top:8px"></div>
+      </div>
+
+      <!-- Metrics & Layer Breakdown -->
+      <div class="grid-4" id="ps-prev-kpis"></div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>各模块 Token 占比拆解（帮你在精校时一眼揪出冗余膨胀）</span>
+          <span id="ps-prev-total-badge" class="badge b-purple">-</span>
+        </div>
+        <div class="ps-stack-bar" id="ps-prev-stack-bar"></div>
+        <div id="ps-prev-layer-legend" class="row" style="justify-content:flex-start;gap:12px;font-size:12px"></div>
+      </div>
+
+      <!-- Output Views -->
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <div class="ps-subtabs" id="ps-prev-view-tabs" style="margin-bottom:0">
+            <button class="ps-subtab active" data-pview="raw">完整原始消息 (System + User)</button>
+            <button class="ps-subtab" data-pview="trace">来源溯源与分块视图</button>
+            <button class="ps-subtab" data-pview="tools">Tools JSON Schema</button>
+            <button class="ps-subtab" data-pview="diff">双包 Diff 对比</button>
+          </div>
+          <div class="row" style="gap:6px">
+            <button class="btn ps-btn-sm" id="btn-ps-copy-sys">复制 System</button>
+            <button class="btn ps-btn-sm" id="btn-ps-copy-user">复制 User</button>
+          </div>
+        </div>
+        <div id="ps-prev-view-body"></div>
+      </div>
+    </section>
+
+    <!-- PS TAB 3: Reference Dependency Graph -->
+    <section class="panel" id="panel-ps-graph">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>逻辑入口 → 文件引用依赖树</span>
+            <span id="ps-graph-pack-badge" class="badge b-purple">-</span>
+          </div>
+          <div id="ps-graph-tree"></div>
         </div>
         <div class="card">
           <div class="card-title">
-            <span id="cfg-prompt-editor-title">请选择左侧提示词文件</span>
-            <span id="cfg-prompt-file-badge" class="badge b-muted">-</span>
+            <span>全部引用边（Edges）与健康检查</span>
+            <span id="ps-graph-edges-badge" class="badge b-blue">0 条引用</span>
           </div>
-          <textarea id="cfg-prompt-editor" class="code-editor" placeholder="点击左侧任意 .md 文件加载内容。如果在扩展包中编辑继承自 Basic 的文件，保存时将自动在该扩展包内生成局部覆写，不会破坏 Basic 基础包。"></textarea>
-          <div class="sub-actions">
-            <span id="cfg-prompt-editor-hint" class="muted" style="font-size:12px"></span>
-            <button class="btn btn-primary" id="btn-save-prompt-file">保存到该包并清缓存热生效</button>
+          <div id="ps-graph-edges"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PS TAB 4: Subagents Management -->
+    <section class="panel" id="panel-ps-subagents">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>独立 Subagents 统一注册表</span>
+          <span class="badge b-blue">共 4 个内置子代理 · 模型与提示词独立解耦</span>
+        </div>
+        <div class="muted" style="font-size:12.5px">
+          所有子代理（速览、夜间全局整理、实时记忆抽取/去重）均纳入当前提示词包继承链，可在此直达对应模板编辑或在场景模拟器中预览完整输入。
+        </div>
+      </div>
+      <div class="grid-2" id="ps-subagents-grid"></div>
+    </section>
+
+    <!-- PS TAB 5: Skills & Tools Polish -->
+    <section class="panel" id="panel-ps-tools-skills">
+      <div class="grid-2" style="margin-bottom:14px">
+        <!-- Skills Editor -->
+        <div class="card">
+          <div class="card-title">
+            <span>渐进式技能目录（skills/*.md · 实时热重载）</span>
+            <button class="btn ps-btn-sm" id="btn-ps-new-skill">+ 新建 Skill</button>
           </div>
-          <div id="toast-prompt-file" class="feed-toast"></div>
+          <div class="tail-item" style="margin-bottom:10px">
+            <div class="kpi-label" style="margin-bottom:4px">Wake 开头实际注入的极简索引预览：</div>
+            <pre id="ps-skills-index-preview" class="mono" style="margin:0;font-size:12px;white-space:pre-wrap"></pre>
+          </div>
+          <div id="ps-skills-list" class="scroll-box" style="max-height:240px;margin-bottom:10px"></div>
+          <div id="ps-skill-editor-wrap">
+            <div class="row" style="margin-bottom:6px">
+              <strong class="mono" id="ps-skill-editor-title">点击上方技能进行编辑</strong>
+              <span id="ps-skill-tools-badge" class="badge b-muted">-</span>
+            </div>
+            <textarea id="ps-skill-editor" class="code-editor" style="min-height:220px" placeholder="---&#10;name: my_skill&#10;description: 一句话触发说明&#10;tools: []&#10;---&#10;&#10;技能详细指引..."></textarea>
+            <div class="sub-actions">
+              <div class="row" style="gap:6px">
+                <button class="btn btn-primary ps-btn-sm" id="btn-ps-save-skill">保存 Skill 并热重载</button>
+                <button class="btn ps-btn-sm ps-btn-danger" id="btn-ps-delete-skill">删除此 Skill</button>
+              </div>
+              <span id="ps-skill-stats" class="muted mono" style="font-size:12px"></span>
+            </div>
+            <div id="toast-ps-skill" class="feed-toast"></div>
+          </div>
+        </div>
+
+        <!-- Tools Overrides Editor -->
+        <div class="card">
+          <div class="card-title">
+            <span>Tools 工具与参数描述精校（tools/overrides.toml）</span>
+            <span id="ps-tools-schema-badge" class="badge b-green">-</span>
+          </div>
+          <div class="muted" style="font-size:12px;margin-bottom:10px">
+            仅覆写发给模型的自然语言描述，绝不改动参数类型/枚举/必填校验；留空即自动使用代码默认描述。
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <span class="mono" style="font-size:12px">作用包：<strong id="ps-tools-pack-label">-</strong></span>
+            <div class="row" style="gap:6px">
+              <button class="btn btn-primary ps-btn-sm" id="btn-ps-save-tools-ov">保存全部工具描述覆写</button>
+              <button class="btn ps-btn-sm ps-btn-danger" id="btn-ps-reset-tools-ov">重置本包覆写</button>
+            </div>
+          </div>
+          <div id="toast-ps-tools" class="feed-toast" style="margin-bottom:8px"></div>
+          <div id="ps-tools-list" class="scroll-box" style="max-height:560px"></div>
         </div>
       </div>
     </section>
@@ -1222,14 +1702,21 @@
       activeConsole: 'monitor',
       activeTab: 'overview',
       lastMonitorTab: 'overview',
+      lastPromptsTab: 'ps-editor',
       lastConfigTab: 'cfg-models',
       lastDebugTab: 'dbg-psyche',
       consoleEvents: null,
       overview: null,
       configState: null,
-      promptsState: null,
-      selectedPromptPack: null,
-      selectedPromptPath: null,
+      psOverview: null,
+      psPack: null,
+      psFilePath: null,
+      psFileData: null,
+      psDrafts: {},
+      psPreviewResult: null,
+      psPreviewView: 'raw',
+      psSelectedSkill: null,
+      psToolsData: null,
       pendingStateFile: null,
       memories: [],
       users: [],
@@ -2393,61 +2880,754 @@
       });
     }
 
-    async function loadPromptsConsole() {
-      const data = await api('/api/prompts');
-      state.promptsState = data;
-      $('cfg-prompt-chain-badge').textContent = `生效继承链：${(data.active_chain || []).join(' → ')}`;
-      $('cfg-prompt-hot-reload').checked = Boolean(data.hot_reload);
+    // ---------- Prompt Studio (提示词工坊) ----------
+    const PS_LAYER_COLORS = {
+      root: '#60a5fa',
+      persona: '#a78bfa',
+      harness: '#fbbf24',
+      tools: '#34d399',
+      state: '#38bdf8',
+      context: '#94a3b8',
+      subagents: '#f87171',
+      other: '#64748b',
+    };
+    const PS_LAYER_BADGE = {
+      root: 'b-blue',
+      persona: 'b-purple',
+      harness: 'b-amber',
+      tools: 'b-green',
+      state: 'b-blue',
+      context: 'b-muted',
+      subagents: 'b-red',
+      other: 'b-muted',
+    };
 
-      const packNames = (data.packs || []).map((p) => p.name);
-      const opts = (sel) => packNames.map((n) => `<option value="${esc(n)}" ${n === sel ? 'selected' : ''}>${esc(n)}</option>`).join('');
-      $('cfg-active-prompt-pack').innerHTML = opts(data.active_pack);
-      $('new-pp-extends').innerHTML = opts(data.base_pack || 'Basic');
-
-      if (!state.selectedPromptPack || !packNames.includes(state.selectedPromptPack)) {
-        state.selectedPromptPack = data.active_pack || packNames[0] || 'Basic';
+    function psEstTokens(text) {
+      if (!text) return 0;
+      let cjk = 0, other = 0;
+      for (const ch of text) {
+        const code = ch.charCodeAt(0);
+        if ((code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)) cjk++;
+        else other++;
       }
-      $('cfg-browse-prompt-pack').innerHTML = opts(state.selectedPromptPack);
-      renderPromptFilesList();
+      return Math.max(1, Math.round(cjk / 1.5 + other / 4.0));
     }
 
-    function renderPromptFilesList() {
-      const data = state.promptsState;
-      if (!data) return;
-      const pack = (data.packs || []).find((p) => p.name === state.selectedPromptPack);
-      if (!pack) {
-        $('cfg-prompt-files-list').innerHTML = '<div class="empty">无可用提示词包</div>';
-        return;
+    function psDraftKey(pack, relPath) {
+      return `${pack}/${relPath}`;
+    }
+
+    function psGetPackDrafts(pack) {
+      const prefix = `${pack}/`;
+      const out = {};
+      for (const [k, v] of Object.entries(state.psDrafts)) {
+        if (k.startsWith(prefix)) out[k.slice(prefix.length)] = v;
       }
-      const files = pack.effective_files || [];
-      $('cfg-prompt-files-list').innerHTML = files.map((f) => `
-        <div class="list-item ${f.path === state.selectedPromptPath ? 'selected' : ''}" data-pfile="${esc(f.path)}">
-          <div class="row">
-            <span class="mono" style="font-size:12.5px"><strong>${esc(f.path)}</strong></span>
-            <span class="badge ${f.is_override ? 'b-green' : 'b-muted'}">${f.is_override ? '本包文件' : `继承自 ${esc(f.source_pack)}`}</span>
+      return out;
+    }
+
+    function psUpdateDraftBadge() {
+      const cnt = Object.keys(state.psDrafts).length;
+      const badge = $('ps-draft-badge');
+      if (!badge) return;
+      badge.style.display = cnt > 0 ? 'inline-flex' : 'none';
+      badge.textContent = `未保存草稿: ${cnt}`;
+    }
+
+    async function loadPromptStudio(targetPack = null) {
+      const packArg = targetPack || state.psPack || '';
+      const q = packArg ? `?pack=${encodeURIComponent(packArg)}` : '';
+      const data = await api(`/api/prompt-studio/overview${q}`);
+      state.psOverview = data;
+      state.psPack = data.selected_pack;
+
+      $('ps-active-badge').textContent = `运行中: ${data.active_pack}`;
+      $('ps-chain-badge').textContent = `继承链: ${(data.inspected.chain || []).join(' → ')}`;
+      $('ps-hot-reload').checked = Boolean(data.hot_reload);
+
+      const issues = (data.inspected && data.inspected.issues) || [];
+      const ib = $('ps-issues-badge');
+      ib.className = issues.length ? 'badge b-red' : 'badge b-green';
+      ib.textContent = issues.length ? `⚠ ${issues.length} 处异常` : '✓ 零断链';
+
+      const banner = $('ps-issues-banner');
+      if (issues.length) {
+        banner.style.display = 'block';
+        banner.innerHTML = `<div class="feed-toast err" style="margin-top:0"><strong>提示词自检告警：</strong><br/>${issues.map((x) => `• ${esc(x)}`).join('<br/>')}</div>`;
+      } else {
+        banner.style.display = 'none';
+        banner.innerHTML = '';
+      }
+
+      const packs = data.packs || [];
+      const packOpts = (sel) => packs.map((p) => `<option value="${esc(p.name)}" ${p.name === sel ? 'selected' : ''}>${esc(p.name)}${p.is_active ? ' [运行中]' : ''}</option>`).join('');
+      $('ps-pack-select').innerHTML = packOpts(state.psPack);
+      $('ps-new-pack-extends').innerHTML = packOpts(data.base_pack || 'Basic');
+      $('ps-new-pack-clone').innerHTML = '<option value="">(不克隆，仅新建空扩展包)</option>' + packOpts('');
+
+      // 同步预览器下拉
+      const prevPackSel = $('ps-prev-pack');
+      const prevPackVal = (prevPackSel && prevPackSel.value && packs.some((p) => p.name === prevPackSel.value)) ? prevPackSel.value : state.psPack;
+      if (prevPackSel) prevPackSel.innerHTML = packOpts(prevPackVal);
+      const cmpSel = $('ps-prev-compare');
+      if (cmpSel) {
+        const prevCmp = cmpSel.value || '';
+        cmpSel.innerHTML = '<option value="">(不对比)</option>' + packOpts(prevCmp);
+      }
+
+      // 渲染预览器可用技能勾选框
+      const skChecks = $('ps-prev-skills-checks');
+      if (skChecks) {
+        const checkedSet = new Set(Array.from(skChecks.querySelectorAll('input:checked')).map((el) => el.value));
+        skChecks.innerHTML = (data.skills || []).map((s) => `
+          <label class="toggle-label" style="font-size:12px">
+            <input type="checkbox" value="${esc(s.name)}" ${checkedSet.has(s.name) ? 'checked' : ''} /> ${esc(s.name)}
+          </label>
+        `).join('') || '<span class="muted" style="font-size:12px">暂无技能</span>';
+      }
+
+      // 渲染速查变量列表
+      const allVarsBox = $('ps-all-vars-box');
+      if (allVarsBox) {
+        allVarsBox.innerHTML = (data.variables_catalog || []).map((v) => `
+          <div class="list-item" style="padding:6px 8px;margin-bottom:5px" data-insert-var="${esc(v.name)}">
+            <div class="row">
+              <span class="mono" style="font-size:12px;color:var(--accent)">{{${esc(v.name)}}}</span>
+              <span class="muted" style="font-size:11px">${esc(v.label)}</span>
+            </div>
+            <div class="muted" style="font-size:11px;margin-top:2px">${esc(v.description)}</div>
           </div>
-        </div>
-      `).join('');
-      $('cfg-prompt-files-list').querySelectorAll('[data-pfile]').forEach((el) => {
-        el.onclick = () => openPromptFile(state.selectedPromptPack, el.dataset.pfile);
+        `).join('');
+        allVarsBox.querySelectorAll('[data-insert-var]').forEach((el) => {
+          el.onclick = () => psInsertAtCursor(`{{${el.dataset.insertVar}}}`);
+        });
+      }
+
+      const curPackInfo = packs.find((p) => p.name === state.psPack);
+      const delBtn = $('btn-ps-delete-pack');
+      if (delBtn) delBtn.disabled = !curPackInfo || curPackInfo.is_base || curPackInfo.is_active;
+
+      psUpdateDraftBadge();
+      renderPsFileTree();
+      renderPsGraphTab();
+      renderPsSubagentsTab();
+
+      // 若当前未选文件或文件不存在于该包，默认打开 persona/identity.md 或 system.md
+      const files = (data.inspected && data.inspected.files) || [];
+      if (!state.psFilePath || !files.some((f) => f.path === state.psFilePath)) {
+        const def = files.find((f) => f.path === 'persona/identity.md') || files.find((f) => f.path === 'system.md') || files[0];
+        if (def) await openPsFile(state.psPack, def.path);
+      } else if (state.activeTab === 'ps-editor') {
+        await openPsFile(state.psPack, state.psFilePath, true);
+      }
+
+      if (state.activeTab === 'ps-preview') {
+        await runPsPreview();
+      } else if (state.activeTab === 'ps-tools-skills') {
+        await loadPsToolsAndSkills();
+      }
+    }
+
+    function psInsertAtCursor(snippet) {
+      const ta = $('ps-editor-textarea');
+      if (!ta) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+      ta.selectionStart = ta.selectionEnd = start + snippet.length;
+      ta.focus();
+      ta.dispatchEvent(new Event('input'));
+    }
+
+    function renderPsFileTree() {
+      const data = state.psOverview;
+      if (!data || !data.inspected) return;
+      const files = data.inspected.files || [];
+      const layers = data.layers || [];
+      $('ps-file-count').textContent = `${files.length} 文件`;
+
+      const byLayer = {};
+      for (const f of files) {
+        (byLayer[f.layer] = byLayer[f.layer] || []).push(f);
+      }
+
+      const html = layers.map((ly) => {
+        const items = byLayer[ly.id] || [];
+        if (!items.length) return '';
+        const rows = items.map((f) => {
+          const dk = psDraftKey(state.psPack, f.path);
+          const isDirty = Object.prototype.hasOwnProperty.call(state.psDrafts, dk);
+          const shortName = f.path.includes('/') ? f.path.split('/').slice(1).join('/') : f.path;
+          let tag = '';
+          if (f.is_orphan) tag = '<span class="badge b-red" style="padding:1px 5px;font-size:10.5px">孤立</span>';
+          else if (f.is_override) tag = '<span class="badge b-green" style="padding:1px 5px;font-size:10.5px">覆写</span>';
+          else tag = `<span class="badge b-muted" style="padding:1px 5px;font-size:10.5px">${esc(f.source_pack)}</span>`;
+          return `
+            <div class="ps-file-item ${f.path === state.psFilePath ? 'selected' : ''}" data-ps-file="${esc(f.path)}" title="${esc(f.path)} (~${f.est_tokens} tok)">
+              ${isDirty ? '<span class="ps-dirty-dot" title="有未保存草稿"></span>' : ''}
+              <span class="ps-file-name">${esc(shortName)}</span>
+              <span class="muted mono" style="font-size:10.5px">${f.est_tokens}t</span>
+              ${tag}
+            </div>
+          `;
+        }).join('');
+        return `
+          <div class="ps-layer-group">
+            <div class="ps-layer-hdr">
+              <span style="color:${PS_LAYER_COLORS[ly.id] || 'var(--muted)'}">${esc(ly.label)}</span>
+              <span>${items.length}</span>
+            </div>
+            ${rows}
+          </div>
+        `;
+      }).join('');
+
+      $('ps-file-tree').innerHTML = html || '<div class="empty">当前包下暂无提示词文件</div>';
+      $('ps-file-tree').querySelectorAll('[data-ps-file]').forEach((el) => {
+        el.onclick = () => openPsFile(state.psPack, el.dataset.psFile);
       });
     }
 
-    async function openPromptFile(packName, relPath) {
-      state.selectedPromptPack = packName;
-      state.selectedPromptPath = relPath;
-      renderPromptFilesList();
+    function updatePsEditorStats() {
+      const txt = $('ps-editor-textarea').value || '';
+      const dk = state.psPack && state.psFilePath ? psDraftKey(state.psPack, state.psFilePath) : '';
+      const isDirty = dk && Object.prototype.hasOwnProperty.call(state.psDrafts, dk);
+      $('ps-editor-stats').textContent = `${txt.length} 字 · ~${psEstTokens(txt)} tok${isDirty ? ' · 未保存*' : ''}`;
+    }
+
+    async function openPsFile(packName, relPath, keepDraft = true) {
+      state.psPack = packName;
+      state.psFilePath = relPath;
+      renderPsFileTree();
       try {
-        const res = await api(`/api/prompts/file?pack=${encodeURIComponent(packName)}&path=${encodeURIComponent(relPath)}`);
-        $('cfg-prompt-editor-title').textContent = `${res.pack} / ${res.path}`;
-        $('cfg-prompt-file-badge').className = res.is_override ? 'badge b-green' : 'badge b-amber';
-        $('cfg-prompt-file-badge').textContent = res.is_override ? '本包覆写' : `当前继承自 ${res.resolved_pack}`;
-        $('cfg-prompt-editor').value = res.content || '';
-        $('cfg-prompt-editor-hint').textContent = res.is_override
-          ? `直接写入 prompts/${res.pack}/${res.path} 并清除缓存热生效`
-          : `保存后将写入 prompts/${res.pack}/${res.path}（覆写 ${res.resolved_pack} 版本，不破坏父包）`;
+        const res = await api(`/api/prompt-studio/file?pack=${encodeURIComponent(packName)}&path=${encodeURIComponent(relPath)}`);
+        state.psFileData = res;
+        const dk = psDraftKey(packName, relPath);
+        const contentToShow = (keepDraft && Object.prototype.hasOwnProperty.call(state.psDrafts, dk))
+          ? state.psDrafts[dk]
+          : (res.content || '');
+
+        $('ps-editor-title').textContent = `${res.pack} / ${res.path}`;
+        const layerMeta = (state.psOverview && state.psOverview.layers || []).find((l) => l.id === res.layer);
+        $('ps-editor-layer-badge').className = `badge ${PS_LAYER_BADGE[res.layer] || 'b-muted'}`;
+        $('ps-editor-layer-badge').textContent = layerMeta ? layerMeta.label : res.layer;
+
+        $('ps-editor-source-badge').className = res.is_override ? 'badge b-green' : 'badge b-amber';
+        $('ps-editor-source-badge').textContent = res.is_override ? '本包覆写' : `继承自 ${res.resolved_pack}`;
+        $('ps-editor-textarea').value = contentToShow;
+        updatePsEditorStats();
+
+        $('ps-editor-hint').textContent = res.is_override
+          ? `写入 prompts/${res.pack}/${res.path} 并热生效`
+          : `保存后在 ${res.pack} 创建局部覆写（不修改 ${res.resolved_pack}）`;
+
+        $('btn-ps-toggle-parent').style.display = res.parent_content != null ? 'inline-block' : 'none';
+        $('btn-ps-revert-file').style.display = res.can_revert ? 'inline-block' : 'none';
+        $('ps-parent-box').style.display = 'none';
+        if (res.parent_content != null) {
+          $('ps-parent-badge').textContent = `来自父包 ${res.parent_pack}`;
+          $('ps-parent-content').textContent = res.parent_content;
+        }
+
+        // 右侧引用与变量透视
+        const usedEntries = res.used_by_entries || [];
+        $('ps-entries-badge').textContent = usedEntries.length ? `入口: ${usedEntries.join(', ')}` : (res.path.endsWith('.toml') ? '工具覆写配置' : '未挂入入口');
+
+        const inc = res.includes || [];
+        $('ps-includes-box').innerHTML = inc.length
+          ? inc.map((i) => `
+              <span class="ps-chip ${i.exists ? '' : 'broken'}" data-jump-file="${esc(i.resolved_path || '')}" data-jump-pack="${esc(i.explicit_pack || state.psPack)}" title="${i.exists ? `解析至 ${i.resolved_pack}/${i.resolved_path}` : '目标文件不存在'}">
+                {${esc(i.ref)}}${i.exists ? '' : ' ✕'}
+              </span>
+            `).join('')
+          : '<span class="muted" style="font-size:12px">本文件未引用其他片段</span>';
+
+        const incBy = res.included_by || [];
+        $('ps-included-by-box').innerHTML = incBy.length
+          ? incBy.map((b) => `
+              <span class="ps-chip" data-jump-file="${esc(b.from_path)}" data-jump-pack="${esc(state.psPack)}">
+                ← ${esc(b.from_path)}
+              </span>
+            `).join('')
+          : '<span class="muted" style="font-size:12px">顶层入口或暂未被其他文件引用</span>';
+
+        document.querySelectorAll('#ps-includes-box [data-jump-file], #ps-included-by-box [data-jump-file]').forEach((chip) => {
+          chip.onclick = async () => {
+            const p = chip.dataset.jumpFile;
+            const pk = chip.dataset.jumpPack || state.psPack;
+            if (!p) return;
+            if (pk !== state.psPack) await loadPromptStudio(pk);
+            await openPsFile(pk, p);
+          };
+        });
+
+        const vars = res.variables || [];
+        $('ps-file-vars-box').innerHTML = vars.length
+          ? vars.map((v) => `
+              <div class="tail-item" style="padding:6px 8px;margin-bottom:5px">
+                <div class="row">
+                  <span class="mono" style="font-size:12px"><strong>{{${esc(v.name)}}}</strong></span>
+                  <span class="badge ${v.known ? 'b-green' : 'b-amber'}" style="font-size:10.5px">${v.known ? esc(v.label) : '未知变量'}</span>
+                </div>
+                <div class="muted" style="font-size:11px;margin-top:2px">${esc(v.description)}</div>
+              </div>
+            `).join('')
+          : '<span class="muted" style="font-size:12px">本文件未声明模板变量</span>';
       } catch (e) {
-        showToast('toast-prompt-file', false, `读取失败：${e.message}`);
+        showToast('toast-ps-editor', false, `读取失败：${e.message}`);
+      }
+    }
+
+    async function saveCurrentPsFile() {
+      if (!state.psPack || !state.psFilePath) {
+        showToast('toast-ps-editor', false, '请先选择一个提示词文件。');
+        return;
+      }
+      const content = $('ps-editor-textarea').value;
+      try {
+        const res = await postJson('/api/prompt-studio/file/save', {
+          pack: state.psPack,
+          path: state.psFilePath,
+          content,
+        });
+        delete state.psDrafts[psDraftKey(state.psPack, state.psFilePath)];
+        psUpdateDraftBadge();
+        await loadPromptStudio(state.psPack);
+        await openPsFile(res.pack, res.path, false);
+        showToast('toast-ps-editor', true, `已保存 prompts/${res.pack}/${res.path}（~${res.est_tokens} tok）并立即热生效！${(res.issues || []).length ? ` ⚠ 发现 ${res.issues.length} 处断链告警` : ''}`);
+      } catch (e) {
+        showToast('toast-ps-editor', false, `保存失败：${e.message}`);
+      }
+    }
+
+    // ---------- PS TAB 2: Scenario Previewer ----------
+    function togglePsPreviewMainOpts() {
+      const isMain = ($('ps-prev-target').value || 'main') === 'main';
+      $('ps-prev-main-opts').style.display = isMain ? 'block' : 'none';
+      $('ps-prev-private').parentElement.style.display = isMain ? 'inline-flex' : 'none';
+    }
+
+    async function runPsPreview() {
+      const target = $('ps-prev-target').value || 'main';
+      const pack = $('ps-prev-pack').value || state.psPack || 'Basic';
+      const comparePack = $('ps-prev-compare').value || '';
+      const useDrafts = $('ps-prev-use-drafts').checked;
+      const unlocked = Array.from(document.querySelectorAll('#ps-prev-skills-checks input:checked')).map((el) => el.value);
+
+      const payload = {
+        target,
+        pack,
+        compare_pack: comparePack && comparePack !== pack ? comparePack : '',
+        rhythm: $('ps-prev-rhythm').value,
+        wake_reason: $('ps-prev-reason').value,
+        is_private: $('ps-prev-private').checked,
+        data_source: $('ps-prev-source').value,
+        energy_tier: $('ps-prev-energy').value,
+        mood_preset: $('ps-prev-mood').value,
+        unlocked_skills: unlocked,
+        draft_overrides: useDrafts ? psGetPackDrafts(pack) : {},
+      };
+      try {
+        const res = await postJson('/api/prompt-studio/preview', payload);
+        state.psPreviewResult = res;
+        renderPsPreviewResult(res);
+      } catch (e) {
+        $('ps-prev-view-body').innerHTML = `<div class="feed-toast err">预览失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    function renderPsDiffHtml(diffText) {
+      if (!diffText || !diffText.trim()) return '<div class="empty">两包在当前场景下完全一致，无差异。</div>';
+      const lines = diffText.split('\n').map((ln) => {
+        if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('@@')) return `<span class="ps-diff-hdr">${esc(ln)}</span>`;
+        if (ln.startsWith('+')) return `<span class="ps-diff-add">${esc(ln)}</span>`;
+        if (ln.startsWith('-')) return `<span class="ps-diff-del">${esc(ln)}</span>`;
+        return `<span>${esc(ln)}\n</span>`;
+      }).join('');
+      return `<div class="ps-diff-box">${lines}</div>`;
+    }
+
+    function renderPsPreviewResult(res) {
+      const m = res.metrics || {};
+      const mod = res.model || {};
+      $('ps-prev-model-badge').textContent = `${mod.role || '-'} · ${mod.model || '-'} (T=${mod.temperature ?? '-'})`;
+
+      if (res.policy) {
+        const p = res.policy;
+        $('ps-prev-policy-hint').textContent = `策略: ${p.mode.toUpperCase()} · 配额 ${p.per_chat_max_messages}/${p.total_max_messages}条 · ≤${p.max_steps}步 · 预览 ${p.preview_max_chats}群×${p.preview_msgs_per_chat}条`;
+      } else if (res.subagent) {
+        $('ps-prev-policy-hint').textContent = `Subagent: ${res.subagent.name} · 输出: ${res.subagent.output_format.toUpperCase()}`;
+      }
+
+      const warns = res.warnings || [];
+      $('ps-prev-warnings').innerHTML = warns.length
+        ? `<div class="feed-toast err" style="margin-top:0">${warns.map((w) => `⚠ ${esc(w)}`).join('<br/>')}</div>`
+        : '';
+
+      $('ps-prev-kpis').innerHTML = `
+        <div class="card">
+          <div class="kpi-label">本次请求总估算 Tokens</div>
+          <div class="kpi-value" style="color:var(--accent)">${(m.total_est_tokens || 0).toLocaleString()}</div>
+          <div class="kpi-sub mono">${(m.total_chars || 0).toLocaleString()} 字符 · 链: ${(res.pack_chain || []).join('→')}</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">System Prompt（静态 KV Cache）</div>
+          <div class="kpi-value" style="color:var(--purple)">${(m.system_est_tokens || 0).toLocaleString()}</div>
+          <div class="kpi-sub mono">${(m.system_chars || 0).toLocaleString()} 字符</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">User Observation（动态输入）</div>
+          <div class="kpi-value" style="color:var(--amber)">${(m.user_est_tokens || 0).toLocaleString()}</div>
+          <div class="kpi-sub mono">${(m.user_chars || 0).toLocaleString()} 字符</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Tools JSON Schema（${(res.tools || []).length} 个工具）</div>
+          <div class="kpi-value" style="color:var(--green)">${(m.tools_est_tokens || 0).toLocaleString()}</div>
+          <div class="kpi-sub mono">${(m.tools_chars || 0).toLocaleString()} 字符</div>
+        </div>
+      `;
+
+      // 五层占比堆叠条
+      const byLayer = m.by_layer || {};
+      const layerOrder = ['persona', 'harness', 'tools', 'state', 'context', 'subagents', 'root', 'other'];
+      const layerNames = {
+        persona: '1. 人设性格',
+        harness: '2. 框架 Harness',
+        tools: '3. 工具与技能',
+        state: '4. 身心状态',
+        context: '5. 记忆与上下文',
+        subagents: '6. Subagent',
+        root: '顶层骨架',
+        other: '其他',
+      };
+      const sumTok = Object.values(byLayer).reduce((a, b) => a + (b.est_tokens || 0), 0) || 1;
+      const segsHtml = [];
+      const legendHtml = [];
+      for (const lid of layerOrder) {
+        const entry = byLayer[lid];
+        if (!entry || !entry.est_tokens) continue;
+        const pct = (entry.est_tokens / sumTok) * 100;
+        const col = PS_LAYER_COLORS[lid] || '#64748b';
+        segsHtml.push(`<div class="ps-stack-seg" style="width:${pct.toFixed(2)}%;background:${col}" title="${layerNames[lid]}: ${entry.est_tokens} tok (${pct.toFixed(1)}%)"></div>`);
+        legendHtml.push(`<span style="display:inline-flex;align-items:center;gap:5px"><span style="width:9px;height:9px;border-radius:3px;background:${col};display:inline-block"></span><span>${layerNames[lid]}</span><strong class="mono">${entry.est_tokens}t (${pct.toFixed(0)}%)</strong></span>`);
+      }
+      $('ps-prev-stack-bar').innerHTML = segsHtml.join('');
+      $('ps-prev-layer-legend').innerHTML = legendHtml.join('');
+      $('ps-prev-total-badge').textContent = `总计 ~${(m.total_est_tokens || 0).toLocaleString()} tokens`;
+
+      renderPsPreviewBody();
+    }
+
+    function renderPsPreviewBody() {
+      const res = state.psPreviewResult;
+      const body = $('ps-prev-view-body');
+      if (!res || !body) return;
+      const view = state.psPreviewView || 'raw';
+      const sysMsg = (res.messages && res.messages[0] && res.messages[0].content) || '';
+      const usrMsg = (res.messages && res.messages[1] && res.messages[1].content) || '';
+
+      if (view === 'raw') {
+        body.innerHTML = `
+          <div class="ps-seg-card">
+            <div class="ps-seg-hdr">
+              <strong>role: system</strong>
+              <span class="muted mono">${sysMsg.length} 字 · ~${res.metrics.system_est_tokens} tok</span>
+            </div>
+            <pre class="ps-seg-body">${esc(sysMsg)}</pre>
+          </div>
+          <div class="ps-seg-card">
+            <div class="ps-seg-hdr">
+              <strong>role: user</strong>
+              <span class="muted mono">${usrMsg.length} 字 · ~${res.metrics.user_est_tokens} tok</span>
+            </div>
+            <pre class="ps-seg-body">${esc(usrMsg)}</pre>
+          </div>
+        `;
+        return;
+      }
+
+      if (view === 'trace') {
+        const sysCards = (res.system_segments || []).map((s) => `
+          <div class="ps-seg-card">
+            <div class="ps-seg-hdr">
+              <div class="row" style="gap:6px">
+                <span class="badge ${PS_LAYER_BADGE[s.layer] || 'b-muted'}">${esc(s.layer)}</span>
+                <strong class="mono">${esc(s.source_pack)} / ${esc(s.source_path)}</strong>
+              </div>
+              <div class="row" style="gap:6px">
+                <span class="muted mono">${s.chars} 字 · ~${s.est_tokens} tok</span>
+                ${s.source_pack !== '(builtin)' ? `<button class="btn ps-btn-sm" data-trace-edit="${esc(s.source_path)}">去编辑</button>` : ''}
+              </div>
+            </div>
+            <pre class="ps-seg-body">${esc(s.text)}</pre>
+          </div>
+        `).join('');
+
+        const usrCards = (res.user_sections || []).map((u) => `
+          <div class="ps-seg-card" style="${u.empty ? 'opacity:0.5' : ''}">
+            <div class="ps-seg-hdr">
+              <div class="row" style="gap:6px">
+                <span class="badge ${PS_LAYER_BADGE[u.layer] || 'b-muted'}">${esc(u.layer)}</span>
+                <strong>${esc(u.label)}</strong>
+              </div>
+              <span class="muted mono">${u.empty ? '(本场景为空)' : `${u.chars} 字 · ~${u.est_tokens} tok`}</span>
+            </div>
+            ${u.empty ? '' : `<pre class="ps-seg-body">${esc(u.text)}</pre>`}
+          </div>
+        `).join('');
+
+        body.innerHTML = `
+          <div class="kpi-label" style="margin-bottom:6px">System Prompt 来源溯源分段</div>
+          ${sysCards || '<div class="empty">无 System 分段</div>'}
+          <div class="kpi-label" style="margin:14px 0 6px">User Observation 分区块拆解</div>
+          ${usrCards || '<div class="empty">无 User 分段</div>'}
+        `;
+        body.querySelectorAll('[data-trace-edit]').forEach((btn) => {
+          btn.onclick = async () => {
+            const p = btn.dataset.traceEdit;
+            switchTab('ps-editor');
+            await openPsFile(res.pack, p);
+          };
+        });
+        return;
+      }
+
+      if (view === 'tools') {
+        const tools = res.tools || [];
+        if (!tools.length) {
+          body.innerHTML = '<div class="empty">当前目标（如 Subagent）不向模型注入 Function Calling Tools。</div>';
+          return;
+        }
+        body.innerHTML = `
+          <div class="ps-seg-card">
+            <div class="ps-seg-hdr">
+              <strong>OpenAI Tools Schema（共 ${tools.length} 个工具）</strong>
+              <span class="muted mono">${res.metrics.tools_chars} 字符 · ~${res.metrics.tools_est_tokens} tok</span>
+            </div>
+            <pre class="ps-seg-body" style="max-height:600px">${esc(JSON.stringify(tools, null, 2))}</pre>
+          </div>
+        `;
+        return;
+      }
+
+      // Diff view
+      if (!res.compare) {
+        body.innerHTML = '<div class="empty">请在上方选择一个不同于当前包的「对比基线包」（例如用 SleepyCat 对比 Basic），然后重新生成预览。</div>';
+        return;
+      }
+      const cmp = res.compare;
+      const deltaSign = cmp.token_delta > 0 ? '+' : '';
+      body.innerHTML = `
+        <div class="row" style="margin-bottom:10px">
+          <span>对比：<strong>${esc(cmp.base_pack)}</strong> → <strong>${esc(cmp.target_pack)}</strong></span>
+          <span class="badge ${cmp.token_delta <= 0 ? 'b-green' : 'b-amber'}">Token 变化: ${deltaSign}${cmp.token_delta} tok</span>
+        </div>
+        <div class="kpi-label" style="margin-bottom:5px">System Prompt Diff</div>
+        ${renderPsDiffHtml(cmp.system_diff)}
+        <div class="kpi-label" style="margin:12px 0 5px">User Observation Diff</div>
+        ${renderPsDiffHtml(cmp.user_diff)}
+      `;
+    }
+
+    // ---------- PS TAB 3: Reference Dependency Graph ----------
+    function renderPsGraphTab() {
+      const data = state.psOverview;
+      if (!data || !data.inspected) return;
+      const ins = data.inspected;
+      $('ps-graph-pack-badge').textContent = `${ins.pack} (${ins.chain.join(' → ')})`;
+      const fileMap = Object.fromEntries((ins.files || []).map((f) => [f.path, f]));
+
+      function renderNode(relPath, depth, visited) {
+        const f = fileMap[relPath];
+        const indent = depth * 18;
+        if (!f) {
+          return `<div class="ps-tree-line" style="padding-left:${indent + 8}px;color:var(--red)">↳ ${esc(relPath)} (缺失文件)</div>`;
+        }
+        const badge = f.is_override
+          ? '<span class="badge b-green" style="font-size:10.5px">本包覆写</span>'
+          : `<span class="badge b-muted" style="font-size:10.5px">${esc(f.source_pack)}</span>`;
+        let html = `
+          <div class="ps-tree-line" style="padding-left:${indent + 8}px" data-graph-file="${esc(f.path)}">
+            <span class="muted">${depth ? '└─' : '●'}</span>
+            <span class="badge ${PS_LAYER_BADGE[f.layer] || 'b-muted'}" style="font-size:10.5px">${esc(f.layer)}</span>
+            <span class="mono"><strong>${esc(f.path)}</strong></span>
+            ${badge}
+            <span class="muted mono" style="font-size:11px;margin-left:auto">~${f.est_tokens}t</span>
+          </div>
+        `;
+        if (visited.has(relPath)) return html;
+        const nextVis = new Set(visited);
+        nextVis.add(relPath);
+        for (const inc of (f.includes || [])) {
+          if (inc.exists && inc.resolved_path) {
+            html += renderNode(inc.resolved_path, depth + 1, nextVis);
+          } else {
+            html += `<div class="ps-tree-line" style="padding-left:${(depth + 1) * 18 + 8}px;color:var(--red)">└─ {${esc(inc.ref)}} ✕ 断链</div>`;
+          }
+        }
+        return html;
+      }
+
+      const entriesHtml = (ins.entries || []).map((e) => `
+        <div class="mem-card" style="margin-bottom:8px">
+          <div class="row" style="margin-bottom:4px">
+            <span><strong>${esc(e.label)}</strong> <span class="mono muted" style="font-size:11.5px">[${esc(e.key)}]</span></span>
+            <span class="badge ${e.exists ? 'b-green' : 'b-red'}">${e.exists ? esc(e.resolved_pack) : '缺失'}</span>
+          </div>
+          ${renderNode(e.path, 0, new Set())}
+        </div>
+      `).join('');
+
+      const orphans = (ins.files || []).filter((f) => f.is_orphan);
+      const orphanBox = orphans.length
+        ? `<div class="mem-card" style="border-color:rgba(251,191,36,0.5)"><div class="row" style="margin-bottom:6px"><strong style="color:var(--amber)">未被任何入口引用的孤立文件 (${orphans.length})</strong></div>${orphans.map((o) => `<div class="ps-tree-line" data-graph-file="${esc(o.path)}"><span class="mono">${esc(o.path)}</span><span class="muted">(${esc(o.source_pack)})</span></div>`).join('')}</div>`
+        : '';
+
+      $('ps-graph-tree').innerHTML = entriesHtml + orphanBox;
+      $('ps-graph-tree').querySelectorAll('[data-graph-file]').forEach((el) => {
+        el.onclick = async () => {
+          switchTab('ps-editor');
+          await openPsFile(state.psPack, el.dataset.graphFile);
+        };
+      });
+
+      const edges = (ins.graph && ins.graph.edges) || [];
+      $('ps-graph-edges-badge').textContent = `${edges.length} 条引用`;
+      $('ps-graph-edges').innerHTML = edges.length
+        ? `<div style="overflow-x:auto"><table style="table-layout:fixed;width:100%"><thead><tr><th style="width:24%">源文件</th><th style="width:28%">引用语法</th><th style="width:34%">解析目标</th><th style="width:14%">状态</th></tr></thead><tbody>${edges.map((ed) => `
+            <tr>
+              <td class="mono" style="word-break:break-all;font-size:12px">${esc(ed.from)}</td>
+              <td class="mono" style="word-break:break-all;font-size:12px">{${esc(ed.ref)}}</td>
+              <td class="mono" style="word-break:break-all;font-size:12px">${esc(ed.resolved_pack ? `${ed.resolved_pack}/${ed.to}` : ed.to)}</td>
+              <td><span class="badge ${ed.exists ? (ed.explicit ? 'b-purple' : 'b-green') : 'b-red'}">${ed.exists ? (ed.explicit ? '跨包' : '正常') : '断链'}</span></td>
+            </tr>
+          `).join('')}</tbody></table></div>`
+        : '<div class="empty">当前包暂无 {include} 文件引用边。</div>';
+    }
+
+    // ---------- PS TAB 4: Subagents Management ----------
+    function renderPsSubagentsTab() {
+      const data = state.psOverview;
+      if (!data) return;
+      const subs = data.subagents || [];
+      $('ps-subagents-grid').innerHTML = subs.map((s) => `
+        <div class="card">
+          <div class="card-title">
+            <span>${esc(s.name)}</span>
+            <span class="badge ${s.enabled ? 'b-green' : 'b-muted'}">${s.enabled ? '当前启用' : '待机'}</span>
+          </div>
+          <div class="muted" style="font-size:12.5px;margin-bottom:10px">${esc(s.description)}</div>
+          <div class="kv-grid" style="margin-bottom:10px">
+            <div class="kv"><div class="k">绑定模型（role: ${esc(s.llm_role)}）</div><div class="v">${esc(s.model)}</div></div>
+            <div class="kv"><div class="k">默认采样与长度</div><div class="v">T=${s.default_temperature} · max=${s.default_max_tokens}</div></div>
+            <div class="kv"><div class="k">提示词模板</div><div class="v">${esc(s.resolved_pack || state.psPack)}/${esc(s.resolved_path)}</div></div>
+            <div class="kv"><div class="k">输出契约</div><div class="v">${esc(s.output_format.toUpperCase())}</div></div>
+          </div>
+          <div class="tail-item" style="margin-bottom:8px;font-size:12px">
+            <div><strong>触发条件：</strong>${esc(s.trigger_desc)}</div>
+            <div style="margin-top:3px"><strong>User 输入：</strong>${esc(s.user_payload_desc)}</div>
+            <div style="margin-top:3px"><strong>输出格式：</strong><span class="mono">${esc(s.output_schema_hint)}</span></div>
+            <div style="margin-top:3px" class="muted"><strong>状态：</strong>${esc(s.status_note)}</div>
+          </div>
+          <div class="row" style="justify-content:flex-end;gap:6px">
+            <button class="btn ps-btn-sm" data-sub-edit="${esc(s.prompt_path)}">编辑系统提示词</button>
+            <button class="btn btn-primary ps-btn-sm" data-sub-preview="${esc(s.id)}">场景预览完整输入 →</button>
+          </div>
+        </div>
+      `).join('');
+
+      $('ps-subagents-grid').querySelectorAll('[data-sub-edit]').forEach((btn) => {
+        btn.onclick = async () => {
+          switchTab('ps-editor');
+          await openPsFile(state.psPack, btn.dataset.subEdit);
+        };
+      });
+      $('ps-subagents-grid').querySelectorAll('[data-sub-preview]').forEach((btn) => {
+        btn.onclick = async () => {
+          $('ps-prev-target').value = `subagent:${btn.dataset.subPreview}`;
+          togglePsPreviewMainOpts();
+          switchTab('ps-preview');
+          await runPsPreview();
+        };
+      });
+    }
+
+    // ---------- PS TAB 5: Skills & Tools Polish ----------
+    async function loadPsToolsAndSkills() {
+      const pack = state.psPack || 'Basic';
+      const [skData, toolData] = await Promise.all([
+        api('/api/prompt-studio/skills'),
+        api(`/api/prompt-studio/tools?pack=${encodeURIComponent(pack)}`),
+      ]);
+      state.psToolsData = toolData;
+
+      $('ps-skills-index-preview').textContent = skData.index_preview || '(暂无技能)';
+      const skills = skData.skills || [];
+      $('ps-skills-list').innerHTML = skills.length
+        ? skills.map((s) => `
+            <div class="list-item ${s.name === state.psSelectedSkill ? 'selected' : ''}" data-ps-skill="${esc(s.name)}" style="padding:8px 10px">
+              <div class="row">
+                <strong class="mono">${esc(s.name)}</strong>
+                <span class="muted mono" style="font-size:11.5px">~${s.est_tokens}t · 工具: ${(s.tools || []).join(', ') || '无'}</span>
+              </div>
+              <div class="muted" style="font-size:12px;margin-top:3px">${esc(s.description)}</div>
+            </div>
+          `).join('')
+        : '<div class="empty">暂无技能文件</div>';
+
+      $('ps-skills-list').querySelectorAll('[data-ps-skill]').forEach((el) => {
+        el.onclick = () => openPsSkill(el.dataset.psSkill);
+      });
+      if (!state.psSelectedSkill && skills.length) {
+        await openPsSkill(skills[0].name);
+      }
+
+      // Render Tools Overrides
+      $('ps-tools-pack-label').textContent = `${toolData.pack}（链: ${(toolData.pack_chain || []).join(' → ')}）`;
+      $('ps-tools-schema-badge').textContent = `Core ${toolData.core_count} 个 · ${toolData.core_schema_chars} 字符 (~${toolData.core_schema_est_tokens} tok)`;
+
+      const tools = toolData.tools || [];
+      $('ps-tools-list').innerHTML = tools.map((t) => {
+        const paramsHtml = (t.params || []).map((p) => `
+          <div style="margin-top:6px;padding-left:8px;border-left:2px solid var(--border)">
+            <div class="row" style="font-size:11.5px;margin-bottom:2px">
+              <span class="mono"><strong>${esc(p.name)}</strong> <span class="muted">(${esc(p.type)}${p.required ? ' · 必填' : ''})</span></span>
+              <span class="muted">默认: ${esc(p.default_description || '(无)')}</span>
+            </div>
+            <input type="text" data-tov-tool="${esc(t.name)}" data-tov-param="${esc(p.name)}" value="${esc(p.override_description || '')}" placeholder="留空使用默认描述..." style="width:100%;padding:5px 8px;font-size:12px" />
+          </div>
+        `).join('');
+        return `
+          <div class="ps-tool-card">
+            <div class="row" style="margin-bottom:6px">
+              <div class="row" style="gap:6px">
+                <strong class="mono">${esc(t.name)}</strong>
+                <span class="badge ${t.core ? 'b-blue' : 'b-muted'}">${t.core ? 'Core 常驻' : `按需 (${(t.unlocked_by_skills || []).join(',') || '隐藏'})`}</span>
+                ${t.is_overridden ? `<span class="badge b-green">已覆写 (${esc(t.override_source_pack || toolData.pack)})</span>` : ''}
+              </div>
+              <span class="muted mono" style="font-size:11.5px">${t.schema_chars} 字 · ~${t.schema_est_tokens}t</span>
+            </div>
+            <div class="muted" style="font-size:11.5px;margin-bottom:4px">默认描述：${esc(t.default_description)}</div>
+            <input type="text" data-tov-tool="${esc(t.name)}" data-tov-desc="1" value="${esc(t.override_description || '')}" placeholder="输入自定义工具描述（留空则沿用默认）..." style="width:100%;padding:6px 9px;font-size:12.5px" />
+            ${paramsHtml ? `<details style="margin-top:7px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">参数描述覆写（${t.params.length} 个参数）</summary>${paramsHtml}</details>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function openPsSkill(name) {
+      state.psSelectedSkill = name;
+      document.querySelectorAll('#ps-skills-list [data-ps-skill]').forEach((el) => {
+        el.classList.toggle('selected', el.dataset.psSkill === name);
+      });
+      try {
+        const res = await api(`/api/prompt-studio/skill?name=${encodeURIComponent(name)}`);
+        $('ps-skill-editor-title').textContent = `skills/${res.file_name || (res.name + '.md')}`;
+        $('ps-skill-tools-badge').textContent = `解锁工具: ${(res.tools || []).join(', ') || '无'}`;
+        $('ps-skill-editor').value = res.content || '';
+        $('ps-skill-stats').textContent = `${res.chars} 字 · ~${res.est_tokens} tok`;
+      } catch (e) {
+        showToast('toast-ps-skill', false, `读取 Skill 失败：${e.message}`);
       }
     }
 
@@ -2578,31 +3758,34 @@
         : '<div class="empty">暂无调试台操作记录</div>';
     }
 
-    // ---------- Refresh & Triple-Console Navigation ----------
+    // ---------- Refresh & Quad-Console Navigation ----------
     function switchConsole(mode) {
       state.activeConsole = mode;
       $('console-switch').querySelectorAll('.console-btn').forEach((b) => b.classList.toggle('active', b.dataset.console === mode));
       $('tabs-monitor').style.display = mode === 'monitor' ? 'flex' : 'none';
+      $('tabs-prompts').style.display = mode === 'prompts' ? 'flex' : 'none';
       $('tabs-config').style.display = mode === 'config' ? 'flex' : 'none';
       $('tabs-debug').style.display = mode === 'debug' ? 'flex' : 'none';
       const targetTab = mode === 'monitor'
         ? state.lastMonitorTab
-        : (mode === 'config' ? state.lastConfigTab : state.lastDebugTab);
+        : (mode === 'prompts' ? state.lastPromptsTab : (mode === 'config' ? state.lastConfigTab : state.lastDebugTab));
       switchTab(targetTab);
     }
 
     function switchTab(tabName) {
       state.activeTab = tabName;
       if (state.activeConsole === 'monitor') state.lastMonitorTab = tabName;
+      else if (state.activeConsole === 'prompts') state.lastPromptsTab = tabName;
       else if (state.activeConsole === 'config') state.lastConfigTab = tabName;
       else state.lastDebugTab = tabName;
 
       document.querySelectorAll('.tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
 
-      if (state.activeConsole === 'config') {
-        if (tabName === 'cfg-prompts') loadPromptsConsole();
-        else if (tabName !== 'cfg-backup') loadConfigConsole();
+      if (state.activeConsole === 'prompts') {
+        loadPromptStudio().catch((e) => console.error('loadPromptStudio failed', e));
+      } else if (state.activeConsole === 'config') {
+        if (tabName !== 'cfg-backup') loadConfigConsole();
       } else if (state.activeConsole === 'debug') {
         loadDebugConsole();
       } else {
@@ -2728,10 +3911,11 @@
             state.consoleEvents = evData;
             renderDebugConsoleEvents(evData);
           }
+        } else if (state.activeConsole === 'prompts') {
+          if (isManual) await loadPromptStudio(state.psPack);
         } else if (isManual) {
           // 配置台仅手动点击刷新时重载表单，避免 5s 自动刷新覆盖正在编辑的输入
-          if (state.activeTab === 'cfg-prompts') await loadPromptsConsole();
-          else if (state.activeTab !== 'cfg-backup') await loadConfigConsole();
+          if (state.activeTab !== 'cfg-backup') await loadConfigConsole();
         }
       } catch (e) {
         $('hdr-meta').textContent = `刷新失败: ${e.message}`;
@@ -2849,63 +4033,239 @@
       }
     };
 
-    // 人格与提示词包事件绑定
-    $('cfg-browse-prompt-pack').onchange = () => {
-      state.selectedPromptPack = $('cfg-browse-prompt-pack').value;
-      state.selectedPromptPath = null;
-      renderPromptFilesList();
+    // 提示词工坊事件绑定
+    $('ps-pack-select').onchange = async () => {
+      state.psPack = $('ps-pack-select').value;
+      state.psFilePath = null;
+      await loadPromptStudio(state.psPack);
     };
-    $('btn-cfg-prompt-switch').onclick = async () => {
+    $('btn-ps-reload').onclick = () => loadPromptStudio(state.psPack);
+    $('btn-ps-activate-pack').onclick = async () => {
       try {
-        const pack = $('cfg-active-prompt-pack').value;
-        const hot = $('cfg-prompt-hot-reload').checked;
-        await postJson('/api/config', { prompts: { pack, hot_reload: hot } });
-        await loadPromptsConsole();
-        showToast('toast-cfg-prompts', true, `已热切换人格提示词包至【${pack}】并持久化！`);
+        const pack = $('ps-pack-select').value;
+        const hot = $('ps-hot-reload').checked;
+        await postJson('/api/prompt-studio/pack/activate', { pack, hot_reload: hot });
+        await loadPromptStudio(pack);
+        showToast('toast-ps-top', true, `已热切换运行激活包至【${pack}】并持久化！`);
       } catch (e) {
-        showToast('toast-cfg-prompts', false, `切换失败：${e.message}`);
+        showToast('toast-ps-top', false, `切换失败：${e.message}`);
       }
     };
-    $('btn-toggle-new-prompt-pack').onclick = () => {
-      const box = $('new-prompt-pack-box');
+    $('ps-hot-reload').onchange = async () => {
+      try {
+        await postJson('/api/prompt-studio/pack/activate', { hot_reload: $('ps-hot-reload').checked });
+        showToast('toast-ps-top', true, `hot_reload 已设为 ${$('ps-hot-reload').checked}`);
+      } catch (e) {
+        showToast('toast-ps-top', false, e.message);
+      }
+    };
+    $('btn-ps-toggle-new-pack').onclick = () => {
+      const box = $('ps-new-pack-box');
+      box.style.display = box.style.display === 'none' ? 'block' : 'none';
+      $('ps-new-file-box').style.display = 'none';
+    };
+    $('btn-ps-toggle-new-file').onclick = () => {
+      const box = $('ps-new-file-box');
+      box.style.display = box.style.display === 'none' ? 'block' : 'none';
+      $('ps-new-pack-box').style.display = 'none';
+    };
+    $('btn-ps-create-pack').onclick = async () => {
+      try {
+        const res = await postJson('/api/prompt-studio/pack/create', {
+          name: $('ps-new-pack-name').value.trim(),
+          extends: $('ps-new-pack-extends').value,
+          clone_from: $('ps-new-pack-clone').value,
+          description: $('ps-new-pack-desc').value.trim(),
+          persona_content: $('ps-new-pack-persona').value,
+          activate: $('ps-new-pack-activate').checked,
+        });
+        $('ps-new-pack-name').value = '';
+        $('ps-new-pack-desc').value = '';
+        $('ps-new-pack-persona').value = '';
+        $('ps-new-pack-box').style.display = 'none';
+        state.psPack = res.name;
+        state.psFilePath = 'persona/identity.md';
+        await loadPromptStudio(res.name);
+        showToast('toast-ps-top', true, `已创建提示词包【${res.name}】${res.activated ? '并设为激活包' : ''}！`);
+      } catch (e) {
+        showToast('toast-ps-top', false, `创建失败：${e.message}`);
+      }
+    };
+    $('btn-ps-delete-pack').onclick = async () => {
+      const pk = state.psPack;
+      if (!pk || !confirm(`确定删除闲置提示词包【${pk}】及其所有本地覆写文件吗？`)) return;
+      try {
+        await postJson('/api/prompt-studio/pack/delete', { name: pk });
+        state.psPack = null;
+        state.psFilePath = null;
+        await loadPromptStudio();
+        showToast('toast-ps-top', true, `已删除提示词包【${pk}】。`);
+      } catch (e) {
+        showToast('toast-ps-top', false, `删除失败：${e.message}`);
+      }
+    };
+    $('btn-ps-create-file').onclick = async () => {
+      const layer = $('ps-new-file-layer').value;
+      let fname = ($('ps-new-file-name').value || '').trim().replace(/^\/+/, '');
+      if (!fname) {
+        showToast('toast-ps-top', false, '请填写文件名（如 quirks.md）');
+        return;
+      }
+      if (!/\.(md|txt|toml)$/i.test(fname)) fname += '.md';
+      const rel = `${layer}/${fname}`;
+      try {
+        await postJson('/api/prompt-studio/file/save', {
+          pack: state.psPack,
+          path: rel,
+          content: `<!-- ${rel} -->\n`,
+        });
+        $('ps-new-file-name').value = '';
+        $('ps-new-file-box').style.display = 'none';
+        await loadPromptStudio(state.psPack);
+        await openPsFile(state.psPack, rel, false);
+        showToast('toast-ps-editor', true, `已创建 prompts/${state.psPack}/${rel}，可在父文件中用 {${rel}} 引用。`);
+      } catch (e) {
+        showToast('toast-ps-top', false, `创建文件失败：${e.message}`);
+      }
+    };
+
+    $('ps-editor-textarea').oninput = () => {
+      if (!state.psPack || !state.psFilePath || !state.psFileData) return;
+      const val = $('ps-editor-textarea').value;
+      const dk = psDraftKey(state.psPack, state.psFilePath);
+      if (val === (state.psFileData.content || '')) delete state.psDrafts[dk];
+      else state.psDrafts[dk] = val;
+      psUpdateDraftBadge();
+      updatePsEditorStats();
+      renderPsFileTree();
+    };
+    $('ps-editor-textarea').onkeydown = (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        saveCurrentPsFile();
+      } else if (ev.key === 'Tab') {
+        ev.preventDefault();
+        psInsertAtCursor('  ');
+      }
+    };
+    $('btn-ps-save-file').onclick = saveCurrentPsFile;
+    $('btn-ps-toggle-parent').onclick = () => {
+      const box = $('ps-parent-box');
       box.style.display = box.style.display === 'none' ? 'block' : 'none';
     };
-    $('btn-create-prompt-pack').onclick = async () => {
+    $('btn-ps-revert-file').onclick = async () => {
+      if (!state.psPack || !state.psFilePath) return;
+      if (!confirm(`确定删除 ${state.psPack}/${state.psFilePath} 的局部覆写并还原继承父包吗？`)) return;
       try {
-        const res = await postJson('/api/prompts/pack', {
-          name: $('new-pp-name').value.trim(),
-          extends: $('new-pp-extends').value,
-          description: $('new-pp-desc').value.trim(),
-          persona_content: $('new-pp-persona').value,
-          activate: $('new-pp-activate').checked,
-        });
-        $('new-pp-name').value = '';
-        $('new-pp-desc').value = '';
-        $('new-pp-persona').value = '';
-        $('new-prompt-pack-box').style.display = 'none';
-        state.selectedPromptPack = res.name;
-        await loadPromptsConsole();
-        showToast('toast-cfg-prompts', true, `已创建人格包【${res.name}】（继承自 ${res.extends}）${res.activated ? '并立即激活' : ''}！`);
+        await postJson('/api/prompt-studio/file/revert', { pack: state.psPack, path: state.psFilePath });
+        delete state.psDrafts[psDraftKey(state.psPack, state.psFilePath)];
+        psUpdateDraftBadge();
+        await loadPromptStudio(state.psPack);
+        await openPsFile(state.psPack, state.psFilePath, false);
+        showToast('toast-ps-editor', true, '已删除局部覆写并回归父包继承。');
       } catch (e) {
-        showToast('toast-cfg-prompts', false, `创建失败：${e.message}`);
+        showToast('toast-ps-editor', false, `还原失败：${e.message}`);
       }
     };
-    $('btn-save-prompt-file').onclick = async () => {
-      if (!state.selectedPromptPack || !state.selectedPromptPath) {
-        showToast('toast-prompt-file', false, '请先点击左侧选择一个提示词文件。');
+    $('btn-ps-preview-draft').onclick = async () => {
+      if ($('ps-prev-pack') && state.psPack) $('ps-prev-pack').value = state.psPack;
+      $('ps-prev-use-drafts').checked = true;
+      switchTab('ps-preview');
+      await runPsPreview();
+    };
+
+    // 场景预览器事件绑定
+    $('ps-prev-target').onchange = () => { togglePsPreviewMainOpts(); runPsPreview(); };
+    ['ps-prev-pack', 'ps-prev-compare', 'ps-prev-rhythm', 'ps-prev-reason', 'ps-prev-source', 'ps-prev-energy', 'ps-prev-mood', 'ps-prev-private', 'ps-prev-use-drafts'].forEach((id) => {
+      if ($(id)) $(id).onchange = runPsPreview;
+    });
+    $('ps-prev-skills-checks').onchange = runPsPreview;
+    $('btn-ps-run-preview').onclick = runPsPreview;
+    $('ps-prev-view-tabs').querySelectorAll('[data-pview]').forEach((btn) => {
+      btn.onclick = () => {
+        state.psPreviewView = btn.dataset.pview;
+        $('ps-prev-view-tabs').querySelectorAll('[data-pview]').forEach((b) => b.classList.toggle('active', b === btn));
+        renderPsPreviewBody();
+      };
+    });
+    $('btn-ps-copy-sys').onclick = () => {
+      const txt = state.psPreviewResult?.messages?.[0]?.content || '';
+      if (txt && navigator.clipboard) navigator.clipboard.writeText(txt);
+    };
+    $('btn-ps-copy-user').onclick = () => {
+      const txt = state.psPreviewResult?.messages?.[1]?.content || '';
+      if (txt && navigator.clipboard) navigator.clipboard.writeText(txt);
+    };
+
+    // Skills & Tools 事件绑定
+    $('btn-ps-new-skill').onclick = () => {
+      const name = prompt('请输入新 Skill 文件名（仅字母数字下划线连字符，例如 weather_tip）：');
+      if (!name || !name.trim()) return;
+      const clean = name.trim().replace(/\.md$/i, '');
+      state.psSelectedSkill = clean;
+      $('ps-skill-editor-title').textContent = `skills/${clean}.md（新建）`;
+      $('ps-skill-tools-badge').textContent = '解锁工具: 无';
+      $('ps-skill-editor').value = `---\nname: ${clean}\ndescription: 一句话描述触发时机\ntools: []\n---\n\n在这里写给机器人按需查阅的具体说明...\n`;
+      $('ps-skill-stats').textContent = '未保存';
+    };
+    $('btn-ps-save-skill').onclick = async () => {
+      if (!state.psSelectedSkill) {
+        showToast('toast-ps-skill', false, '请先选择一个 Skill 或新建 Skill。');
         return;
       }
       try {
-        const res = await postJson('/api/prompts/file', {
-          pack: state.selectedPromptPack,
-          path: state.selectedPromptPath,
-          content: $('cfg-prompt-editor').value,
+        const res = await postJson('/api/prompt-studio/skill/save', {
+          name: state.psSelectedSkill,
+          content: $('ps-skill-editor').value,
         });
-        await loadPromptsConsole();
-        await openPromptFile(res.pack, res.path);
-        showToast('toast-prompt-file', true, `已保存 prompts/${res.pack}/${res.path}（${res.bytes} bytes）并立即清缓存热生效！`);
+        state.psSelectedSkill = res.name;
+        await loadPsToolsAndSkills();
+        await openPsSkill(res.name);
+        showToast('toast-ps-skill', true, `已保存 skills/${res.file_name} 并即时热重载！`);
       } catch (e) {
-        showToast('toast-prompt-file', false, `保存失败：${e.message}`);
+        showToast('toast-ps-skill', false, `保存失败：${e.message}`);
+      }
+    };
+    $('btn-ps-delete-skill').onclick = async () => {
+      if (!state.psSelectedSkill || !confirm(`确定删除 skills/${state.psSelectedSkill}.md 吗？`)) return;
+      try {
+        await postJson('/api/prompt-studio/skill/delete', { name: state.psSelectedSkill });
+        state.psSelectedSkill = null;
+        $('ps-skill-editor').value = '';
+        await loadPsToolsAndSkills();
+        showToast('toast-ps-skill', true, 'Skill 已删除并热重载。');
+      } catch (e) {
+        showToast('toast-ps-skill', false, `删除失败：${e.message}`);
+      }
+    };
+    $('btn-ps-save-tools-ov').onclick = async () => {
+      const pack = state.psPack || 'Basic';
+      const overrides = {};
+      document.querySelectorAll('#ps-tools-list [data-tov-tool]').forEach((inp) => {
+        const tn = inp.dataset.tovTool;
+        const val = (inp.value || '').trim();
+        if (!val) return;
+        overrides[tn] = overrides[tn] || { description: '', params: {} };
+        if (inp.dataset.tovDesc) overrides[tn].description = val;
+        else if (inp.dataset.tovParam) overrides[tn].params[inp.dataset.tovParam] = val;
+      });
+      try {
+        await postJson('/api/prompt-studio/tools/overrides', { pack, overrides });
+        await loadPsToolsAndSkills();
+        showToast('toast-ps-tools', true, `已将工具描述覆写保存至 prompts/${pack}/tools/overrides.toml 并热生效！`);
+      } catch (e) {
+        showToast('toast-ps-tools', false, `保存覆写失败：${e.message}`);
+      }
+    };
+    $('btn-ps-reset-tools-ov').onclick = async () => {
+      const pack = state.psPack || 'Basic';
+      if (!confirm(`确定重置提示词包【${pack}】的 tools/overrides.toml 吗？`)) return;
+      try {
+        await postJson('/api/prompt-studio/tools/overrides', { pack, reset: true });
+        await loadPsToolsAndSkills();
+        showToast('toast-ps-tools', true, `已重置【${pack}】的工具描述覆写。`);
+      } catch (e) {
+        showToast('toast-ps-tools', false, `重置失败：${e.message}`);
       }
     };
 

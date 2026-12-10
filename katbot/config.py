@@ -43,17 +43,27 @@ class BotIdentityConfig:
             return label
         return f"{sender_name} [{label}]"
 
-    def format_admins_section(self) -> str:
-        """为 System Prompt 生成开发者/维护者名单说明块（未配置管理员时返回空串）。"""
+    def format_admins_list(self) -> str:
+        """仅返回管理员名单列表行（不含指令文案，交由 persona/relations.md 自由组织）。"""
         ids = sorted(self.all_admin_ids())
         if not ids:
             return ""
-        lines = ["【你的开发者与维护者】"]
+        lines: list[str] = []
         for uid in ids:
             label = str(self.admin_labels.get(uid) or "开发者/维护者").strip()
             lines.append(f"- {label}（QQ: {uid}）")
-        lines.append("以上人员是开发和维护你的人：他们私聊找你时必须明确回应，不可已读潜水；交流保持自然熟人口吻即可。")
         return "\n".join(lines)
+
+    def format_admins_section(self) -> str:
+        """为 System Prompt 生成开发者/维护者名单说明块（未配置管理员时返回空串）。"""
+        admins_list = self.format_admins_list()
+        if not admins_list:
+            return ""
+        return (
+            "【你的开发者与维护者】\n"
+            f"{admins_list}\n"
+            "以上人员是开发和维护你的人：他们私聊找你时必须明确回应，不可已读潜水；交流保持自然熟人口吻即可。"
+        )
 
 
 @dataclass(slots=True)
@@ -637,19 +647,26 @@ class MemoryConfig:
 
 @dataclass(slots=True)
 class PromptsConfig:
-    """包式可组合提示词配置（支持 Basic 基础包 + 扩展包自动回退 + {Pack/...} 跨包引用）。"""
+    """包式可组合提示词配置（五层正交结构 + Basic 基础包回退 + {Pack/...} 跨包引用）。"""
 
     base_dir: Path = field(default_factory=lambda: Path("prompts"))
     base_pack: str = "Basic"  # 兜底基础包目录名
     pack: str = "Basic"  # 当前启用的人格/提示词扩展包（未覆写的模块自动回退到 base_pack）
     hot_reload: bool = True  # True 表示每次 Session 醒来实时读取磁盘文件，无需重启
     system: str = "system.md"
-    wake_observation: str = "runtime/wake_observation.md"
+    wake_observation: str = "context/wake_observation.md"
+    state_psyche: str = "state/psyche_block.md"
+    wake_active: str = "harness/wake_active.md"
+    wake_resting: str = "harness/wake_resting.md"
+    wake_sleeping: str = "harness/wake_sleeping.md"
+    midterm_empty: str = "context/midterm_empty.md"
+    soft_limit_hint: str = "harness/soft_limit_hint.md"
+    no_tool_reminder: str = "harness/no_tool_reminder.md"
     skim_subagent: str = "subagents/skim_chat.md"
-    memory_consolidate: str = "subagents/memory_consolidate.md"
+    memory_consolidate: str = "subagents/memory_extract.md"
+    memory_dedup: str = "subagents/memory_dedup.md"
     sleep_consolidate: str = "subagents/sleep_consolidate.md"
-    soft_limit_hint: str = "runtime/soft_limit_hint.md"
-    no_tool_reminder: str = "runtime/no_tool_reminder.md"
+    tool_overrides: str = "tools/overrides.toml"
 
     def get_path(self, key: str) -> str:
         val = getattr(self, key, "")

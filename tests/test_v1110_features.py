@@ -652,7 +652,9 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 WakeSignal(reason=WakeReason.AT_BOT, priority=50, chat_id="group:701", meta={"sender_id": "u_1"})
             )
             self.assertIn("有人在群里直接 @ 了你", obs_at)
-            self.assertIn("多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池", obs_at)
+            self.assertIn("优先回应主触发会话", obs_at)
+            self.assertIn("跨群混排", obs_at)
+            self.assertIn("notes={...}", obs_at)
             self.assertIn("测试群1", obs_at)
             self.assertIn("测试群2", obs_at)
 
@@ -665,7 +667,8 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertIn("有人发来私聊找你", obs_dm)
-            self.assertIn("多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池", obs_dm)
+            self.assertIn("优先回应主触发会话", obs_dm)
+            self.assertIn("listen_chat", obs_dm)
             self.assertIn("老朋友", obs_dm)
             self.assertIn("测试群1", obs_dm)
 

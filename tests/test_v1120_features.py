@@ -88,8 +88,8 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pol.preview_max_chats, 3)
                 self.assertEqual(pol.preview_msgs_per_chat, 10)
                 self.assertEqual(pol.preview_chars_per_chat, 900)
-                self.assertIn("多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池", pol.wake_reason_text)
-                self.assertIn("2-3 条短句", pol.wake_reason_text)
+                self.assertIn("RESTING", pol.wake_reason_text)
+                self.assertTrue(bool(pol.wake_fact))
                 self.assertEqual(pol.per_chat_max_messages, 4)
                 self.assertEqual(pol.total_max_messages, 6)
 
@@ -118,9 +118,9 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(pol.is_active)
                 self.assertEqual(pol.default_next_mode, "active")
                 self.assertEqual(pol.total_max_messages, 10)
-                self.assertIn("多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池", pol.wake_reason_text)
+                self.assertIn("ACTIVE", pol.wake_reason_text)
                 if reason == WakeReason.ACTIVE_CYCLE:
-                    self.assertIn("自然上线刷刷群水一会儿", pol.wake_reason_text)
+                    self.assertIn("自然上线刷刷群水一会儿", pol.wake_fact)
         finally:
             await app.stop()
 
@@ -350,8 +350,8 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             # 5. System Prompt 含积极插话与同话题连发短句引导，且严守 < 1250 字符红线
             sp = app.context_builder.build_system_prompt()
             self.assertLess(len(sp), 1250)
-            self.assertIn("同群同话题连发", sp)
-            self.assertIn("哪怕没人 @ 也鼓励自然插话", sp)
+            self.assertIn("同话题可连发", sp)
+            self.assertIn("哪怕没人 @ 也鼓励插话", sp)
         finally:
             await app.stop()
 
