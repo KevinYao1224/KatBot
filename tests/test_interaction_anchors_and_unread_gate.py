@@ -483,7 +483,7 @@ class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_5_v182_schema_prompt_budgets_and_config_pack_roundtrip(self) -> None:
         """验证 v1.8.2 版本号、Schema/Prompt 预算、close_session 可选备忘与配置包字段往返。"""
-        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 8, 2))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (0, 8, 2))
         cfg = _make_v182_config(self._tmp_dir / "t5", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         try:

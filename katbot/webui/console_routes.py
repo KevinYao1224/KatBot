@@ -296,8 +296,46 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
             "event": ev,
         }
 
+    if action in (
+        "plan_add",
+        "plan_update",
+        "plan_ping",
+        "plan_boost",
+        "plan_promote",
+        "plan_delete",
+        "plan_clear",
+    ):
+        op_name = action.removeprefix("plan_")
+        pid_raw = payload.get("plan_id") if payload.get("plan_id") is not None else payload.get("id")
+        pid = int(pid_raw) if pid_raw not in (None, "") else None
+        delay_raw = payload.get("delay_minutes")
+        delay_min = float(delay_raw) if delay_raw not in (None, "") else None
+        res = await console.mutate_plan(
+            op=op_name,
+            plan_id=pid,
+            content=payload.get("content") if "content" in payload else None,
+            priority=payload.get("priority") if "priority" in payload else None,
+            people=payload.get("people") if "people" in payload else ...,
+            chat_id=payload.get("chat_id") if "chat_id" in payload else ...,
+            delay_minutes=delay_min,
+            clear_due=bool(payload.get("clear_due", False)),
+            reset_decay=bool(payload.get("reset_decay", False)),
+            reset_idle=bool(payload.get("reset_idle", False)),
+            category=str(payload.get("category") or ""),
+            hard_delete=bool(payload.get("hard_delete", False)),
+            pending_only=bool(payload.get("pending_only", True)),
+            notify_ai=notify_ai,
+            console_message=console_message,
+            source="webui",
+        )
+        woke = _maybe_trigger_wake(
+            app, wake_now=wake_now, summary=console_message or "开发者在调试台更新了你的中期记忆板"
+        )
+        return {"ok": True, "action": action, "woke_now": woke, **res}
+
     raise ValueError(
         f"不支持的调试台动作 action='{action}'（支持 token_feed / mood_adjust / energy_adjust / "
-        "memory_add / memory_update / memory_delete / profile_adjust / rhythm_adjust / console_message / "
-        "sleep_consolidate / planner_action）"
+        "memory_add / memory_update / memory_delete / plan_add / plan_update / plan_ping / "
+        "plan_boost / plan_promote / plan_delete / plan_clear / profile_adjust / rhythm_adjust / "
+        "console_message / sleep_consolidate / planner_action）"
     )

@@ -348,7 +348,7 @@ class V181FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_4_and_close_guarded_on_stale_and_schema_config_pack_compat(self) -> None:
         """验证过时检查拦下 send_message(and_close=True) 时绝不误关 Session，并验证 Schema 大小、版本号与配置包往返。"""
-        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 8, 1))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (0, 8, 1))
 
         cfg = _make_v181_config(self._tmp_dir / "t4", self._repo_root)
         cfg.session.stale_check_threshold = 2

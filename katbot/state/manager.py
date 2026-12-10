@@ -131,6 +131,7 @@ class BotState:
             psyche=self.psyche,
             long_term=self.long_term,
             people=self.people,
+            plans=self.plans,
         )
 
         self.psyche.energy_engine.bind_client(llm)
@@ -365,7 +366,7 @@ class BotState:
         chat_id: str | None = None,
         now: float | None = None,
     ) -> NoteMutationResult:
-        """执行 close_session / send_message 中携带的 notes 批量操作（含 v1.14.0 主观人物印象 people），并立即晋升被淘汰但已达标的旧条目。"""
+        """执行 close_session / send_message 中携带的 notes 批量操作（含 ping / promote / people），并晋升达标旧条目。"""
         ts = now if now is not None else time.time()
         generation = self._db.memory_work_generation()
         res = self.plans.apply_batch_ops(notes_payload, chat_id=chat_id, now=ts)
@@ -373,13 +374,29 @@ class BotState:
             updated_people = self.people.apply_subjective_notes(notes_payload.get("people"), now=ts)
             if updated_people:
                 res.people_updated.extend(updated_people)
+        for req in res.requested_promotes:
+            try:
+                mem = await self.long_term.promote_midterm_item(
+                    req.item,
+                    category=req.category,
+                    extra_person_ids=req.extra_person_ids,
+                    now=ts,
+                    expected_generation=generation,
+                )
+                if mem is not None:
+                    updated = self.plans.mark_promoted_to_ltm(
+                        req.item.id, remove_from_board=True, now=ts
+                    )
+                    res.promoted.append(updated or req.item)
+            except Exception:
+                logger.exception("中期记忆 #%d 显式沉淀长期记忆失败（已忽略）", req.item.id)
         for ev_item in res.promotable_evicted:
             try:
                 mem = await self.long_term.promote_midterm_item(
                     ev_item, now=ts, expected_generation=generation,
                 )
                 if mem is not None:
-                    self.plans.mark_promoted_to_ltm(ev_item.id)
+                    self.plans.mark_promoted_to_ltm(ev_item.id, remove_from_board=False, now=ts)
             except Exception:
                 logger.exception("被淘汰中期记忆 #%d 自动晋升长期记忆失败（已忽略）", ev_item.id)
         return res
@@ -387,7 +404,7 @@ class BotState:
     async def promote_due_midterm_items(
         self, now: float | None = None, *, expected_generation: int | None = None
     ) -> int:
-        """扫描并晋升所有满足「久留保热」或「高频续火」双条件的中期记忆池条目（0 额外 LLM 推理）。"""
+        """扫描并晋升所有满足复用/续火门槛的中期记忆池条目（晋升后默认立即移出中期板释放槽位）。"""
         ts = now if now is not None else time.time()
         generation = self._db.memory_work_generation()
         if expected_generation is not None and generation != expected_generation:
@@ -400,14 +417,14 @@ class BotState:
                     item, now=ts, expected_generation=generation,
                 )
                 if mem is not None:
-                    self.plans.mark_promoted_to_ltm(item.id)
+                    self.plans.mark_promoted_to_ltm(item.id, now=ts)
                     promoted_cnt += 1
             except Exception:
                 logger.exception("中期记忆池 #%d 周期自动晋升长期记忆失败（已忽略）", item.id)
         return promoted_cnt
 
     async def handle_session_closed(self, event: SessionClosedEvent) -> None:
-        """订阅 SessionClosedEvent：按当前 Token 精力等级执行后台巩固 + 顺手检查中期记忆池自动晋升。"""
+        """订阅 SessionClosedEvent：按当前 Token 精力等级执行后台巩固 + 顺手检查中期记忆池自动晋升与过期清理。"""
         e_snap = self.psyche.energy_engine.evaluate(event.ended_at)
         res = await self.long_term.handle_session_closed(
             event,
@@ -415,6 +432,7 @@ class BotState:
             batch_min_msgs=self._cfg.energy.consolidation_batch_min_msgs,
         )
         await self.promote_due_midterm_items(now=event.ended_at, expected_generation=event.memory_generation)
+        self.plans.expire_stale_items(now=event.ended_at, skip_promotable=False)
         interesting = int(res.get("interesting_memories") or 0)
         if interesting > 0:
             bonus = min(6.0, interesting * 3.0)
@@ -430,7 +448,7 @@ class BotState:
         force: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """v1.14.0 夜晚睡眠期全局记忆整理入口（先执行中期池晋升，再注入人格+中期池+今日新旧记忆+观察片段一次巩固，最后执行衰减归档）。"""
+        """v1.14.0 夜晚睡眠期全局记忆整理入口（先执行中期池晋升，再注入人格+中期池+今日新旧记忆+观察片段一次巩固，最后处理中期复盘与衰减归档）。"""
         ts = now if now is not None else time.time()
         if not self._cfg.memory.enable_background_consolidation:
             return {"ran": False, "skipped_reason": "disabled", "applied": 0}
@@ -445,8 +463,37 @@ class BotState:
             plans_text=plans_text, force=force, now=ts, expected_generation=generation,
         )
         if stats.get("ran"):
+            midterm_promoted = 0
+            midterm_dropped = 0
+            for act in stats.get("midterm_actions") or []:
+                pid = int(act.get("id") or 0)
+                if pid <= 0:
+                    continue
+                item = self.plans.get_item(pid)
+                if item is None or item.status != "pending":
+                    continue
+                if act.get("action") == "promote":
+                    try:
+                        mem = await self.long_term.promote_midterm_item(
+                            item,
+                            category=str(act.get("category") or ""),
+                            now=ts,
+                            expected_generation=generation,
+                        )
+                        if mem is not None:
+                            self.plans.mark_promoted_to_ltm(pid, remove_from_board=True, now=ts)
+                            midterm_promoted += 1
+                    except Exception:
+                        logger.exception("睡眠整理晋升中期记忆 #%d 失败（已忽略）", pid)
+                elif act.get("action") == "drop":
+                    self.plans.remove_note(pid, status="done")
+                    midterm_dropped += 1
+            expired_midterm = self.plans.expire_stale_items(now=ts, skip_promotable=False)
             archived = self.long_term.run_decay_maintenance()
             stats["promoted_before_sleep"] = promoted
+            stats["midterm_promoted_in_sleep"] = midterm_promoted
+            stats["midterm_dropped_in_sleep"] = midterm_dropped
+            stats["midterm_expired_after_sleep"] = len(expired_midterm)
             stats["archived_after_sleep"] = archived
             planner = self.psyche.energy_engine.planner
             eff_used = float(stats.get("effective_tokens") or 0.0)
@@ -665,11 +712,12 @@ class BotState:
         return self.psyche.energy_engine.is_month_budget_exhausted(now)
 
     def run_rest_maintenance(self, now: float | None = None) -> tuple[bool, int]:
-        """到达维护周期时采样、归档并清理 30 天前且不属于当前自然月的 Token 明细。"""
+        """到达维护周期时采样、过期清理中期板、归档长期记忆并清理 30 天前且不属于当前自然月的 Token 明细。"""
         ts = now if now is not None else time.time()
         if not self.psyche.should_run_rest_maintenance(ts):
             return False, 0
         self.psyche.sample_adaptive_controllers(ts)
+        self.plans.expire_stale_items(now=ts, skip_promotable=True)
         archived = self.long_term.run_decay_maintenance()
         _, month_start, _, _ = local_month_bounds(ts)
         self._db.prune_old_token_usage(min(ts - 30 * 86400.0, month_start))
@@ -779,6 +827,8 @@ class BotState:
         )
         handoff = self.short_term.load_handoff()
         last_wake = self.short_term.load_last_wake()
+        if consume_feeds:
+            self.plans.expire_stale_items(now=ts, skip_promotable=True)
         pending_plans = self.plans.list_pending_sorted(limit=self.plans.max_items, now=ts)
         sparks = (
             self.long_term.sample_serendipity(count=eff_policy.serendipity_count)
@@ -916,6 +966,10 @@ class BotState:
         prompt_tokens: int = 0,
         cached_tokens: int = 0,
         completion_tokens: int = 0,
+        shown_plan_ids: list[int] | None = None,
+        touched_plan_ids: set[int] | None = None,
+        outbox_queued_messages: list[Message] | None = None,
+        any_llm_succeeded: bool = True,
     ) -> tuple[HandoffState, LastWakeRecord]:
         """Session 结束时同步原子落盘：防刷屏 + 心情条 + 社交电量与单耗自校准 + ROI + 短期交接 + 上次唤醒。"""
         # 1. 登记近 15 分钟发言时间戳（极简防刷屏刹车）
@@ -1009,6 +1063,39 @@ class BotState:
                 light_interactions=light_list,
                 memo=explicit_memo,
                 ended_at=ended_at,
+            )
+
+        # 4b. 中期记忆 0-Token 被动轻续命 + 未用到闲置轮数登记
+        all_touched_plans: set[int] = set(touched_plan_ids or set())
+        all_sent_for_ping = [
+            *sent_messages,
+            *(confirmed_outbox_messages or ()),
+            *(outbox_queued_messages or ()),
+        ]
+        if all_sent_for_ping:
+            engaged_uids: list[str] = []
+            if trigger_uid:
+                engaged_uids.append(trigger_uid)
+            for m in all_sent_for_ping:
+                if m.chat_id.startswith("private:"):
+                    engaged_uids.append(m.chat_id.split(":", 1)[-1])
+            for li in light_list:
+                t_uid = str(li.get("target_user_id") or "").strip()
+                if t_uid:
+                    engaged_uids.append(t_uid)
+            auto_pinged = self.plans.auto_ping_from_messages(
+                all_sent_for_ping,
+                engaged_user_ids=engaged_uids,
+                exclude_plan_ids=all_touched_plans,
+                now=ended_at,
+            )
+            for ap in auto_pinged:
+                all_touched_plans.add(ap.id)
+        if any_llm_succeeded and shown_plan_ids:
+            self.plans.record_wake_idle(
+                shown_plan_ids,
+                touched_plan_ids=all_touched_plans,
+                now=ended_at,
             )
 
         mood_word = close_payload.get("mood") or prev_handoff.mood or "平静"

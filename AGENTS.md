@@ -1,6 +1,6 @@
-# KatBot v1.16.3 — Agent 开发交接与项目总览
+# KatBot v0.16.4 — Agent 开发交接与项目总览
 
-> **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前 `v1.16.3` 基线及后续计划。架构、表结构与实现细节见 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
+> **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前 `v0.16.4` 基线及后续计划。架构、表结构与实现细节见 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
 
 ---
 
@@ -40,14 +40,14 @@
 
 ---
 
-## 3. 当前基线与核心模块（v1.16.3）
+## 3. 当前基线与核心模块（v0.16.4）
 
 ### 3.1 当前行为与系统基线
 - **预算与节律（`RhythmPlanner` + `VariantCostEstimator`）**：已彻底撤除旧虚拟社交电量、四池 ODE、5h/小憩滞回锁与 `15m` 防刷屏刹车；改为两层第一性原理变体单耗估算（静态底盘 + `rest_peek` / `rest_light` / `direct_call` / `active_turn` / `sleep_consolidate` 五类变体在线 Winsorize EMA 校准，支持 `[calibration].variants_json` 配置包共享）+ 星期/昼夜加权日额度（默认周末 `1.5x`、安静日结余 100% 滚入剩余月池）+ 会话后滚动节律规划（`ActiveBoutEnvelope` 活跃波次、`ACTIVE_ARMED` 0-Token 蓄势点火、冷场假启动保护、`RESTING` 轻巡检 + `enter_active` 提前兑换波次）。
 - **统一会话策略（`SessionPolicy`）**：`katbot/runtime/policy.py` 为全部 8 种 `WakeReason` × 3 种节律的策略来源，统一管控多群视野（最多 3 群 / 1,600 字）、发信配额、步数、时长与 Token 软帽。一次唤醒中串行追加完整工具轮次，仅超过上下文阈值才压缩；收到工具结果的模型请求成功后才确认为已观察。跨 Session 不复用旧工具记录或引用句柄。
 - **场景化思考档位（`[thinking]`）**：撤除模型自传 `think_next` 开关，改由 `katbot/llm/thinking.py` 按场景统一映射 `off/minimal/low/medium/high`（主对话默认 `low`，`active` / `multi_chat` / `sleep_consolidate` 默认升 `medium`，`memory_consolidate` / `skim` 默认 `off`；路由 `enable_thinking=false` 为硬总闸）。
 - **`@`/私聊门控与过时防截断**：全身份层级「私聊 == 群内 `@`」对称；普通群友基础响应率 `0.70`（上限 `0.95`）+ 熟络度三档倍率（`陌生 0.85x` / `眼熟 1.00x` / `熟络 1.15x`），`neutral` 正常聊天不计入负向 ROI，冷却按会话独立且不拦截运行中 Session 的 `PendingNotice`；思考期过时检查默认阈值 `35`（支持 `0` 关闭且 `reply_to` 豁免），`PacedOutbox` 默认关闭刷屏截断且绝不腰斩已开始的连发气泡。
-- **昼夜双轨主观记忆与 WebUI 清理**：短期交接（备忘 + 最后 5–10 句原文尾巴）+ 优先级衰减中期记忆池（`notes`，8 条/320 字，支持 `notes.people` 白天 0 额外步数主观记写人物印象与好感微调，熟络度 `陌生→眼熟→熟络` 0-Token 自动演进）+ 长期记忆（FTS5 + Embedding 混合 RRF + 多人物 `memory_person_tags` 锚定 `user_id` 改名零滞后同步）+ 夜间 `SLEEPING` 每日至多 1 次全局睡眠整理（`sleep_consolidate`）；WebUI 支持单条作废/硬删、`POST /api/memories/purge_person`（仅人物）与 `POST /api/memories/purge_all`（原子清空全部作用域 RAG 长期记忆、人物档案、中期人物标签与待整理睡眠队列，保留原始聊天记录与用量账本并写审计日志）。
+- **昼夜双轨主观记忆与 WebUI 清理**：短期交接（备忘 + 最后 5–10 句原文尾巴）+ 快速衰减中期记忆池（`notes`，8 条/320 字，按 1–3 轮活跃期 `low 3h / mid 6h / high 10h` 半衰期自动过期退场；支持 `notes.ping` + 0-Token 发言关键词被动轻续命、`notes.promote` 一键沉淀长期并出板、连续 3 轮未用「待评估」与 6 轮自动过期、复用 2 次且满 2h 自动晋升出板、`notes.people` 白天 0 额外步数主观记写人物印象与好感微调，熟络度 `陌生→眼熟→熟络` 0-Token 自动演进）+ 长期记忆（FTS5 + Embedding 混合 RRF + 多人物 `memory_person_tags` 锚定 `user_id` 改名零滞后同步）+ 夜间 `SLEEPING` 每日至多 1 次全局睡眠整理（`sleep_consolidate`，支持 `midterm_actions` 顺手 `promote/drop` 中期条目）；WebUI 与 CLI 支持单条手动新增/编辑/续命/转长期/移除/清空（`memory plans`）、长期记忆作废/硬删、`POST /api/memories/purge_person` 与 `POST /api/memories/purge_all`。
 - **状态包与配置包**：v3 状态包声明完整范围用于原子恢复记忆与状态（不含原始聊天消息，不代替整库备份；旧包仅增量导入）；脱敏配置包（`configs/`）零密钥可分享并附带单耗校准先验。
 
 ### 3.2 核心模块一览
@@ -110,8 +110,9 @@ python -m katbot.main config import my_pack.toml --save-pack MyPack --apply -c c
 python -m katbot.main console msg "今晚重点留意测试群反馈" -c config.toml
 python -m katbot.main console log -c config.toml
 
-# 查看/手动睡眠整理/清空记忆与人物档案（list/profiles/export 支持热执行，无需停服）
+# 查看/编辑中期记忆板、手动睡眠整理、清空记忆与人物档案（支持热执行，无需停服）
 python -m katbot.main memory list -c config.toml
+python -m katbot.main memory plans list -c config.toml
 python -m katbot.main memory profiles -c config.toml
 python -m katbot.main memory consolidate -c config.toml
 python -m katbot.main memory clear --scope memory_all --yes -c config.toml

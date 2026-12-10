@@ -311,17 +311,25 @@ wake_rag_timeout_sec = 1.5
 wake_person_tag_max_items = 3
 default_half_life_days = 14.0
 archive_score_threshold = 0.12
-# v1.11.0 优先级+快速时间衰减中期记忆池（满额自动淘汰最低有效优先级，达标自动晋升长期记忆）
+# 中期记忆池（1~3 轮活跃期快速流转：自动过期退场 + 0-Token 轻续命 ping + 易晋升长期记忆并出板）
 board_max_items = 8
 board_max_total_chars = 320
 board_max_item_chars = 55
-board_half_life_low_hours = 18.0
-board_half_life_mid_hours = 36.0
-board_half_life_high_hours = 60.0
-board_promote_min_age_hours = 36.0
+board_half_life_low_hours = 3.0
+board_half_life_mid_hours = 6.0
+board_half_life_high_hours = 10.0
+board_expire_eff_threshold = 0.18
+board_ping_boost = 0.18
+board_auto_ping_enabled = true
+board_auto_ping_cooldown_sec = 7200.0
+board_review_idle_wakes = 3
+board_max_idle_wakes = 6
+board_idle_debounce_sec = 1800.0
+board_remove_on_promote = true
+board_promote_min_age_hours = 0.0
 board_promote_min_eff_priority = 0.42
 board_promote_boost_count = 2
-board_promote_boost_min_age_hours = 12.0
+board_promote_boost_min_age_hours = 2.0
 
 [webui]
 # 独立状态观测 WebUI（默认仅监听 127.0.0.1:3090，可通过 SSH 隧道拉回本地查看）

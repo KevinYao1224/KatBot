@@ -148,6 +148,42 @@ def _build_parser() -> argparse.ArgumentParser:
     force.add_argument("--force", dest="no_force", action="store_false", default=False, help="立即执行，忽略每日冷却限制（默认）")
     force.add_argument("--no-force", action="store_true", help="遵守每日冷却限制")
 
+    # memory plans（手动查看/编辑中期记忆板，支持热执行）
+    p_plans = mem_sub.add_parser("plans", parents=[cfg_parent], help="手动查看/新增/编辑/续命/转长期/删除中期记忆板条目（支持热执行）")
+    plans_sub = p_plans.add_subparsers(dest="plan_action")
+
+    plans_sub.add_parser("list", parents=[cfg_parent], help="列出当前活跃中期记忆板")
+
+    pl_add = plans_sub.add_parser("add", parents=[cfg_parent], help="手动新增一条中期记忆")
+    pl_add.add_argument("content", help="中期记忆正文")
+    pl_add.add_argument("-p", "--priority", default="mid", choices=["low", "mid", "high"], help="优先级档位")
+    pl_add.add_argument("--people", default="", help="关联人物称呼或 QQ 号（逗号分隔）")
+    pl_add.add_argument("--chat-id", default="", help="可选关联会话 ID")
+    pl_add.add_argument("--delay-minutes", type=float, default=None, help="可选定时提醒（分钟后）")
+
+    pl_edit = plans_sub.add_parser("edit", parents=[cfg_parent], help="手动编辑单条中期记忆")
+    pl_edit.add_argument("id", type=int, help="中期记忆条目 ID")
+    pl_edit.add_argument("--content", default=None, help="新的正文内容")
+    pl_edit.add_argument("-p", "--priority", default=None, choices=["low", "mid", "high"], help="新的优先级档位")
+    pl_edit.add_argument("--people", default=None, help="新的关联人物（逗号分隔，空串清空）")
+    pl_edit.add_argument("--delay-minutes", type=float, default=None, help="重新设置定时提醒（分钟后）")
+    pl_edit.add_argument("--clear-due", action="store_true", help="清除定时提醒")
+    pl_edit.add_argument("--reset-decay", action="store_true", help="重置衰减计时并清零闲置轮数")
+
+    pl_ping = plans_sub.add_parser("ping", parents=[cfg_parent], help="为单条中期记忆轻续命")
+    pl_ping.add_argument("id", type=int, help="中期记忆条目 ID")
+
+    pl_prom = plans_sub.add_parser("promote", parents=[cfg_parent], help="将单条中期记忆沉淀为长期记忆并移出中期板")
+    pl_prom.add_argument("id", type=int, help="中期记忆条目 ID")
+    pl_prom.add_argument("--category", default="episode", choices=["fact", "preference", "episode", "meme", "relation"], help="长期记忆分类")
+
+    pl_drop = plans_sub.add_parser("drop", parents=[cfg_parent], help="移除单条中期记忆")
+    pl_drop.add_argument("id", type=int, help="中期记忆条目 ID")
+    pl_drop.add_argument("--hard", action="store_true", help="硬删数据库行（默认标为 done）")
+
+    pl_clear = plans_sub.add_parser("clear", parents=[cfg_parent], help="清空当前活跃中期记忆板")
+    pl_clear.add_argument("--all", dest="clear_all", action="store_true", help="连同历史记录一起清空")
+
     # memory clear
     p_clear = mem_sub.add_parser("clear", parents=[cfg_parent], help="按范围清空记忆数据（建议先停服，需加 --yes）")
     p_clear.add_argument(

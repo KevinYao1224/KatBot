@@ -185,6 +185,10 @@ def _export_state_snapshot(
                     "boost_count": p.boost_count,
                     "promoted_to_ltm": p.promoted_to_ltm,
                     "person_ids": list(p.person_ids),
+                    "use_count": p.use_count,
+                    "last_used_at": p.last_used_at,
+                    "idle_wakes": p.idle_wakes,
+                    "last_idle_counted_at": p.last_idle_counted_at,
                 }
                 for p in plans
             ],
@@ -635,6 +639,10 @@ async def import_state_bundle_dict(
                     "boost_count": _count(p.get("boost_count", 0)),
                     "promoted_to_ltm": _flag(p.get("promoted_to_ltm", False)),
                     "person_ids": [str(u).strip() for u in _array(p, "person_ids") if str(u).strip()],
+                    "use_count": _count(p.get("use_count", 0)),
+                    "last_used_at": _finite(p.get("last_used_at", 0.0)),
+                    "idle_wakes": _count(p.get("idle_wakes", 0)),
+                    "last_idle_counted_at": _finite(p.get("last_idle_counted_at", 0.0)),
                 }
             )
 
@@ -865,6 +873,10 @@ async def import_state_bundle_dict(
                     person_ids=pp["person_ids"],
                     created_at=pp["created_at"],
                     status=pp["status"],
+                    use_count=pp["use_count"],
+                    last_used_at=pp["last_used_at"],
+                    idle_wakes=pp["idle_wakes"],
+                    last_idle_counted_at=pp["last_idle_counted_at"],
                 )
                 imported_plans += 1
 
@@ -1113,6 +1125,110 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
         stats = asyncio.run(_run_cons())
         print(f"夜晚级全局记忆整理结果: {json.dumps(stats, ensure_ascii=False)}")
         return 0
+
+    if action == "plans":
+        from .manager import BotState
+        from .plans import PlanStateManager
+
+        sub_act = getattr(args, "plan_action", None) or "list"
+        db = KatBotDB(cfg.db_path)
+        llm = OpenAICompatibleLLMClient(cfg.llm) if sub_act == "promote" else None
+        try:
+            people = PeopleStateManager(db, cfg.profiles, cfg.bot)
+            plans = PlanStateManager(db, cfg.memory, people=people)
+            now = time.time()
+
+            if sub_act == "list":
+                items = plans.list_pending_sorted(limit=max(20, plans.max_items + 5), now=now)
+                usage = plans.get_usage(items)
+                print(
+                    f"中期记忆板：{usage['count']}/{usage['max_items']} 条 · "
+                    f"{usage['chars']}/{usage['max_total_chars']} 字"
+                )
+                if not items:
+                    print("(当前为空)")
+                    return 0
+                for p in items:
+                    s = plans.serialize_item(p, now)
+                    tags = " ".join(f"@{nm}" for nm in s["person_names"])
+                    tag_part = f" {tags}" if tags else ""
+                    rev = " [待评估]" if s["needs_review"] else ""
+                    print(
+                        f"#{p.id} [{s['heat']}·{s['effective_priority']:.2f} | {p.priority_tier} | "
+                        f"用×{max(p.use_count, p.boost_count)} | 闲×{p.idle_wakes}]{rev}{tag_part} {p.content}"
+                    )
+                return 0
+
+            psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session, full_cfg=cfg)
+            long_term = (
+                BotState(cfg=cfg, db=db, llm=llm).long_term
+                if llm is not None
+                else None
+            )
+            console = DeveloperConsoleManager(
+                db=db, cfg=cfg, psyche=psyche, long_term=long_term, people=people, plans=plans
+            )
+
+            async def _run_plan_op() -> dict[str, Any]:
+                if sub_act == "add":
+                    return await console.mutate_plan(
+                        op="add",
+                        content=args.content,
+                        priority=args.priority,
+                        people=args.people,
+                        chat_id=(args.chat_id or None),
+                        delay_minutes=args.delay_minutes,
+                        source="cli",
+                    )
+                if sub_act == "edit":
+                    return await console.mutate_plan(
+                        op="update",
+                        plan_id=args.id,
+                        content=args.content,
+                        priority=args.priority,
+                        people=(args.people if args.people is not None else ...),
+                        delay_minutes=args.delay_minutes,
+                        clear_due=bool(args.clear_due),
+                        reset_decay=bool(args.reset_decay),
+                        source="cli",
+                    )
+                if sub_act == "ping":
+                    return await console.mutate_plan(op="ping", plan_id=args.id, source="cli")
+                if sub_act == "promote":
+                    return await console.mutate_plan(
+                        op="promote", plan_id=args.id, category=args.category, source="cli"
+                    )
+                if sub_act == "drop":
+                    return await console.mutate_plan(
+                        op="delete", plan_id=args.id, hard_delete=bool(args.hard), source="cli"
+                    )
+                if sub_act == "clear":
+                    return await console.mutate_plan(
+                        op="clear", pending_only=not bool(args.clear_all), source="cli"
+                    )
+                raise ValueError(f"不支持的 plans 子命令: {sub_act}")
+
+            try:
+                res = asyncio.run(_run_plan_op())
+            except ValueError as exc:
+                print(f"操作失败: {exc}")
+                return 1
+            if "plan" in res:
+                pl = res["plan"]
+                extra = f" -> 长期记忆 #{res['memory_id']}" if "memory_id" in res else ""
+                print(
+                    f"操作 {sub_act} 成功：#{pl['id']} [{pl['heat']}·{pl['effective_priority']:.2f} | "
+                    f"status={pl['status']}] {pl['content']}{extra}"
+                )
+            elif "cleared" in res:
+                print(f"已清空 {res['cleared']} 条中期记忆（pending_only={res['pending_only']}）。")
+            else:
+                print(f"操作 {sub_act} 成功：#{res.get('plan_id')} (status={res.get('status')})")
+            return 0
+        finally:
+            if llm is not None:
+                asyncio.run(llm.close())
+            db.close()
 
     if action == "clear":
         db = KatBotDB(cfg.db_path)

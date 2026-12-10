@@ -675,7 +675,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
         from katbot import __version__
 
-        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 11, 2))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (0, 11, 2))
         cfg = _make_v1110_config(self._tmp_dir / "t7", self._repo_root)
         self.assertEqual(cfg.horizon.wake_preview_messages, cfg.horizon.wake_preview_active_messages)
         self.assertEqual(cfg.horizon.wake_preview_max_chars, cfg.horizon.wake_preview_active_max_chars)

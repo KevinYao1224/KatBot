@@ -931,6 +931,7 @@ def register_chat_tools(
         notes_note = ""
         if args.get("notes") and state is not None:
             mut = await state.apply_midterm_notes_async(args.get("notes"), chat_id=chat_id)
+            ctx.touched_plan_ids.update(mut.touched_ids)
             if mut.has_changes:
                 notes_note = f"（中期记忆池：{mut.format_brief()}）"
 
@@ -1143,6 +1144,17 @@ def register_chat_tools(
             ctx.outbox_scheduled_count += enqueued
             for it in text_items:
                 ctx.sent_count_by_chat[it.chat_id] = ctx.sent_count_by_chat.get(it.chat_id, 0) + 1
+                ctx.outbox_queued_messages.append(
+                    Message(
+                        chat_id=it.chat_id,
+                        chat_type=it.chat_type,
+                        sender_id=cfg.bot.self_id,
+                        sender_name=cfg.bot.name,
+                        content=it.text,
+                        is_self=True,
+                        created_at=time.time(),
+                    )
+                )
             focus_item = text_items[-1] if text_items else planned_items[-1]
             ctx.focus_chat_id = focus_item.chat_id
             ctx.focus_chat_type = focus_item.chat_type
@@ -1226,6 +1238,7 @@ def register_chat_tools(
         notes_note = ""
         if args.get("notes") and state is not None:
             mut = await state.apply_midterm_notes_async(args.get("notes"), chat_id=ctx.focus_chat_id)
+            ctx.touched_plan_ids.update(mut.touched_ids)
             if mut.has_changes:
                 notes_note = f"（中期记忆池：{mut.format_brief()}）"
 
@@ -1412,6 +1425,7 @@ def register_chat_tools(
         notes_note = ""
         if args.get("notes") and state is not None:
             mut = await state.apply_midterm_notes_async(args.get("notes"), chat_id=ctx.focus_chat_id)
+            ctx.touched_plan_ids.update(mut.touched_ids)
             if mut.has_changes:
                 notes_note = f"（中期记忆池：{mut.format_brief()}）"
 
@@ -1788,7 +1802,7 @@ def register_chat_tools(
                         },
                         "notes": {
                             "type": "object",
-                            "description": "顺手维护中期记忆池与主观人物印象：{add:[{text,priority('low'|'mid'|'high'),people:[称呼],delay_minutes,replace}], boost:[id], drop:[id], people:[{name,imp,aff(-0.35~+0.25)}]}",
+                            "description": "维护中期记忆池与人物印象：{add:[{text,priority('low'|'mid'|'high'),people:[称呼],delay_minutes,replace}], ping:[id](轻续命), promote:[id](转长期并移出), drop:[id], people:[{name,imp,aff}]}",
                         },
                         "memo": {
                             "type": "string",
@@ -1875,7 +1889,7 @@ def register_chat_tools(
                         "reply_to": {"type": "string", "description": "配合 react 指定目标消息句柄 mN / rN / latest"},
                         "notes": {
                             "type": "object",
-                            "description": "维护中期记忆池与主观人物印象：{add:[{text,priority('low'|'mid'|'high'),people:[称呼],delay_minutes,replace}], boost:[id], drop:[id], people:[{name,imp,aff(-0.35~+0.25)}]}",
+                            "description": "维护中期记忆池与人物印象：{add:[{text,priority('low'|'mid'|'high'),people:[称呼],delay_minutes,replace}], ping:[id](轻续命), promote:[id](转长期并移出), drop:[id], people:[{name,imp,aff}]}",
                         },
                     },
                 },

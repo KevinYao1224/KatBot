@@ -607,10 +607,12 @@ class LongTermMemoryState:
         self,
         item: PlanItem,
         *,
+        category: str = "",
+        extra_person_ids: list[str] | None = None,
         now: float | None = None,
         expected_generation: int | None = None,
     ) -> MemoryItem | None:
-        """将达标的中期记忆池条目自动晋升进长期记忆库（保留全部人物标签 + 混合检索查重合并）。"""
+        """将达标或模型显式指定的中期记忆池条目晋升进长期记忆库（保留全部人物标签 + 混合检索查重合并）。"""
         generation = self._db.memory_work_generation()
         if expected_generation is not None and generation != expected_generation:
             return None
@@ -624,7 +626,13 @@ class LongTermMemoryState:
         text = " ".join((item.content or "").strip().split())
         if not text:
             return None
-        pids = list(dict.fromkeys(str(u).strip() for u in (item.person_ids or []) if str(u).strip()))
+        pids = list(
+            dict.fromkeys(
+                str(u).strip()
+                for u in (*(item.person_ids or []), *(extra_person_ids or []))
+                if str(u).strip()
+            )
+        )
         names = (
             self._people.resolve_ids_to_canonical_names(pids)
             if self._people is not None and pids
@@ -661,9 +669,15 @@ class LongTermMemoryState:
         else:
             scope_type, scope_id = "self", "global"
 
+        hits = max(0, int(item.use_count), int(item.boost_count))
         imp = min(
             0.88,
-            max(0.62, 0.56 + 0.07 * max(0, item.boost_count) + 0.16 * float(item.base_priority)),
+            max(0.62, 0.56 + 0.07 * hits + 0.16 * float(item.base_priority)),
+        )
+        resolved_cat = (
+            category.strip().lower()
+            if (category or "").strip().lower() in ("fact", "preference", "episode", "meme", "relation")
+            else "episode"
         )
         embedding = await self._safe_embed_one(f"{text} {kw}".strip())
         with self._db.atomic(immediate=True):
@@ -673,14 +687,14 @@ class LongTermMemoryState:
                 content=text,
                 scope_type=scope_type,
                 scope_id=scope_id,
-                category="episode",
+                category=resolved_cat,
                 keywords=kw,
                 importance=round(imp, 3),
                 confidence=0.85,
                 embedding=embedding,
                 person_ids=pids,
             )
-        logger.info("中期记忆池条目 #%d 自动晋升至长期记忆 #%d (people=%s)", item.id, mem.id, pids)
+        logger.info("中期记忆池条目 #%d 晋升至长期记忆 #%d (cat=%s, people=%s)", item.id, mem.id, resolved_cat, pids)
         return mem
 
     def format_wake_impressions_section(
@@ -1183,7 +1197,7 @@ class LongTermMemoryState:
         )
 
         midterm_block = (
-            f"{plans_text.strip()}\n（说明：以上中期记忆池里的 1–3 天短期热事已在自动衰减，请勿重复提取为低质长期记忆）"
+            f"{plans_text.strip()}\n（说明：中期记忆池仅保留 1~3 轮活跃期的短期热事；可在 midterm_actions 中将确实值得长期记住的条目 promote 进长期库，或把已过时/无用的条目 drop 清理）"
             if (plans_text or "").strip()
             else "【中期记忆池】\n(空)"
         )
@@ -1301,6 +1315,28 @@ class LongTermMemoryState:
                     targets={m.id: m for m in payload["selected_mems"]},
                     profile_ids=payload["profile_ids"],
                 )
+                raw_midterm_actions = data.get("midterm_actions")
+                parsed_midterm_actions: list[dict[str, Any]] = []
+                if isinstance(raw_midterm_actions, list):
+                    for row in raw_midterm_actions[:16]:
+                        if not isinstance(row, dict):
+                            continue
+                        act = str(row.get("action") or "").strip().lower()
+                        if act not in ("promote", "drop"):
+                            continue
+                        raw_pid = row.get("id") if row.get("id") is not None else row.get("note_id")
+                        try:
+                            pid = int(str(raw_pid).lstrip("#").strip())
+                        except (TypeError, ValueError):
+                            continue
+                        if pid > 0:
+                            parsed_midterm_actions.append(
+                                {
+                                    "id": pid,
+                                    "action": act,
+                                    "category": str(row.get("category") or "").strip().lower(),
+                                }
+                            )
                 with self._db.atomic(immediate=True):
                     if self._db.memory_work_generation() != generation:
                         return {"ran": False, "skipped_reason": "memory_reset", "applied": 0}
@@ -1317,6 +1353,7 @@ class LongTermMemoryState:
                         "spans_consumed": payload["spans_consumed"],
                         "new_memories_reviewed": len(payload["new_mems"]),
                         "total_memories_reviewed": len(payload["selected_mems"]),
+                        "midterm_actions": parsed_midterm_actions,
                         "effective_tokens": self._db.sum_session_effective_tokens(run_id, role="memory"),
                     }
                     self._save_sleep_state(run_at=ts, day_key=day_key, run_id=run_id, stats=stats)

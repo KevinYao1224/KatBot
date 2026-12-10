@@ -30,6 +30,7 @@ from .psyche import RhythmState
 if TYPE_CHECKING:
     from .long_term import LongTermMemoryState
     from .people import PeopleStateManager
+    from .plans import PlanStateManager
     from .psyche import PsycheStateManager
 
 logger = logging.getLogger(__name__)
@@ -46,12 +47,14 @@ class DeveloperConsoleManager:
         psyche: PsycheStateManager,
         long_term: LongTermMemoryState | None = None,
         people: PeopleStateManager | None = None,
+        plans: PlanStateManager | None = None,
     ) -> None:
         self._db = db
         self._cfg = cfg
         self._psyche = psyche
         self._long_term = long_term
         self._people = people
+        self._plans = plans
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
@@ -870,3 +873,205 @@ class DeveloperConsoleManager:
             now=now,
         )
         return {"event": ev}
+
+    # ------------------------------------------------------------------
+    # 干预 8：手动管理中期记忆板（新增 / 编辑 / 轻续命 / 续火 / 沉淀长期 / 删除 / 清空）
+    # ------------------------------------------------------------------
+
+    async def mutate_plan(
+        self,
+        *,
+        op: str,
+        plan_id: int | None = None,
+        content: str | None = None,
+        priority: Any = None,
+        people: Any = ...,
+        chat_id: Any = ...,
+        delay_minutes: float | None = None,
+        due_at: Any = ...,
+        clear_due: bool = False,
+        reset_decay: bool = False,
+        reset_idle: bool = False,
+        category: str = "",
+        hard_delete: bool = False,
+        pending_only: bool = True,
+        notify_ai: bool = False,
+        console_message: str = "",
+        source: str = "webui",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if self._plans is None:
+            raise ValueError("中期记忆板管理器未初始化")
+        ts = now if now is not None else time.time()
+        action = (op or "").strip().lower()
+
+        if action == "add":
+            text = (content or "").strip()
+            if not text:
+                raise ValueError("新增中期记忆必须填写 content")
+            ok, detail, item = self._plans.add_note(
+                text,
+                delay_minutes=delay_minutes,
+                due_at=(None if due_at is ... else due_at),
+                chat_id=(None if chat_id is ... else (str(chat_id).strip() or None)),
+                priority=priority if priority not in (None, "") else "mid",
+                people=(None if people is ... else people),
+                strict_length=False,
+                now=ts,
+            )
+            if not ok or item is None:
+                raise ValueError(detail or "新增中期记忆失败")
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者在你的中期记忆板新增了 #{item.id}：{item.content}"
+            ev = self.record_event(
+                action="plan_add",
+                changes={"op": "add", "plan_id": item.id, "content": item.content, "priority": item.priority_tier},
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {"plan": self._plans.serialize_item(item, ts), "detail": detail, "event": ev}
+
+        if action == "clear":
+            cleared = self._db.clear_plans(pending_only=bool(pending_only))
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者清空了你的中期记忆板（共移除 {cleared} 条）。"
+            ev = self.record_event(
+                action="plan_clear",
+                changes={"op": "clear", "pending_only": bool(pending_only), "cleared": cleared},
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {"cleared": cleared, "pending_only": bool(pending_only), "event": ev}
+
+        if plan_id is None or int(plan_id) <= 0:
+            raise ValueError("必须指定有效的 plan_id")
+        pid = int(plan_id)
+        existing = self._plans.get_item(pid)
+        if existing is None:
+            raise ValueError(f"未找到中期记忆 #{pid}")
+
+        if action == "update":
+            updated = self._plans.edit_note(
+                pid,
+                content=content,
+                priority=priority,
+                people=people,
+                chat_id=chat_id,
+                due_at=due_at,
+                delay_minutes=delay_minutes,
+                clear_due=clear_due,
+                reset_decay=reset_decay,
+                reset_idle=reset_idle,
+                now=ts,
+            )
+            if updated is None:
+                raise ValueError(f"未找到中期记忆 #{pid}")
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者修订了你的中期记忆 #{pid}：{updated.content}"
+            ev = self.record_event(
+                action="plan_update",
+                changes={
+                    "op": "update",
+                    "plan_id": pid,
+                    "content": {"before": existing.content, "after": updated.content},
+                    "priority": {"before": existing.priority_tier, "after": updated.priority_tier},
+                },
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {"plan": self._plans.serialize_item(updated, ts), "event": ev}
+
+        if action == "ping":
+            updated = self._plans.ping_note(pid, now=ts, passive=False)
+            if updated is None:
+                raise ValueError(f"中期记忆 #{pid} 当前不是活跃状态，无法续命")
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者为你的中期记忆 #{pid} 续了命：{updated.content}"
+            ev = self.record_event(
+                action="plan_ping",
+                changes={"op": "ping", "plan_id": pid, "use_count": updated.use_count},
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {"plan": self._plans.serialize_item(updated, ts), "event": ev}
+
+        if action == "boost":
+            updated = self._plans.boost_note(pid, priority=priority, now=ts)
+            if updated is None:
+                raise ValueError(f"中期记忆 #{pid} 当前不是活跃状态，无法续火")
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者重置了你的中期记忆 #{pid} 衰减：{updated.content}"
+            ev = self.record_event(
+                action="plan_boost",
+                changes={"op": "boost", "plan_id": pid, "boost_count": updated.boost_count, "priority": updated.priority_tier},
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {"plan": self._plans.serialize_item(updated, ts), "event": ev}
+
+        if action == "promote":
+            if self._long_term is None:
+                raise ValueError("长期记忆管理器未初始化")
+            mem = await self._long_term.promote_midterm_item(
+                existing,
+                category=category,
+                now=ts,
+            )
+            if mem is None:
+                raise ValueError(f"中期记忆 #{pid} 转入长期记忆失败")
+            updated = self._plans.mark_promoted_to_ltm(pid, remove_from_board=True, now=ts)
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者将你的中期记忆 #{pid} 沉淀为长期记忆 #{mem.id}：{existing.content}"
+            ev = self.record_event(
+                action="plan_promote",
+                changes={"op": "promote", "plan_id": pid, "memory_id": mem.id, "content": existing.content},
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {
+                "plan": self._plans.serialize_item(updated or existing, ts),
+                "memory_id": mem.id,
+                "event": ev,
+            }
+
+        if action == "delete":
+            if hard_delete:
+                self._plans.delete_note(pid)
+                final_status = "deleted"
+            else:
+                self._plans.remove_note(pid, status="done")
+                final_status = "done"
+            msg = (console_message or "").strip()
+            if notify_ai and not msg:
+                msg = f"开发者从你的中期记忆板移除了 #{pid}：{existing.content}"
+            ev = self.record_event(
+                action="plan_delete",
+                changes={"op": "delete", "plan_id": pid, "hard_delete": bool(hard_delete), "content": existing.content},
+                notify_ai=notify_ai,
+                console_message=msg,
+                source=source,
+                now=ts,
+            )
+            return {"plan_id": pid, "status": final_status, "event": ev}
+
+        raise ValueError(
+            f"不支持的中期记忆操作 op='{op}'（仅支持 add / update / ping / boost / promote / delete / clear）"
+        )

@@ -88,7 +88,7 @@ class MemoryItem:
 
 @dataclass(slots=True)
 class PlanItem:
-    """机器人自主维护的中期记忆池条目（带优先级、快速时间衰减、多人物标签与可选定时提醒）。"""
+    """机器人自主维护的中期记忆池条目（带优先级、快速时间衰减、多人物标签、使用/闲置计数与可选定时提醒）。"""
 
     id: int = 0
     content: str = ""
@@ -98,10 +98,14 @@ class PlanItem:
     created_at: float = field(default_factory=time.time)
     base_priority: float = 0.72  # 初始优先级：low=0.45 / mid=0.72 / high=1.0
     priority_tier: str = "mid"  # "low" | "mid" | "high"
-    last_boosted_at: float = 0.0  # 最近一次写入或重置优先级的时间（0 表示回退 created_at）
-    boost_count: int = 0  # 被模型主动续火/重置优先级的次数
+    last_boosted_at: float = 0.0  # 最近一次写入或续命/重置衰减基准时间（0 表示回退 created_at）
+    boost_count: int = 0  # 被模型显式续火/重置优先级的次数
     promoted_to_ltm: bool = False  # 是否已沉淀进长期记忆（防重复晋升）
     person_ids: list[str] = field(default_factory=list)  # 关联的多人物 user_id 标签
+    use_count: int = 0  # 被显式 ping/boost 或发言被动命中的有效使用次数
+    last_used_at: float = 0.0  # 最近一次被使用/续命时间戳（0 表示尚未复用）
+    idle_wakes: int = 0  # 连续在唤醒快照展示但未被用到的有效轮数
+    last_idle_counted_at: float = 0.0  # 上次计入 idle_wakes 的时间戳（防活跃连聊短时重复计次）
 
 
 @dataclass(slots=True)

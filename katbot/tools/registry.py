@@ -76,10 +76,13 @@ class ToolExecutionContext:
     policy: SessionPolicy | None = None  # v1.12.0 统一 Session 策略快照（单一事实来源）
     sent_messages: list[Message] = field(default_factory=list)
     confirmed_outbox_messages: list[Message] = field(default_factory=list)
+    outbox_queued_messages: list[Message] = field(default_factory=list)
     last_send_ts: float = 0.0
     should_close: bool = False
     close_payload: dict[str, Any] = field(default_factory=dict)
     light_interactions: list[dict[str, Any]] = field(default_factory=list)  # v1.8.2 本轮贴表情/戳一戳轻互动记录
+    shown_plan_ids: list[int] = field(default_factory=list)  # 本轮醒来快照中展示过的中期记忆条目 ID
+    touched_plan_ids: set[int] = field(default_factory=set)  # 本轮显式新增/更新/ping/boost/promote/drop 的中期条目 ID
     ref_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
     _ref_lookup: dict[tuple[str, str], str] = field(default_factory=dict)
 

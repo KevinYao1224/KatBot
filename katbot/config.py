@@ -781,17 +781,25 @@ class MemoryConfig:
     wake_person_tag_max_items: int = 3  # 醒来时按在场人物标签 0-Embedding 直查的长期记忆条数上限
     default_half_life_days: float = 14.0  # 默认长期记忆衰减半衰期
     archive_score_threshold: float = 0.12  # 长期记忆衰减到该阈值以下转入软归档
-    # v1.11.0 优先级+快速时间衰减中期记忆池（满额自动淘汰最低有效优先级，达标自动晋升长期记忆）
+    # 中期记忆池：按 1~3 轮 ACTIVE 周期快速流转（易晋升长期记忆、易自然过期，不长期占位）
     board_max_items: int = 8
     board_max_total_chars: int = 320
     board_max_item_chars: int = 55
-    board_half_life_low_hours: float = 18.0  # low 档优先级半衰期（小时）
-    board_half_life_mid_hours: float = 36.0  # mid 档优先级半衰期（小时）
-    board_half_life_high_hours: float = 60.0  # high 档优先级半衰期（小时）
-    board_promote_min_age_hours: float = 36.0  # 久留自然晋升长期记忆的最小驻留时长（小时）
-    board_promote_min_eff_priority: float = 0.42  # 久留自然晋升所需的最低有效优先级门槛
-    board_promote_boost_count: int = 2  # 高频续火提前晋升所需的 boost 次数门槛
-    board_promote_boost_min_age_hours: float = 12.0  # 高频续火提前晋升的最小驻留时长（小时）
+    board_half_life_low_hours: float = 3.0  # low 档优先级半衰期（小时，约 1 轮活跃期淡出）
+    board_half_life_mid_hours: float = 6.0  # mid 档优先级半衰期（小时，约 2 轮活跃期淡出）
+    board_half_life_high_hours: float = 10.0  # high 档优先级半衰期（小时，约 3 轮活跃期淡出）
+    board_expire_eff_threshold: float = 0.18  # 有效优先级跌破该阈值自动过期移出中期板（未到期定时提醒豁免）
+    board_ping_boost: float = 0.18  # 单次轻量 ping 小幅回血量（封顶 base_priority，不升档）
+    board_auto_ping_enabled: bool = True  # 发消息命中中期记忆关键词/关联人物时 0-Token 自动小幅续命
+    board_auto_ping_cooldown_sec: float = 7200.0  # 单条被动自动续命最小冷却（秒，防刷屏永生）
+    board_review_idle_wakes: int = 3  # 连续几轮有效唤醒未用到后标为「待评估」并触发温和加速衰减
+    board_max_idle_wakes: int = 6  # 连续几轮有效唤醒未用到后自动过期移出中期板（0 表示关闭）
+    board_idle_debounce_sec: float = 1800.0  # 两次闲置计次最小间隔（秒，防活跃期短时连醒误杀）
+    board_remove_on_promote: bool = True  # 晋升长期记忆后立即移出中期板释放槽位（未到期定时提醒除外）
+    board_promote_min_age_hours: float = 0.0  # 兼容旧配置：无互动纯久留自动晋升时长（0 表示关闭，避免无用条目自动入长期）
+    board_promote_min_eff_priority: float = 0.42  # 兼容旧配置：纯久留自动晋升所需的最低有效优先级
+    board_promote_boost_count: int = 2  # 有效使用/续命达到该次数触发自动晋升长期记忆
+    board_promote_boost_min_age_hours: float = 2.0  # 复用自动晋升的最小驻留时长（小时，跨波次即可轻松晋升）
 
 
 @dataclass(slots=True)

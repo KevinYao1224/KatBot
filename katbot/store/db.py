@@ -172,7 +172,11 @@ CREATE TABLE IF NOT EXISTS plans (
     last_boosted_at REAL NOT NULL DEFAULT 0.0,
     boost_count INTEGER NOT NULL DEFAULT 0,
     promoted_to_ltm INTEGER NOT NULL DEFAULT 0,
-    person_ids_json TEXT NOT NULL DEFAULT '[]'
+    person_ids_json TEXT NOT NULL DEFAULT '[]',
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at REAL NOT NULL DEFAULT 0.0,
+    idle_wakes INTEGER NOT NULL DEFAULT 0,
+    last_idle_counted_at REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE TABLE IF NOT EXISTS runtime_state (
@@ -351,6 +355,10 @@ class KatBotDB:
             ("boost_count", "INTEGER NOT NULL DEFAULT 0"),
             ("promoted_to_ltm", "INTEGER NOT NULL DEFAULT 0"),
             ("person_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("use_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
+            ("idle_wakes", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_idle_counted_at", "REAL NOT NULL DEFAULT 0.0"),
         ):
             if col_name not in plan_cols:
                 self._conn.execute(f"ALTER TABLE plans ADD COLUMN {col_name} {col_def}")
@@ -1758,6 +1766,10 @@ class KatBotDB:
             boost_count=int(r["boost_count"] or 0) if "boost_count" in cols else 0,
             promoted_to_ltm=bool(r["promoted_to_ltm"]) if "promoted_to_ltm" in cols else False,
             person_ids=pids,
+            use_count=int(r["use_count"] or 0) if "use_count" in cols else 0,
+            last_used_at=float(r["last_used_at"] or 0.0) if "last_used_at" in cols else 0.0,
+            idle_wakes=int(r["idle_wakes"] or 0) if "idle_wakes" in cols else 0,
+            last_idle_counted_at=float(r["last_idle_counted_at"] or 0.0) if "last_idle_counted_at" in cols else 0.0,
         )
 
     def list_all_plans(self, limit: int = 500) -> list[PlanItem]:
@@ -1904,6 +1916,10 @@ class KatBotDB:
         person_ids: list[str] | None = None,
         created_at: float | None = None,
         status: str = "pending",
+        use_count: int = 0,
+        last_used_at: float = 0.0,
+        idle_wakes: int = 0,
+        last_idle_counted_at: float = 0.0,
     ) -> PlanItem:
         now = float(created_at) if created_at is not None else time.time()
         lb = float(last_boosted_at) if last_boosted_at is not None and last_boosted_at > 0 else now
@@ -1915,9 +1931,10 @@ class KatBotDB:
             INSERT INTO plans(
                 content, due_at, chat_id, status, created_at,
                 base_priority, priority_tier, last_boosted_at,
-                boost_count, promoted_to_ltm, person_ids_json
+                boost_count, promoted_to_ltm, person_ids_json,
+                use_count, last_used_at, idle_wakes, last_idle_counted_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 content,
@@ -1931,6 +1948,10 @@ class KatBotDB:
                 int(boost_count),
                 1 if promoted_to_ltm else 0,
                 json.dumps(clean_pids, ensure_ascii=False),
+                max(0, int(use_count)),
+                float(last_used_at or 0.0),
+                max(0, int(idle_wakes)),
+                float(last_idle_counted_at or 0.0),
             ),
         )
         self._maybe_commit()
@@ -1947,6 +1968,10 @@ class KatBotDB:
             boost_count=int(boost_count),
             promoted_to_ltm=bool(promoted_to_ltm),
             person_ids=clean_pids,
+            use_count=max(0, int(use_count)),
+            last_used_at=float(last_used_at or 0.0),
+            idle_wakes=max(0, int(idle_wakes)),
+            last_idle_counted_at=float(last_idle_counted_at or 0.0),
         )
 
     def update_plan(
@@ -1955,6 +1980,7 @@ class KatBotDB:
         *,
         content: str | None = None,
         due_at: Any = ...,
+        chat_id: Any = ...,
         base_priority: float | None = None,
         priority_tier: str | None = None,
         last_boosted_at: float | None = None,
@@ -1962,12 +1988,17 @@ class KatBotDB:
         promoted_to_ltm: bool | None = None,
         person_ids: list[str] | None = None,
         status: str | None = None,
+        use_count: int | None = None,
+        last_used_at: float | None = None,
+        idle_wakes: int | None = None,
+        last_idle_counted_at: float | None = None,
     ) -> PlanItem | None:
         existing = self.get_plan(plan_id)
         if existing is None:
             return None
         new_content = content if content is not None else existing.content
         new_due = existing.due_at if due_at is ... else due_at
+        new_chat_id = existing.chat_id if chat_id is ... else chat_id
         new_bp = float(base_priority) if base_priority is not None else existing.base_priority
         new_tier = str(priority_tier) if priority_tier is not None else existing.priority_tier
         new_lb = float(last_boosted_at) if last_boosted_at is not None else existing.last_boosted_at
@@ -1979,17 +2010,23 @@ class KatBotDB:
             else existing.person_ids
         )
         new_status = status if status is not None else existing.status
+        new_uc = max(0, int(use_count)) if use_count is not None else existing.use_count
+        new_lu = float(last_used_at) if last_used_at is not None else existing.last_used_at
+        new_iw = max(0, int(idle_wakes)) if idle_wakes is not None else existing.idle_wakes
+        new_lic = float(last_idle_counted_at) if last_idle_counted_at is not None else existing.last_idle_counted_at
         self._conn.execute(
             """
             UPDATE plans
-            SET content = ?, due_at = ?, base_priority = ?, priority_tier = ?,
+            SET content = ?, due_at = ?, chat_id = ?, base_priority = ?, priority_tier = ?,
                 last_boosted_at = ?, boost_count = ?, promoted_to_ltm = ?,
-                person_ids_json = ?, status = ?
+                person_ids_json = ?, status = ?,
+                use_count = ?, last_used_at = ?, idle_wakes = ?, last_idle_counted_at = ?
             WHERE id = ?
             """,
             (
                 new_content,
                 new_due,
+                new_chat_id,
                 new_bp,
                 new_tier,
                 new_lb,
@@ -1997,11 +2034,20 @@ class KatBotDB:
                 1 if new_prom else 0,
                 json.dumps(new_pids, ensure_ascii=False),
                 new_status,
+                new_uc,
+                new_lu,
+                new_iw,
+                new_lic,
                 int(plan_id),
             ),
         )
         self._maybe_commit()
         return self.get_plan(plan_id)
+
+    def delete_plan(self, plan_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM plans WHERE id = ?", (int(plan_id),))
+        self._maybe_commit()
+        return cur.rowcount > 0
 
     def list_pending_plans(self, limit: int = 20) -> list[PlanItem]:
         rows = self._conn.execute(

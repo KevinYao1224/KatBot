@@ -545,6 +545,10 @@ class AgentSessionRunner:
                 prompt_tokens=turn_prompt_tokens,
                 cached_tokens=turn_cached_tokens,
                 completion_tokens=turn_completion_tokens,
+                shown_plan_ids=list(ctx.shown_plan_ids),
+                touched_plan_ids=set(ctx.touched_plan_ids),
+                outbox_queued_messages=list(ctx.outbox_queued_messages),
+                any_llm_succeeded=any_llm_succeeded,
             )
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint

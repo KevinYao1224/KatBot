@@ -283,6 +283,8 @@ class WakeContextBuilder:
 
         # 一次性从统一状态模块采集全部状态快照，并消费待展示的开发者投喂特殊事件
         snap = self._state.build_wake_snapshot(signal, now, consume_feeds=True, policy=eff_policy)
+        if ctx is not None:
+            ctx.shown_plan_ids = [p.id for p in snap.pending_plans if p.id]
         reason_desc = eff_policy.wake_reason_text
 
         # 开发者投喂特殊事件 + 源码扩展注入的额外状态块

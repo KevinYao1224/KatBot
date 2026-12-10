@@ -834,9 +834,35 @@
 
         <div class="card">
           <div class="card-title">
-            <span>中期记忆笔记板（Mid-Term Board · 模型自主维护）</span>
-            <span id="ov-plans-count" class="badge b-blue">0</span>
+            <span>中期记忆笔记板（Mid-Term Board · 1~3 轮活跃期快速流转）</span>
+            <div class="row" style="gap:6px">
+              <span id="ov-plans-count" class="badge b-blue">0</span>
+              <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-ov-plan-new">+ 新增</button>
+              <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-ov-plan-clear">清空</button>
+            </div>
           </div>
+          <div id="ov-plan-editor" style="display:none;margin-bottom:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,0.02)">
+            <div class="row" style="justify-content:space-between;margin-bottom:6px">
+              <strong id="ov-plan-editor-title" style="font-size:12px">新增中期记忆</strong>
+              <button class="btn" style="padding:2px 8px;font-size:11px" id="btn-ov-plan-cancel">收起</button>
+            </div>
+            <input type="hidden" id="ov-plan-edit-id" value="" />
+            <div class="field" style="margin-bottom:6px">
+              <input type="text" id="ov-plan-content" placeholder="输入简短的一句话中期记忆（≤55字）..." />
+            </div>
+            <div class="form-grid" style="margin-bottom:6px">
+              <div class="field"><label>优先级档位</label><select id="ov-plan-priority"><option value="low">low (半衰期约3h)</option><option value="mid" selected>mid (半衰期约6h)</option><option value="high">high (半衰期约10h)</option></select></div>
+              <div class="field"><label>关联人物（称呼/QQ，逗号分隔）</label><input type="text" id="ov-plan-people" placeholder="可选：阿杰, 小美" /></div>
+              <div class="field"><label>关联会话（可选）</label><input type="text" id="ov-plan-chat" placeholder="如 group:12345" /></div>
+              <div class="field"><label>定时提醒（分钟后，留空无定时）</label><input type="number" id="ov-plan-delay" min="0" placeholder="留空不改/无定时" /></div>
+            </div>
+            <div class="search-bar" style="margin-bottom:0">
+              <label class="toggle-label" id="ov-plan-reset-wrap" style="display:none"><input type="checkbox" id="ov-plan-reset-decay" /> 重置衰减与闲置</label>
+              <label class="toggle-label" id="ov-plan-cleardue-wrap" style="display:none"><input type="checkbox" id="ov-plan-clear-due" /> 清除定时</label>
+              <button class="btn btn-primary" style="padding:4px 12px;font-size:12px;margin-left:auto" id="btn-ov-plan-save">保存</button>
+            </div>
+          </div>
+          <div id="toast-ov-plans" class="feed-toast"></div>
           <div id="ov-plans"></div>
         </div>
       </div>
@@ -1788,6 +1814,37 @@
           <div id="dbg-user-preview" style="margin-top:10px"></div>
         </div>
       </div>
+
+      <div class="card" style="margin-top:14px">
+        <div class="card-title">
+          <span>手动编辑中期记忆笔记板（新增 / 编辑 / 轻续命 / 转长期 / 移除 / 清空）</span>
+          <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-dbg-plan-refresh">刷新列表</button>
+        </div>
+        <div class="form-grid" style="margin-bottom:8px">
+          <div class="field"><label>操作模式</label><select id="dbg-plan-op"><option value="plan_add">新增中期记忆 (add)</option><option value="plan_update">编辑已有条目 (update)</option><option value="plan_ping">轻续命 (ping)</option><option value="plan_boost">满血续火 (boost)</option><option value="plan_promote">沉淀为长期记忆并移出 (promote)</option><option value="plan_delete">移除单条 (delete)</option><option value="plan_clear">清空活跃板 (clear)</option></select></div>
+          <div class="field"><label>目标条目 ID（编辑/操作必填）</label><input type="number" id="dbg-plan-id" min="1" placeholder="点击下方列表自动填入" /></div>
+          <div class="field"><label>优先级档位</label><select id="dbg-plan-priority"><option value="low">low (3h)</option><option value="mid" selected>mid (6h)</option><option value="high">high (10h)</option></select></div>
+          <div class="field"><label>关联人物（逗号分隔称呼/QQ）</label><input type="text" id="dbg-plan-people" placeholder="可选：阿杰, 小美" /></div>
+          <div class="field"><label>关联会话 ID（可选）</label><input type="text" id="dbg-plan-chat" placeholder="如 group:12345" /></div>
+          <div class="field"><label>定时提醒（分钟后）</label><input type="number" id="dbg-plan-delay" min="0" placeholder="留空无定时" /></div>
+          <div class="field"><label>转长期分类（promote 可选）</label><select id="dbg-plan-cat"><option value="">默认 episode</option><option value="fact">fact</option><option value="preference">preference</option><option value="episode">episode</option><option value="meme">meme</option><option value="relation">relation</option></select></div>
+        </div>
+        <div class="field" style="margin-bottom:8px"><label>中期记忆正文 (content)</label><input type="text" id="dbg-plan-content" placeholder="输入简短清晰的中期记忆内容（≤55字）..." /></div>
+        <div class="search-bar" style="margin-bottom:6px">
+          <label class="toggle-label"><input type="checkbox" id="dbg-plan-reset-decay" /> 编辑时重置衰减与闲置</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-plan-clear-due" /> 清除定时</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-plan-hard" /> 删除时硬删数据库行</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-plan-notify" /> 通知 AI</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-plan-wake" /> 立即唤醒</label>
+        </div>
+        <div class="search-bar" style="margin-bottom:8px">
+          <input type="text" id="dbg-plan-msg" class="grow" placeholder="可选附带 Console Message" />
+          <button class="btn btn-primary" id="btn-dbg-plan-apply">执行中期记忆变更</button>
+        </div>
+        <div id="toast-dbg-plan" class="feed-toast"></div>
+        <div class="kpi-label" style="margin:10px 0 6px">当前活跃中期记忆快捷选择（点击填入编辑表单）</div>
+        <div id="dbg-plan-picklist" class="scroll-box" style="max-height:220px"></div>
+      </div>
     </section>
 
     <!-- DBG TAB 3: Console Message & Audit History -->
@@ -2190,6 +2247,7 @@
       // Mid-Term Priority Pool (Plans)
       const pend = data.plans.pending || [];
       const hist = data.plans.history || [];
+      state.pendingPlans = pend;
       const bu = data.plans.board_usage || { count: pend.length, max_items: 8, chars: 0, max_total_chars: 320 };
       const charPct = Math.min(100, Math.round((bu.chars / Math.max(1, bu.max_total_chars)) * 100));
       $('ov-plans-count').textContent = `${bu.count}/${bu.max_items} 条 · ${bu.chars}/${bu.max_total_chars} 字`;
@@ -2205,33 +2263,52 @@
             dueTxt = p.due_at <= now ? '已到点' : `${Math.ceil((p.due_at - now) / 60)} 分钟后 (${fmtTime(p.due_at)})`;
           }
           const eff = Number(p.effective_priority ?? p.base_priority ?? 0.72);
-          const heatCls = eff >= 0.7 ? 'b-green' : (eff >= 0.4 ? 'b-blue' : 'b-muted');
+          const heatCls = eff >= 0.65 ? 'b-green' : (eff >= 0.35 ? 'b-blue' : 'b-muted');
           const ptags = (p.person_names || []).map((nm) => `<span class="badge b-purple">@${esc(nm)}</span>`).join(' ');
-          const boostBadge = p.boost_count > 0 ? `<span class="badge b-amber">续×${p.boost_count}</span>` : '';
+          const hits = Math.max(Number(p.use_count || 0), Number(p.boost_count || 0));
+          const useBadge = hits > 0 ? `<span class="badge b-blue">用×${hits}</span>` : '';
+          const idleN = Number(p.idle_wakes || 0);
+          const reviewBadge = p.needs_review
+            ? `<span class="badge b-amber">${idleN > 0 ? `闲${idleN}轮·待评估` : '较淡·待评估'}</span>`
+            : (idleN > 0 ? `<span class="badge b-muted">闲×${idleN}</span>` : '');
           const promBadge = p.promoted_to_ltm ? `<span class="badge b-green">已入长期</span>` : '';
           return `
             <div class="mem-card">
-              <div class="row" style="gap:6px;flex-wrap:wrap">
+              <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:space-between">
                 <div class="row" style="gap:5px;flex-wrap:wrap">
                   <span class="badge ${heatCls}">${esc(p.heat || '中')}·${eff.toFixed(2)}</span>
                   <strong>#${p.id} ${esc(p.content)}</strong>
-                  ${ptags} ${boostBadge} ${promBadge}
+                  ${ptags} ${useBadge} ${reviewBadge} ${promBadge}
                 </div>
                 <span class="badge ${p.due_at && p.due_at <= now ? 'b-red' : (p.due_at ? 'b-amber' : 'b-muted')}">${esc(dueTxt)}</span>
               </div>
-              <div class="muted" style="font-size:12px;margin-top:4px">档位: ${esc(p.priority_tier || 'mid')} · 会话: ${esc(p.chat_id || '-')} · 创建于 ${fmtRel(p.created_at, now)}</div>
+              <div class="row" style="justify-content:space-between;align-items:center;margin-top:5px;gap:6px;flex-wrap:wrap">
+                <div class="muted" style="font-size:12px">档位: ${esc(p.priority_tier || 'mid')} · 会话: ${esc(p.chat_id || '-')} · 创建于 ${fmtRel(p.created_at, now)}</div>
+                <div class="row" style="gap:4px">
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="openOverviewPlanEditor(${p.id})">编辑</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="quickPlanAction('plan_ping', ${p.id})">续命</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="quickPlanAction('plan_promote', ${p.id})">转长期</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="quickPlanAction('plan_delete', ${p.id})">移除</button>
+                </div>
+              </div>
             </div>
           `;
         }).join('');
       } else {
-        plansHtml += '<div class="empty" style="padding:12px">中期记忆池目前空着（满额自动淘汰最低优先级，久留/续火自动晋升长期记忆）</div>';
+        plansHtml += '<div class="empty" style="padding:12px">中期记忆池目前空着（1~3 轮活跃期自动流转，久未用到自动过期，重要可沉淀进长期记忆）</div>';
       }
       if (hist.length) {
-        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期淘汰 / 移除 / 已转存长期记忆</div>` + hist.slice(0, 6).map((p) => `
-          <div class="tail-item">
-            <span class="badge ${p.status === 'promoted' ? 'b-green' : (p.status === 'evicted' ? 'b-amber' : 'b-muted')}">${p.status === 'promoted' ? '已转长期' : (p.status === 'evicted' ? '自动淘汰' : esc(p.status))}</span> #${p.id} ${esc(p.content)}
-          </div>
-        `).join('');
+        const stBadge = (st) => {
+          if (st === 'promoted') return ['b-green', '已转长期'];
+          if (st === 'expired') return ['b-muted', '自动过期'];
+          if (st === 'evicted') return ['b-amber', '自动淘汰'];
+          if (st === 'done') return ['b-muted', '已移除'];
+          return ['b-muted', st];
+        };
+        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期过期 / 淘汰 / 移除 / 已转长期</div>` + hist.slice(0, 6).map((p) => {
+          const [cls, lbl] = stBadge(p.status);
+          return `<div class="tail-item"><span class="badge ${cls}">${esc(lbl)}</span> #${p.id} ${esc(p.content)}</div>`;
+        }).join('');
       }
       $('ov-plans').innerHTML = plansHtml;
 
@@ -4254,6 +4331,7 @@
         renderDebugSnapshots();
         renderDebugConsoleEvents(evData);
         renderDebugMemoryPicklist(memData.items || []);
+        renderDebugPlanPicklist((state.overview && state.overview.plans && state.overview.plans.pending) || []);
         renderDebugUserSelect(userData.users || []);
       } catch (e) {
         console.error('loadDebugConsole failed', e);
@@ -4274,6 +4352,74 @@
           ? `波次 #${p.current_bout.bout_id} 进行中`
           : (p.active_armed ? 'ACTIVE_ARMED 待发' : `今日波次 ${p.completed_bouts_today ?? 0}/${p.planned_total_bouts_today ?? 0}`);
         $('dbg-energy-cur').textContent = `${boutTag} · 日余 ${Math.round(p.remaining_today ?? 0).toLocaleString()} · 月余 ${e.month_energy_pct}%`;
+      }
+    }
+
+    function renderDebugPlanPicklist(items) {
+      const box = $('dbg-plan-picklist');
+      if (!box) return;
+      box.innerHTML = items.length
+        ? items.map((p) => {
+            const eff = Number(p.effective_priority ?? p.base_priority ?? 0.72).toFixed(2);
+            const hits = Math.max(Number(p.use_count || 0), Number(p.boost_count || 0));
+            return `
+              <div class="tail-item" style="cursor:pointer" data-dbg-plan-id="${p.id}">
+                <span class="badge b-blue">#${p.id}</span>
+                <span class="badge b-muted">${esc(p.priority_tier || 'mid')}·${eff}</span>
+                <span class="badge b-muted">用×${hits}/闲×${p.idle_wakes || 0}</span>
+                ${esc(p.content)}
+              </div>
+            `;
+          }).join('')
+        : '<div class="empty" style="padding:10px">当前无活跃中期记忆</div>';
+      box.querySelectorAll('[data-dbg-plan-id]').forEach((el) => {
+        el.onclick = () => {
+          const pid = Number(el.getAttribute('data-dbg-plan-id'));
+          const item = items.find((x) => x.id === pid);
+          if (!item) return;
+          $('dbg-plan-op').value = 'plan_update';
+          $('dbg-plan-id').value = item.id;
+          $('dbg-plan-priority').value = item.priority_tier || 'mid';
+          $('dbg-plan-people').value = (item.person_names || []).join(', ');
+          $('dbg-plan-chat').value = item.chat_id || '';
+          $('dbg-plan-content').value = item.content || '';
+        };
+      });
+    }
+
+    function openOverviewPlanEditor(planId) {
+      const box = $('ov-plan-editor');
+      if (!box) return;
+      const isEdit = Boolean(planId);
+      const item = isEdit ? (state.pendingPlans || []).find((x) => x.id === planId) : null;
+      $('ov-plan-edit-id').value = item ? String(item.id) : '';
+      $('ov-plan-editor-title').textContent = item ? `编辑中期记忆 #${item.id}` : '新增中期记忆';
+      $('ov-plan-content').value = item ? (item.content || '') : '';
+      $('ov-plan-priority').value = item ? (item.priority_tier || 'mid') : 'mid';
+      $('ov-plan-people').value = item ? (item.person_names || []).join(', ') : '';
+      $('ov-plan-chat').value = item ? (item.chat_id || '') : '';
+      $('ov-plan-delay').value = '';
+      $('ov-plan-reset-decay').checked = false;
+      $('ov-plan-clear-due').checked = false;
+      $('ov-plan-reset-wrap').style.display = item ? '' : 'none';
+      $('ov-plan-cleardue-wrap').style.display = (item && item.due_at) ? '' : 'none';
+      box.style.display = '';
+      $('ov-plan-content').focus();
+    }
+
+    async function quickPlanAction(action, planId) {
+      try {
+        if (action === 'plan_delete' && !confirm(`确认从中期记忆板移除 #${planId}？`)) return;
+        const res = await postJson('/api/console/action', { action, plan_id: planId });
+        const labels = {
+          plan_ping: `已为 #${planId} 轻续命`,
+          plan_promote: `已将 #${planId} 沉淀进长期记忆 (#${res.memory_id}) 并移出中期板`,
+          plan_delete: `已移除 #${planId}`,
+        };
+        showToast('toast-ov-plans', true, labels[action] || `操作 ${action} 成功`);
+        await refreshActiveTab(false);
+      } catch (e) {
+        showToast('toast-ov-plans', false, e.message);
       }
     }
 
@@ -5235,6 +5381,85 @@
     }
     if ($('btn-an-24h')) $('btn-an-24h').onclick = () => loadAnalytics(24);
     if ($('btn-an-7d')) $('btn-an-7d').onclick = () => loadAnalytics(168);
+
+    if ($('btn-ov-plan-new')) $('btn-ov-plan-new').onclick = () => openOverviewPlanEditor(null);
+    if ($('btn-ov-plan-cancel')) $('btn-ov-plan-cancel').onclick = () => { $('ov-plan-editor').style.display = 'none'; };
+    if ($('btn-ov-plan-clear')) $('btn-ov-plan-clear').onclick = async () => {
+      if (!confirm('确认清空当前所有活跃中期记忆条目？')) return;
+      try {
+        const res = await postJson('/api/console/action', { action: 'plan_clear', pending_only: true });
+        showToast('toast-ov-plans', true, `已清空 ${res.cleared} 条活跃中期记忆`);
+        $('ov-plan-editor').style.display = 'none';
+        await refreshActiveTab(false);
+      } catch (e) {
+        showToast('toast-ov-plans', false, e.message);
+      }
+    };
+    if ($('btn-ov-plan-save')) $('btn-ov-plan-save').onclick = async () => {
+      try {
+        const editId = $('ov-plan-edit-id').value.trim();
+        const isEdit = Boolean(editId);
+        const payload = {
+          action: isEdit ? 'plan_update' : 'plan_add',
+          content: $('ov-plan-content').value.trim(),
+          priority: $('ov-plan-priority').value,
+          people: $('ov-plan-people').value.trim(),
+          chat_id: $('ov-plan-chat').value.trim() || null,
+        };
+        if (isEdit) {
+          payload.plan_id = Number(editId);
+          payload.reset_decay = $('ov-plan-reset-decay').checked;
+          payload.clear_due = $('ov-plan-clear-due').checked;
+        }
+        const delayVal = $('ov-plan-delay').value.trim();
+        if (delayVal) payload.delay_minutes = Number(delayVal);
+        const res = await postJson('/api/console/action', payload);
+        $('ov-plan-editor').style.display = 'none';
+        showToast('toast-ov-plans', true, isEdit ? `已更新中期记忆 #${res.plan.id}` : `已新增中期记忆 #${res.plan.id}`);
+        await refreshActiveTab(false);
+      } catch (e) {
+        showToast('toast-ov-plans', false, e.message);
+      }
+    };
+
+    if ($('btn-dbg-plan-refresh')) $('btn-dbg-plan-refresh').onclick = async () => {
+      await loadOverview();
+      await loadDebugConsole();
+    };
+    if ($('btn-dbg-plan-apply')) $('btn-dbg-plan-apply').onclick = async () => {
+      try {
+        const op = $('dbg-plan-op').value;
+        const payload = {
+          action: op,
+          plan_id: $('dbg-plan-id').value,
+          priority: $('dbg-plan-priority').value,
+          category: $('dbg-plan-cat').value,
+          reset_decay: $('dbg-plan-reset-decay').checked,
+          clear_due: $('dbg-plan-clear-due').checked,
+          hard_delete: $('dbg-plan-hard').checked,
+          pending_only: true,
+          notify_ai: $('dbg-plan-notify').checked || Boolean($('dbg-plan-msg').value.trim()),
+          console_message: $('dbg-plan-msg').value.trim(),
+          wake_now: $('dbg-plan-wake').checked,
+        };
+        const contentVal = $('dbg-plan-content').value.trim();
+        if (op === 'plan_add' || (op === 'plan_update' && contentVal)) payload.content = contentVal;
+        const peopleVal = $('dbg-plan-people').value.trim();
+        if (op === 'plan_add' || peopleVal) payload.people = peopleVal;
+        const chatVal = $('dbg-plan-chat').value.trim();
+        if (op === 'plan_add' || chatVal) payload.chat_id = chatVal || null;
+        const delayVal = $('dbg-plan-delay').value.trim();
+        if (delayVal) payload.delay_minutes = Number(delayVal);
+        const res = await postJson('/api/console/action', payload);
+        const summary = res.plan ? `#${res.plan.id}` : (res.cleared != null ? `清空 ${res.cleared} 条` : `#${res.plan_id || ''}`);
+        showToast('toast-dbg-plan', true, `中期记忆操作 ${op} 成功 (${summary})`);
+        $('dbg-plan-msg').value = '';
+        await loadOverview();
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-plan', false, e.message);
+      }
+    };
 
     $('btn-dbg-mem-refresh').onclick = loadDebugConsole;
     $('btn-dbg-mem-apply').onclick = async () => {
