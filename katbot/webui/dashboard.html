@@ -1025,6 +1025,11 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-title"><span>拟人发信队列与防截断（Transport / Outbox）</span><span class="badge b-blue">同群连发 · 跨群错峰 · 刷屏保护</span></div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px">控制批量连发气泡的拟人打字节奏与 Outbox 延迟期极端刷屏保护（设为 0 关闭延迟期截断；开启时也绝不腰斩已发出一半的连发）。</div>
+        <div class="form-grid" id="cfg-transport-form"></div>
+      </div>
+      <div class="card">
         <div class="card-title"><span>思考档位策略（Thinking Tiers）</span><span class="badge b-purple">全量 low 基准 · 场景自动提/降档</span></div>
         <div class="muted" style="font-size:12px;margin-bottom:10px">统一控制主对话与后台子任务的 CoT 思考量（自动映射到 Qwen thinking_budget 与 OpenAI/Claude/DS-v4 reasoning_effort）；提档场景与基础档位取更高者。</div>
         <div class="form-grid" id="cfg-thinking-form"></div>
@@ -2305,11 +2310,12 @@
         $('user-detail-badge').textContent = `${u.canonical_name} (QQ:${u.user_id})`;
 
         const probMultVal = g.prob_mult != null ? g.prob_mult : 1;
+        const famMultVal = g.familiarity_mult != null ? g.familiarity_mult : 1;
         const formulaHtml = g.exempt
           ? `<div class="formula-box">特殊豁免对象（开发者/特别私聊）→ P_accept = 100% | 忽略概率 = 0%</div>`
           : `<div class="formula-box">
-              P_accept = clip(P0 × F_rate × F_spam × exp(β·aff) × F_energy × F_roi × F_mult, P_min, P_max)<br/>
-              = clip(${g.base_prob} × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong> × <strong>${g.energy_factor}</strong> × <strong>${g.roi_factor}</strong> × <strong>${probMultVal}</strong>)
+              P_accept = clip(P0 × F_fam × F_rate × F_spam × exp(β·aff) × F_energy × F_roi × F_mult, P_min, P_max)<br/>
+              = clip(${g.base_prob} × <strong>${famMultVal}</strong> × <strong>${g.rate_factor}</strong> × <strong>${g.spam_factor}</strong> × <strong>${g.affinity_mult}</strong> × <strong>${g.energy_factor}</strong> × <strong>${g.roi_factor}</strong> × <strong>${probMultVal}</strong>)
               = <strong style="color:var(--green)">${(g.accept_prob * 100).toFixed(1)}%</strong>
               （当前 @ 忽略概率 <strong style="color:var(--red)">${(g.ignore_prob * 100).toFixed(1)}%</strong>）
             </div>`;
@@ -2338,6 +2344,7 @@
           <div class="kpi-label" style="margin-bottom:6px">@ 触发概率与惩罚因子拆解</div>
           ${formulaHtml}
           <div class="kv-grid" style="margin-bottom:12px">
+            <div class="kv"><div class="k">F_fam 熟络度微调 (${esc(g.familiarity || u.familiarity || '陌生')})</div><div class="v">×${famMultVal}</div></div>
             <div class="kv"><div class="k">F_rate 频率惩罚 (1h 成功@ / 稳态目标 T)</div><div class="v">${g.rate_factor} (${g.success_60m} / ${g.target_per_hour} 次/h)</div></div>
             <div class="kv"><div class="k">F_spam 连刷惩罚 (15m 总@尝试)</div><div class="v">${g.spam_factor} (${g.attempts_15m} 次)</div></div>
             <div class="kv"><div class="k">好感修正倍数 exp(β·affinity)</div><div class="v">×${g.affinity_mult}</div></div>
@@ -2695,11 +2702,19 @@
       { k: 'max_listen_calls_group', label: '群聊单轮 listen_chat 上限', type: 'int', step: 1 },
       { k: 'max_listen_calls_private', label: '私聊/管理员单轮 listen_chat 上限', type: 'int', step: 1 },
       { k: 'soft_limit_ratio', label: '软收尾提醒触发比例', type: 'float', step: 0.05 },
-      { k: 'stale_check_threshold', label: '群消息暴涨过时提醒条数', type: 'int', step: 1 },
+      { k: 'stale_check_threshold', label: '思考期刷屏过时提醒条数 (0=关闭, 默认35)', type: 'int', step: 1 },
       { k: 'rolling_compact_enabled', label: '启用滚动 Compact 定长循环 (O(N))', type: 'bool' },
       { k: 'compact_max_chars', label: '滚动工作记忆字数上限 (默认400)', type: 'int', step: 50 },
       { k: 'compact_breadcrumb_steps', label: '近期动作流水保留步数', type: 'int', step: 1 },
       { k: 'active_window_token_budget', label: '单次 ACTIVE 窗口软预算 (eff Token)', type: 'int', step: 5000 },
+    ];
+
+    const TRANSPORT_FIELDS = [
+      { k: 'outbox_extreme_stale_msgs', label: 'Outbox 延迟期极端刷屏取消条数 (0=关闭)', type: 'int', step: 1 },
+      { k: 'outbox_same_chat_min_sec', label: '同群连发气泡最小间隔(s)', type: 'float', step: 0.2 },
+      { k: 'outbox_same_chat_max_sec', label: '同群连发气泡最大间隔(s)', type: 'float', step: 0.2 },
+      { k: 'outbox_cross_chat_min_sec', label: '跨群错峰发射最小间隔(s)', type: 'float', step: 0.2 },
+      { k: 'outbox_cross_chat_max_sec', label: '跨群错峰发射最大间隔(s)', type: 'float', step: 0.2 },
     ];
 
     const THINKING_TIER_OPTS = [
@@ -2753,9 +2768,12 @@
 
     const PROFILE_FIELDS = [
       { k: 'enabled', label: '启用个体 @ 概率门控与画像', type: 'bool' },
-      { k: 'base_at_accept_prob', label: '普通群友 @ 基础响应率', type: 'float', step: 0.05 },
+      { k: 'base_at_accept_prob', label: '普通群友 @ 基础响应率 (默认 0.70)', type: 'float', step: 0.05 },
       { k: 'min_at_accept_prob', label: '@ 响应率下限', type: 'float', step: 0.05 },
-      { k: 'max_at_accept_prob', label: '@ 响应率上限', type: 'float', step: 0.05 },
+      { k: 'max_at_accept_prob', label: '@ 响应率上限 (默认 0.95)', type: 'float', step: 0.05 },
+      { k: 'familiarity_stranger_mult', label: '陌生人 @ 响应倍率 (默认 0.85)', type: 'float', step: 0.05 },
+      { k: 'familiarity_acquaintance_mult', label: '眼熟群友 @ 响应倍率 (默认 1.00)', type: 'float', step: 0.05 },
+      { k: 'familiarity_close_mult', label: '熟络群友 @ 响应倍率 (默认 1.15)', type: 'float', step: 0.05 },
       { k: 'target_at_success_per_hour', label: '单人每小时目标 @ 次数', type: 'float', step: 0.5 },
       { k: 'affinity_weight', label: '好感度修正权重', type: 'float', step: 0.1 },
       { k: 'private_at_prob_mult', label: '普通私聊相对群@门控权重倍率', type: 'float', step: 0.1 },
@@ -2865,6 +2883,7 @@
       const cfg = data.config || {};
       renderFormFields('cfg-rhythm-form', 'cr', RHYTHM_FIELDS, cfg.rhythm || {});
       renderFormFields('cfg-session-form', 'cs', SESSION_FIELDS, cfg.session || {});
+      renderFormFields('cfg-transport-form', 'ctr', TRANSPORT_FIELDS, cfg.transport || {});
       renderFormFields('cfg-thinking-form', 'ct', THINKING_FIELDS, cfg.thinking || {});
       renderFormFields('cfg-horizon-form', 'ch', HORIZON_FIELDS, cfg.horizon || {});
       const pmBox = $('cfg-profiles-memory-form');
@@ -4073,6 +4092,7 @@
         const res = await postJson('/api/config', {
           rhythm: collectFormFields('cr', RHYTHM_FIELDS),
           session: collectFormFields('cs', SESSION_FIELDS),
+          transport: collectFormFields('ctr', TRANSPORT_FIELDS),
           thinking: collectFormFields('ct', THINKING_FIELDS),
           horizon: collectFormFields('ch', HORIZON_FIELDS),
           profiles: collectFormFields('cp', PROFILE_FIELDS),

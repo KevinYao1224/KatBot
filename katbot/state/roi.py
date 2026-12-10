@@ -79,7 +79,7 @@ class ROIStateManager:
             ema_mood = old["ema_mood_delta"]
             ema_cost = old["ema_cost"]
 
-        is_pos = 1.0 if mood_delta > 0 else 0.0
+        is_pos = 1.0 if mood_delta > 0 else (0.5 if mood_delta == 0 else 0.0)
         is_neg = 1.0 if mood_delta < 0 else 0.0
         cost = max(0.0, float(effective_tokens))
 

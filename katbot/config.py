@@ -82,7 +82,7 @@ class TransportConfig:
     outbox_same_chat_max_sec: float = 2.8  # 同群批量连发相邻短句最大间隔（秒）
     outbox_cross_chat_min_sec: float = 0.8  # 跨群错峰发射最小间隔（秒）
     outbox_cross_chat_max_sec: float = 2.2  # 跨群错峰发射最大间隔（秒）
-    outbox_extreme_stale_msgs: int = 12  # 温和保护：仅突发极端刷屏 >= N 条时取消同群剩余未发草稿（0 表示不取消）
+    outbox_extreme_stale_msgs: int = 0  # Outbox 延迟期极端刷屏取消门槛（0 表示关闭；>0 时仅在首条发出前生效，绝不腰斩连发）
 
 
 @dataclass(slots=True)
@@ -484,7 +484,7 @@ class SessionConfig:
     listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
     max_listen_calls_group: int = 1  # v1.9.0 普通群聊单轮 listen_chat 硬限次（防副轨退化为逐条轮询）
     max_listen_calls_private: int = 3  # 私聊/管理员 1v1 单轮 listen_chat 上限
-    stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
+    stale_check_threshold: int = 35  # 思考期间同群暴涨超过该条数触发过时提醒（宽松兜底；0 表示关闭，带 reply_to 豁免）
     # v1.8.0 滚动 Compact 定长循环
     rolling_compact_enabled: bool = True  # 开启后每步固定 4 消息窗口（静态前缀高缓存 + 滚动 Compact 摘要），O(N^2)->O(N)
     compact_max_chars: int = 400  # 每步滚动工作记忆字符硬上限（略宽裕，保护语境连贯）
@@ -582,7 +582,7 @@ class EnergyConfig:
     proactive_quiet_min_minutes: float = 15.0
     proactive_self_monologue_cooldown_hours: float = 8.0
     # 预期消耗 ROI 与探索加成参数
-    roi_base_cost_tokens: float = 8_000.0
+    roi_base_cost_tokens: float = 16_000.0
     roi_prior_alpha: float = 1.5
     roi_prior_beta: float = 1.5
     roi_decay: float = 0.85
@@ -630,9 +630,12 @@ class ProfilesConfig:
     """群成员个人印象档案与个体 @ 概率忽略/负反馈稳态配置。"""
 
     enabled: bool = True
-    base_at_accept_prob: float = 0.50  # 普通群友被 @ 的基础响应概率（即默认忽略概率 p = 50%）
+    base_at_accept_prob: float = 0.70  # 普通群友被 @ 的基础响应概率（默认 70%，再按熟络度与好感微调）
     min_at_accept_prob: float = 0.05  # 响应概率下限（极端刷屏/极低好感时仍留 5% 极低概率）
-    max_at_accept_prob: float = 0.85  # 普通群友响应概率上限（管理员与特殊私聊始终为 100%）
+    max_at_accept_prob: float = 0.95  # 普通群友响应概率上限（管理员与特殊私聊始终为 100%）
+    familiarity_stranger_mult: float = 0.85  # 熟络度微调倍率：陌生（0.70 × 0.85 ≈ 60%）
+    familiarity_acquaintance_mult: float = 1.00  # 熟络度微调倍率：眼熟（0.70 × 1.00 = 70%）
+    familiarity_close_mult: float = 1.15  # 熟络度微调倍率：熟络（0.70 × 1.15 ≈ 80.5%）
     target_at_success_per_hour: float = 2.0  # 每个普通群友每小时成功 @ 出 Bot 的基础稳态目标值
     active_talker_bonus_cap: float = 1.0  # 正常聊天较活跃的群友最多额外获得的每小时目标加成
     active_talker_log_weight: float = 0.35  # 正常发言频率与目标值的对数关联权重

@@ -54,6 +54,7 @@ class OutboxItem:
     enqueued_at: float = field(default_factory=time.time)
     delay_sec: float = 0.0
     session_id: str = ""
+    batch_id: str = ""  # 入队批次标识，确保已开头的连发气泡不被中途腰斩
     gen: int = 0  # 入队时绑定的 per-chat 代际令牌
 
 
@@ -81,6 +82,8 @@ class PacedOutbox:
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._sleeping: dict[str, OutboxItem] = {}
         self._delivering: set[str] = set()
+        self._batch_seq: int = 0
+        self._started_batches: set[tuple[str, str]] = set()
         self._stopped = False
 
         # 轻量遥测指标（供 WebUI /api/overview 实时观测）
@@ -133,6 +136,8 @@ class PacedOutbox:
         chat_order: list[str] = []
         per_chat_idx: dict[str, int] = {}
         count = 0
+        self._batch_seq += 1
+        batch_id = f"b{self._batch_seq}"
 
         for item in items:
             cid = item.chat_id
@@ -151,6 +156,8 @@ class PacedOutbox:
                     item.delay_sec = self._compute_same_chat_delay(item.text)
 
             item.gen = self._chat_gen.get(cid, 0)
+            if not item.batch_id:
+                item.batch_id = batch_id
             q.append(item)
             count += 1
             self._ensure_worker(cid)
@@ -239,18 +246,27 @@ class PacedOutbox:
                     break
 
                 extreme_thresh = int(self._cfg.transport.outbox_extreme_stale_msgs or 0)
-                if extreme_thresh > 0 and item.base_seq > 0:
+                batch_key = (chat_id, item.batch_id) if item.batch_id else None
+                already_started_burst = bool(batch_key and batch_key in self._started_batches)
+                # 仅在开启(>0)、无精确引用且同批首条尚未发出时做极端刷屏保护，绝不中途腰斩连发气泡
+                if (
+                    extreme_thresh > 0
+                    and item.base_seq > 0
+                    and not item.reply_platform_msg_id
+                    and not already_started_burst
+                ):
                     new_cnt = self._db.count_messages_after(
                         chat_id, item.base_seq, exclude_self=True
                     )
                     if new_cnt >= extreme_thresh:
-                        # 仅清理同一 session_id（或同旧 base_seq）的过时草稿，保留后续新排程项
+                        # 仅清理同一 batch_id / session_id（或同旧 base_seq）的过时草稿，保留后续新排程项
                         dropped_same = 1
                         kept: deque[OutboxItem] = deque()
                         while q:
                             nxt = q.popleft()
                             same_batch = (
-                                (item.session_id and nxt.session_id == item.session_id)
+                                (item.batch_id and nxt.batch_id == item.batch_id)
+                                or (item.session_id and nxt.session_id == item.session_id)
                                 or (nxt.base_seq > 0 and nxt.base_seq <= item.base_seq)
                             )
                             if same_batch:
@@ -266,7 +282,11 @@ class PacedOutbox:
 
                 self._delivering.add(chat_id)
                 try:
-                    await self._deliver_one(item)
+                    delivered = await self._deliver_one(item)
+                    if delivered and batch_key is not None:
+                        self._started_batches.add(batch_key)
+                        if len(self._started_batches) > 512:
+                            self._started_batches.clear()
                 finally:
                     self._delivering.discard(chat_id)
         except asyncio.CancelledError:
@@ -282,19 +302,19 @@ class PacedOutbox:
             if cur is asyncio.current_task():
                 self._workers.pop(chat_id, None)
 
-    async def _deliver_one(self, item: OutboxItem) -> None:
+    async def _deliver_one(self, item: OutboxItem) -> bool:
         now = time.time()
         try:
             if item.kind == "react":
                 if not item.reply_platform_msg_id:
                     self.failed_total += 1
-                    return
+                    return False
                 ok = await self._transport.react_emoji(
                     item.reply_platform_msg_id, item.emoji_id or "128077"
                 )
                 if not ok:
                     self.failed_total += 1
-                    return
+                    return False
                 self.sent_total += 1
                 snip = (item.target_snippet or "")[:16]
                 summary = f"给「{snip}」贴了个表情" if snip else "贴了个表情"
@@ -302,23 +322,23 @@ class PacedOutbox:
                 if item.target_user_id:
                     self._db.update_user_last_interaction(item.target_user_id, summary, now)
                 self._trace(f"[Outbox->] {item.chat_name} 贴表情 {item.emoji_id}")
-                return
+                return True
 
             if item.kind == "poke":
                 if not item.target_user_id:
                     self.failed_total += 1
-                    return
+                    return False
                 ok = await self._transport.send_poke(item.chat_id, item.target_user_id)
                 if not ok:
                     self.failed_total += 1
-                    return
+                    return False
                 self.sent_total += 1
                 summary = f"轻轻戳了一下 {item.target_user_name or item.target_user_id}"
                 self._db.update_chat_last_interaction(item.chat_id, summary, now)
                 if item.target_user_id:
                     self._db.update_user_last_interaction(item.target_user_id, summary, now)
                 self._trace(f"[Outbox->] {item.chat_name} {summary}")
-                return
+                return True
 
             # 默认发送文本消息（注意：绝不推进 last_read_seq，避免吞掉等待期内并发到达的群友消息）
             platform_msg_id = await self._transport.send_message(
@@ -369,9 +389,11 @@ class PacedOutbox:
                 self._db.update_user_last_interaction(target_uid, u_sum, now)
 
             self._trace(f"[Outbox->] {item.chat_name}: {reply_snip}")
+            return True
         except Exception:
             self.failed_total += 1
             logger.exception("PacedOutbox 发射至 %s 失败", item.chat_id)
+            return False
 
     def pending_count(self, chat_id: str | None = None) -> int:
         if chat_id is not None:

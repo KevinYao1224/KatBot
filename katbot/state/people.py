@@ -38,7 +38,9 @@ class AtGateEvaluation:
     normal_msgs_60m: int  # 近 60 分钟该用户正常发言条数
     target_per_hour: float  # 该用户当前的每小时稳态目标值 T(u)
     affinity: float  # 当前好感修正系数 [-1, 1]
-    base_prob: float = 0.5  # 基础响应概率 P0
+    base_prob: float = 0.7  # 基础响应概率 P0
+    familiarity: str = "陌生"  # 当前熟络度（陌生 / 眼熟 / 熟络 / 开发者）
+    familiarity_mult: float = 1.0  # F_fam(u): 熟络度微调倍率
     rate_factor: float = 1.0  # F_rate(u): 近 60m 成功 @ 频率负反馈惩罚因子
     spam_factor: float = 1.0  # F_spam(u): 近 15m 刷 @ 惩罚因子
     affinity_mult: float = 1.0  # exp(beta * affinity): 好感度指数修正倍数
@@ -70,6 +72,17 @@ class PeopleStateManager:
         """开发者与特殊私聊用户享有 0% 忽略概率（100% 豁免）。"""
         uid = str(user_id or "")
         return self._bot_cfg.is_admin(uid) or (uid in self._bot_cfg.special_private_ids)
+
+    def _familiarity_multiplier(self, familiarity: str) -> float:
+        """根据用户当前熟络度返回 @/私聊 响应概率微调倍率。"""
+        fam = (familiarity or "陌生").strip()
+        if fam == "熟络":
+            return max(0.1, float(getattr(self._cfg, "familiarity_close_mult", 1.15)))
+        if fam == "眼熟":
+            return max(0.1, float(getattr(self._cfg, "familiarity_acquaintance_mult", 1.00)))
+        if fam == "陌生":
+            return max(0.1, float(getattr(self._cfg, "familiarity_stranger_mult", 0.85)))
+        return 1.0
 
     def get(self, user_id: str) -> UserProfile | None:
         return self._db.get_user_profile(user_id)
@@ -350,6 +363,8 @@ class PeopleStateManager:
                 target_per_hour=999.0,
                 affinity=prof.affinity if prof else 0.0,
                 base_prob=1.0,
+                familiarity=(prof.familiarity if prof else ("开发者" if self._bot_cfg.is_admin(uid) else "陌生")),
+                familiarity_mult=1.0,
                 rate_factor=1.0,
                 spam_factor=1.0,
                 affinity_mult=1.0,
@@ -377,6 +392,8 @@ class PeopleStateManager:
         target_per_hour = max(0.5, self._cfg.target_at_success_per_hour + bonus)
         rate_factor = 1.0 / (1.0 + (success_60m / target_per_hour) ** 2)
         spam_factor = 1.0 / (1.0 + 0.5 * max(0, attempts_15m - 2))
+        fam_label = (prof.familiarity or "陌生").strip()
+        fam_mult = self._familiarity_multiplier(fam_label)
         affinity = max(-1.0, min(1.0, prof.affinity))
         affinity_mult = math.exp(self._cfg.affinity_weight * affinity)
         e_fac = max(0.0, float(energy_factor))
@@ -389,6 +406,7 @@ class PeopleStateManager:
         else:
             raw_prob = (
                 self._cfg.base_at_accept_prob
+                * fam_mult
                 * rate_factor
                 * spam_factor
                 * affinity_mult
@@ -411,6 +429,8 @@ class PeopleStateManager:
             target_per_hour=round(target_per_hour, 2),
             affinity=round(affinity, 3),
             base_prob=round(self._cfg.base_at_accept_prob, 4),
+            familiarity=fam_label,
+            familiarity_mult=round(fam_mult, 4),
             rate_factor=round(rate_factor, 4),
             spam_factor=round(spam_factor, 4),
             affinity_mult=round(affinity_mult, 4),

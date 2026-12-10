@@ -351,11 +351,11 @@ class KatBotApp:
                 self.state.record_chat_at_response(saved.chat_id, now=saved.created_at)
             return
 
-        # 三等权限（普通用户）：私聊与群内 @ 完全等价 —— 统一走睡眠守卫 -> 冷却守卫 -> 6因子个体概率门控 -> 留存未读池
+        # 三等权限（普通用户）：私聊与群内 @ 完全等价 —— 统一走睡眠守卫 -> 会话独立冷却守卫 -> 含熟络度个体概率门控 -> 留存未读池
         is_priv = saved.chat_type == "private"
         kind_label = "普通私聊" if is_priv else "普通群友 @"
         wall_now = time.time()
-        if self.state.should_ignore_at_during_sleep(wall_now):
+        if not self.scheduler.is_session_active and self.state.should_ignore_at_during_sleep(wall_now):
             logger.info(
                 "深夜休眠期，暂缓%s强唤醒（未消耗概率尝试，已留存未读池）: user=%s(%s)",
                 kind_label,
@@ -363,12 +363,13 @@ class KatBotApp:
                 saved.sender_id,
             )
             return
-        if self.scheduler.is_at_in_cooldown(wall_now):
+        if self.scheduler.is_at_in_cooldown(wall_now, chat_id=saved.chat_id):
             logger.info(
-                "%s强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s)",
+                "%s强唤醒处于冷却期（未消耗概率尝试，已留存未读池）: user=%s(%s), chat=%s",
                 kind_label,
                 speaker_label,
                 saved.sender_id,
+                saved.chat_id,
             )
             return
 
@@ -377,15 +378,18 @@ class KatBotApp:
         )
         if not accepted:
             logger.info(
-                "个体概率门控暂缓%s强唤醒（留存未读池）: user=%s(%s) p_accept=%.0f%% (ok60m=%d/%.1f, att15m=%d, aff=%+.2f, mult=%.2f)",
+                "个体概率门控暂缓%s强唤醒（留存未读池）: user=%s(%s) p_accept=%.0f%% (fam=%s×%.2f, ok60m=%d/%.1f, att15m=%d, aff=%+.2f, roi×%.2f, mult=%.2f)",
                 kind_label,
                 speaker_label,
                 saved.sender_id,
                 ev.accept_prob * 100,
+                ev.familiarity,
+                ev.familiarity_mult,
                 ev.success_60m,
                 ev.target_per_hour,
                 ev.attempts_15m,
                 ev.affinity,
+                ev.roi_factor,
                 ev.prob_mult,
             )
             return

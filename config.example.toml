@@ -58,12 +58,12 @@ access_token = ""
 # 连发多条短句之间的拟人打字停顿（秒）
 send_interval_min_sec = 0.8
 send_interval_max_sec = 2.2
-# Plane 1 拟人异步发射队列（PacedOutbox）：同群相邻间隔、跨群错峰与温和极端刷屏保护
-outbox_same_chat_min_sec = 2.0
-outbox_same_chat_max_sec = 5.5
+# Plane 1 拟人异步发射队列（PacedOutbox）：同群相邻间隔、跨群错峰与极端刷屏保护（0 表示关闭）
+outbox_same_chat_min_sec = 1.0
+outbox_same_chat_max_sec = 2.8
 outbox_cross_chat_min_sec = 0.8
 outbox_cross_chat_max_sec = 2.2
-outbox_extreme_stale_msgs = 12
+outbox_extreme_stale_msgs = 0
 
 [llm]
 # "openai" 使用下方 OpenAI-Compatible 配置；"mock" 为离线模拟
@@ -180,7 +180,7 @@ proactive_min_cooldown_hours = 3.0
 proactive_quiet_min_minutes = 15.0
 proactive_self_monologue_cooldown_hours = 8.0
 # 预期性价比 ROI 基准单轮能耗与探索加成权重
-roi_base_cost_tokens = 8000.0
+roi_base_cost_tokens = 16000.0
 roi_prior_alpha = 1.5
 roi_prior_beta = 1.5
 roi_decay = 0.85
@@ -203,11 +203,15 @@ consolidation_batch_min_msgs = 16
 [profiles]
 # 群成员个人印象档案 + 个体 @ 硬性概率忽略与负反馈稳态门控
 enabled = true
-# 普通群友被 @ 的基础响应概率（0.50 即默认 50% 概率直接 0-Token 忽略；管理员与特殊私聊始终 0% 忽略）
-base_at_accept_prob = 0.50
-# 响应概率上下限（极端刷屏/极低好感保留 5% 极低概率，普通群友最高 85%）
+# 普通群友被 @ 的基础响应概率（0.70 即默认 70% 基准，再按熟络度与好感微调；管理员与特殊私聊始终 0% 忽略）
+base_at_accept_prob = 0.70
+# 响应概率上下限（极端刷屏/极低好感保留 5% 极低概率，普通群友最高 95%）
 min_at_accept_prob = 0.05
-max_at_accept_prob = 0.85
+max_at_accept_prob = 0.95
+# 熟络度微调倍率（陌生 0.85x ≈ 60% / 眼熟 1.00x = 70% / 熟络 1.15x ≈ 80.5%）
+familiarity_stranger_mult = 0.85
+familiarity_acquaintance_mult = 1.00
+familiarity_close_mult = 1.15
 # 每个普通群友每小时成功 @ 出 Bot 的基础稳态目标值
 target_at_success_per_hour = 2.0
 # 正常聊天较活跃的群友最多额外获得的每小时目标加成及对数关联权重
@@ -265,8 +269,8 @@ max_listen_wait_sec = 35.0
 listen_debounce_sec = 2.5
 max_listen_calls_group = 1
 max_listen_calls_private = 3
-# 思考期间群里突然新刷超过该条数时触发过时提醒
-stale_check_threshold = 12
+# 思考期间群里突然新刷超过该条数时触发过时提醒（宽松兜底；0 表示关闭，带 reply_to 引用回复豁免）
+stale_check_threshold = 35
 
 [thinking]
 # 基于场景的思考档位策略（全量以 low 为基准点；可选值："off" | "minimal" | "low" | "medium" | "high"）

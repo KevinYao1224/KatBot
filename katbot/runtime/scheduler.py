@@ -56,7 +56,8 @@ class CognitiveScheduler:
         self._main_task: asyncio.Task[None] | None = None
         self._session_lock = asyncio.Lock()
         self._session_active = False
-        self._last_at_wake_at: float = 0.0
+        self._last_at_wake_by_chat: dict[str, float] = {}
+        self._global_at_wake_override: float = 0.0
         self._last_tick_at: float = time.time()
         # per-plan 提醒退避记录：{plan_id: (last_reminded_ts, remind_count)}
         self._plan_reminded: dict[int, tuple[float, int]] = {}
@@ -89,11 +90,35 @@ class CognitiveScheduler:
             "last_error_at": self._last_error_at,
         }
 
-    def is_at_in_cooldown(self, now: float | None = None) -> bool:
-        """只读检查普通 @ / 私聊强唤醒当前是否处于动态冷却期内。"""
+    @property
+    def _last_at_wake_at(self) -> float:
+        vals = list(self._last_at_wake_by_chat.values())
+        if self._global_at_wake_override > 0.0:
+            vals.append(self._global_at_wake_override)
+        return max(vals) if vals else 0.0
+
+    @_last_at_wake_at.setter
+    def _last_at_wake_at(self, value: float) -> None:
+        v = float(value or 0.0)
+        if v <= 0.0:
+            self._last_at_wake_by_chat.clear()
+            self._global_at_wake_override = 0.0
+        else:
+            self._global_at_wake_override = v
+
+    def is_at_in_cooldown(self, now: float | None = None, *, chat_id: str | None = None) -> bool:
+        """只读检查普通 @ / 私聊强唤醒当前是否处于动态冷却期内（Session 运行中不拦旁路提醒；按会话独立冷却）。"""
+        if self._session_active:
+            return False
         ts = now if now is not None else time.time()
         at_cooldown = self._state.compute_at_cooldown(ts)
-        return (ts - self._last_at_wake_at) < at_cooldown
+        if self._global_at_wake_override > 0.0 and (ts - self._global_at_wake_override) < at_cooldown:
+            return True
+        if chat_id:
+            last_ts = self._last_at_wake_by_chat.get(chat_id, 0.0)
+        else:
+            last_ts = max(self._last_at_wake_by_chat.values(), default=0.0)
+        return last_ts > 0.0 and (ts - last_ts) < at_cooldown
 
     async def start(self) -> None:
         if self._running:
@@ -131,6 +156,11 @@ class CognitiveScheduler:
 
     def submit_signal(self, signal: WakeSignal) -> bool:
         """向调度器提交唤醒信号（可在任意异步回调中非阻塞调用），返回 True 表示被接受处理。"""
+        if self._session_active:
+            notice = signal.summary or f"收到来自 {signal.chat_id or '外部'} 的新动态 ({signal.reason.value})"
+            self._bus.push_notice(notice, interrupt_listen=signal.interrupt_active)
+            return True
+
         if signal.reason == WakeReason.AT_BOT:
             sender_id = str((signal.meta or {}).get("sender_id") or "")
             is_admin = bool(sender_id and self._cfg.bot.is_admin(sender_id))
@@ -140,18 +170,24 @@ class CognitiveScheduler:
                     logger.info("深夜休眠期，忽略普通群友 @ 强唤醒（已留存未读池）")
                     return False
                 at_cooldown = self._state.compute_at_cooldown(now)
-                if (now - self._last_at_wake_at) < at_cooldown:
+                if self.is_at_in_cooldown(now, chat_id=signal.chat_id):
                     logger.info(
-                        "@ 强唤醒处于冷却期（动态 %.0fs），已降级留存未读池",
+                        "@ 强唤醒处于冷却期（动态 %.0fs，chat=%s），已降级留存未读池",
                         at_cooldown,
+                        signal.chat_id or "global",
                     )
                     return False
-                self._last_at_wake_at = now
+                if signal.chat_id:
+                    self._last_at_wake_by_chat[signal.chat_id] = now
+                    # 控制字典大小防长期运行内存增长
+                    if len(self._last_at_wake_by_chat) > 256:
+                        cutoff = now - max(600.0, at_cooldown * 2.0)
+                        self._last_at_wake_by_chat = {
+                            k: v for k, v in self._last_at_wake_by_chat.items() if v >= cutoff
+                        }
+                else:
+                    self._global_at_wake_override = now
 
-        if self._session_active:
-            notice = signal.summary or f"收到来自 {signal.chat_id or '外部'} 的新动态 ({signal.reason.value})"
-            self._bus.push_notice(notice, interrupt_listen=signal.interrupt_active)
-            return True
         self._bus.emit_wake(signal)
         return True
 

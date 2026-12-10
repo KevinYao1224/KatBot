@@ -816,12 +816,13 @@ def register_chat_tools(
             )
         max_msgs = total_cap
 
-        # 过时检查（Stale Check）：防止深度思考期间群聊刷屏导致答非所问
+        # 过时检查（Stale Check，宽松兜底）：仅在开启(>0)、未强制且无精确 reply_to 引用时防止极端刷屏答非所问
         vp = ctx.viewports.get(chat_id)
         force = bool(args.get("force", False))
-        if vp is not None and not force:
+        stale_thresh = int(cfg.session.stale_check_threshold or 0)
+        if stale_thresh > 0 and vp is not None and not force and not reply_to_arg:
             new_cnt = db.count_messages_after(chat_id, vp.bottom_seq, exclude_self=True)
-            if new_cnt >= cfg.session.stale_check_threshold:
+            if new_cnt >= stale_thresh:
                 latest_fresh = db.get_latest_messages(chat_id, 6)
                 vp.bottom_seq = latest_fresh[-1].seq
                 db.advance_read_cursor(chat_id, vp.bottom_seq)
@@ -919,8 +920,9 @@ def register_chat_tools(
         planned_light_total = 0
         max_light_per_batch = 3
         total_cap_warned = False
-        checked_chats: set[str] = set()
-        stale_chats: set[str] = set()
+        stale_thresh = int(cfg.session.stale_check_threshold or 0)
+        stale_checked_counts: dict[str, int] = {}
+        stale_warned_chats: set[str] = set()
 
         for entry in raw_batch:
             if not isinstance(entry, dict):
@@ -942,24 +944,26 @@ def register_chat_tools(
                 else ("group" if chat_id.startswith("group:") else "private")
             )
             vp = ctx.viewports.get(chat_id)
-
-            # 入队前轻量过时检查：防止思考期间目标群突然刷屏导致答非所问
-            if not force and chat_id not in checked_chats:
-                checked_chats.add(chat_id)
-                if vp is not None:
-                    new_cnt = db.count_messages_after(chat_id, vp.bottom_seq, exclude_self=True)
-                    if new_cnt >= cfg.session.stale_check_threshold:
-                        stale_chats.add(chat_id)
-                        skipped_notes.append(
-                            f"【{chat_name}】刚新刷 {new_cnt} 条消息已跳过（可重看或带 force=true）"
-                        )
-            if chat_id in stale_chats:
-                continue
-
-            base_seq = vp.bottom_seq if vp is not None else db.get_latest_seq(chat_id)
+            # Outbox 基线取入队时的实时 seq，避免将思考期新消息重复计入延迟期刷屏计数
+            base_seq = db.get_latest_seq(chat_id)
 
             raw_react = str(entry.get("react") or "").strip()
             text = str(entry.get("text") or "").strip()
+
+            # 入队前宽松过时检查：仅针对无 reply_to 精确引用的普通文字插话；带引用或轻互动豁免
+            if stale_thresh > 0 and not force and text and not reply_to and vp is not None:
+                if chat_id not in stale_checked_counts:
+                    stale_checked_counts[chat_id] = db.count_messages_after(
+                        chat_id, vp.bottom_seq, exclude_self=True
+                    )
+                new_cnt = stale_checked_counts[chat_id]
+                if new_cnt >= stale_thresh:
+                    if chat_id not in stale_warned_chats:
+                        stale_warned_chats.add(chat_id)
+                        skipped_notes.append(
+                            f"【{chat_name}】刚新刷 {new_cnt} 条消息已跳过无引用插话（可重看、带 reply_to 或 force=true）"
+                        )
+                    continue
             if raw_react and not text:
                 if planned_light_total >= max_light_per_batch:
                     skipped_notes.append(f"轻互动达到单批上限({max_light_per_batch}次)跳过")

@@ -206,6 +206,9 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "base_at_accept_prob",
         "min_at_accept_prob",
         "max_at_accept_prob",
+        "familiarity_stranger_mult",
+        "familiarity_acquaintance_mult",
+        "familiarity_close_mult",
         "target_at_success_per_hour",
         "active_talker_bonus_cap",
         "active_talker_log_weight",
@@ -596,7 +599,7 @@ def apply_sanitized_payload_to_config(
             elif sec == "session" and f == "listen_debounce_sec":
                 coerced = max(0.0, min(15.0, float(coerced)))
             elif sec == "session" and f == "stale_check_threshold":
-                coerced = max(1, min(100, int(coerced)))
+                coerced = max(0, min(200, int(coerced)))
             elif sec == "session" and f == "soft_limit_ratio":
                 coerced = max(0.3, min(0.95, float(coerced)))
             elif sec == "session" and f == "compact_max_chars":
@@ -726,6 +729,12 @@ def apply_sanitized_payload_to_config(
                 coerced = max(15, min(200, int(coerced)))
             elif sec == "profiles" and f.endswith("_prob"):
                 coerced = max(0.0, min(1.0, float(coerced)))
+            elif sec == "profiles" and f in (
+                "familiarity_stranger_mult",
+                "familiarity_acquaintance_mult",
+                "familiarity_close_mult",
+            ):
+                coerced = max(0.1, min(3.0, float(coerced)))
             elif sec == "profiles" and f == "private_at_prob_mult":
                 coerced = max(0.0, min(3.0, float(coerced)))
             elif sec == "energy" and f.endswith("_threshold"):

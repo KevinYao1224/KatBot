@@ -1098,11 +1098,11 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ev_special.accept_prob, 1.0)
             self.assertEqual(ev_special.ignore_prob, 0.0)
 
-            # 2. 新普通群友：默认 50% 接受、50% 忽略
+            # 2. 新普通群友（陌生）：默认 0.70 × 0.85 = 59.5% 接受、40.5% 忽略
             ev_fresh = app.profiles.evaluate_at_gate("20001", t0)
             self.assertFalse(ev_fresh.exempt)
-            self.assertAlmostEqual(ev_fresh.accept_prob, 0.50, places=3)
-            self.assertAlmostEqual(ev_fresh.ignore_prob, 0.50, places=3)
+            self.assertAlmostEqual(ev_fresh.accept_prob, 0.595, places=3)
+            self.assertAlmostEqual(ev_fresh.ignore_prob, 0.405, places=3)
 
             # 3. 连续成功 @ 醒 Bot -> 个体负反馈平滑压低响应概率
             app.profiles.record_at_success("20001", t0 - 120)
