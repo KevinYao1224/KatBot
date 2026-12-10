@@ -25,7 +25,7 @@ from katbot.config_packs import ConfigPackManager
 from katbot.llm.base import BaseLLMClient, LLMResponse, ToolCall
 from katbot.llm.mock_llm import MockLLMClient
 from katbot.state.cli import export_state_bundle_dict, import_state_bundle_dict
-from katbot.store.models import ObservedSpan, SessionClosedEvent, WakeReason, WakeSignal
+from katbot.store.models import Message, ObservedSpan, SessionClosedEvent, WakeReason, WakeSignal
 from katbot.tools.registry import ToolExecutionContext
 from katbot.transport.mock import MockTransport
 from katbot.webui.server import WebUIServer
@@ -525,6 +525,127 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 html_resp = await client.get("/")
                 self.assertIn("deleteMemoryEntry", html_resp.text)
                 self.assertIn("btn-mem-purge-person", html_resp.text)
+                self.assertIn("btn-mem-purge-all", html_resp.text)
+                self.assertIn("btn-dbg-purge-all", html_resp.text)
+                self.assertIn("/api/memories/purge_all", html_resp.text)
+        finally:
+            await server.stop()
+            await app.stop()
+
+    async def test_5b_webui_purge_all_memories_and_profiles_endpoint(self) -> None:
+        """验证 v1.16.1 POST /api/memories/purge_all 原子清空全部作用域 RAG 长期记忆、人物档案与睡眠队列，且保留聊天记录与中期笔记正文。"""
+        cfg = _make_v1110_config(self._tmp_dir / "t5b", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        server = WebUIServer(app, host="127.0.0.1", port=0)
+        try:
+            await server.start()
+            base = server.url
+
+            # 准备群聊原始消息、多作用域/多状态长期记忆、人物档案、中期笔记及睡眠整理队列
+            app.db.upsert_chat("group:500", "group", "大群")
+            app.db.append_message(
+                Message(
+                    chat_id="group:500",
+                    chat_type="group",
+                    sender_id="7001",
+                    sender_name="小王",
+                    content="大家好呀",
+                )
+            )
+            app.state.people.observe_sender("7001", "小王", raw_nickname="小王", chat_id="group:500", chat_name="大群")
+            app.state.people.update_impression("7001", impression="很热心", affinity_delta=0.2)
+
+            app.state.long_term.note_impression(
+                content="小王喜欢喝美式咖啡",
+                scope_type="user",
+                scope_id="7001",
+                keywords="咖啡 小王",
+                person_ids=["7001"],
+            )
+            m_group = app.state.long_term.note_impression(
+                content="大群每周四都会玩疯狂星期四梗",
+                scope_type="group",
+                scope_id="500",
+                category="meme",
+                keywords="疯狂星期四",
+            )
+            m_self_archived = app.state.long_term.note_impression(
+                content="自己以前在群里说过喜欢听摇滚",
+                scope_type="self",
+                scope_id="global",
+                keywords="摇滚",
+            )
+            app.db.update_memory(m_self_archived.id, status="archived")
+            app.db.add_plan("周末提醒大家看比赛", chat_id="group:500", person_ids=["7001"])
+            app.db.set_state("sleep_consolidation_queue", {"spans": [{"chat_id": "group:500", "start_seq": 1, "end_seq": 1}], "memos": ["测试"]})
+
+            async with httpx.AsyncClient(base_url=base, timeout=5.0) as client:
+                # 1. 全未勾选应返回 400
+                r_bad = await client.post(
+                    "/api/memories/purge_all",
+                    json={
+                        "include_memories": False,
+                        "include_profiles": False,
+                        "clear_sleep_queue": False,
+                    },
+                )
+                self.assertEqual(r_bad.status_code, 400)
+
+                # 2. 仅清空睡眠队列不应误删记忆与档案
+                r_sleep_only = await client.post(
+                    "/api/memories/purge_all",
+                    json={
+                        "include_memories": False,
+                        "include_profiles": False,
+                        "clear_sleep_queue": True,
+                    },
+                )
+                self.assertEqual(r_sleep_only.status_code, 200)
+                self.assertEqual(r_sleep_only.json()["sleep_queue_cleared"], 1)
+                self.assertEqual(r_sleep_only.json()["memories_deleted"], 0)
+                self.assertEqual(r_sleep_only.json()["profiles_deleted"], 0)
+                self.assertIsNotNone(app.db.get_memory(m_group.id))
+                self.assertEqual(len(app.db.list_user_profiles()), 1)
+
+                # 重新放入睡眠队列后执行全量清空
+                app.db.set_state("sleep_consolidation_queue", {"spans": [{"chat_id": "group:500", "start_seq": 1, "end_seq": 1}], "memos": ["测试2"]})
+                r_all = await client.post(
+                    "/api/memories/purge_all",
+                    json={
+                        "include_memories": True,
+                        "include_profiles": True,
+                        "clear_midterm_person_tags": True,
+                        "clear_sleep_queue": True,
+                    },
+                )
+                self.assertEqual(r_all.status_code, 200)
+                data = r_all.json()
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["memories_deleted"], 3)  # user + group + archived self
+                self.assertEqual(data["tags_deleted"], 1)
+                self.assertEqual(data["profiles_deleted"], 1)
+                self.assertEqual(data["plans_untagged"], 1)
+                self.assertEqual(data["sleep_queue_cleared"], 1)
+
+                # 校验全部记忆（含归档）、FTS5、档案与睡眠队列均已清空
+                self.assertEqual(len(app.db.list_memories_with_embeddings(status="all", limit=50)), 0)
+                self.assertEqual(len(app.db.list_user_profiles()), 0)
+                self.assertIsNone(app.db.get_state("sleep_consolidation_queue"))
+                r_rag = await client.get("/api/memories/search", params={"q": "疯狂星期四"})
+                self.assertEqual(r_rag.status_code, 200)
+                self.assertEqual(len(r_rag.json()["hits"]), 0)
+
+                # 校验原始聊天记录与中期笔记正文得以保留（仅去掉人物标签）
+                counts = app.db.get_table_counts()
+                self.assertEqual(counts["messages"], 1)
+                self.assertEqual(counts["plans"], 1)
+                plans = app.db.list_pending_plans()
+                self.assertEqual(plans[0].content, "周末提醒大家看比赛")
+                self.assertEqual(plans[0].person_ids, [])
+
+                # 校验写入了调试台审计事件
+                recent_events = app.state.console.list_recent_events(limit=5)
+                self.assertTrue(any(ev["action"] == "memory_purge_all" for ev in recent_events))
         finally:
             await server.stop()
             await app.stop()

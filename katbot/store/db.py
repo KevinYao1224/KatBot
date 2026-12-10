@@ -1547,6 +1547,58 @@ class KatBotDB:
             "plans_untagged": plans_updated,
         }
 
+    def purge_all_memories_and_profiles(
+        self,
+        *,
+        include_memories: bool = True,
+        include_profiles: bool = True,
+        clear_midterm_person_tags: bool = True,
+        clear_sleep_queue: bool = True,
+    ) -> dict[str, int]:
+        """一键原子清理全部 RAG 长期记忆（含 user/group/self 全部状态与 FTS5 索引）、人物印象档案及待整理睡眠队列。"""
+        with self.atomic():
+            memories_deleted = 0
+            tags_deleted = 0
+            if include_memories:
+                tags_deleted = int(
+                    self._conn.execute("SELECT COUNT(*) AS cnt FROM memory_person_tags").fetchone()["cnt"]
+                )
+                memories_deleted = int(
+                    self._conn.execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()["cnt"]
+                )
+                self._conn.execute("DELETE FROM memory_person_tags")
+                self._conn.execute("DELETE FROM memories")
+                self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+
+            profiles_deleted = 0
+            if include_profiles:
+                profiles_deleted = int(
+                    self._conn.execute("SELECT COUNT(*) AS cnt FROM user_profiles").fetchone()["cnt"]
+                )
+                self._conn.execute("DELETE FROM user_profiles")
+
+            plans_untagged = 0
+            if clear_midterm_person_tags and (include_memories or include_profiles):
+                cur = self._conn.execute(
+                    "UPDATE plans SET person_ids_json = '[]' WHERE person_ids_json != '[]'"
+                )
+                plans_untagged = int(cur.rowcount or 0)
+
+            sleep_queue_cleared = 0
+            if clear_sleep_queue:
+                cur = self._conn.execute(
+                    "DELETE FROM runtime_state WHERE key = 'sleep_consolidation_queue'"
+                )
+                sleep_queue_cleared = int(cur.rowcount or 0)
+
+        return {
+            "memories_deleted": memories_deleted,
+            "tags_deleted": tags_deleted,
+            "profiles_deleted": profiles_deleted,
+            "plans_untagged": plans_untagged,
+            "sleep_queue_cleared": sleep_queue_cleared,
+        }
+
     def list_active_memory_embeddings(
         self, *, limit: int = 2000
     ) -> list[tuple[MemoryItem, bytes]]:

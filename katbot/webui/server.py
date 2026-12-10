@@ -623,6 +623,39 @@ class WebUIServer:
                 await self._write_json(writer, 200, {"ok": True, **counts})
                 return
 
+            if path == "/api/memories/purge_all":
+                include_memories = bool(payload.get("include_memories", True))
+                include_profiles = bool(payload.get("include_profiles", True))
+                clear_midterm_tags = bool(payload.get("clear_midterm_person_tags", True))
+                clear_sleep_queue = bool(payload.get("clear_sleep_queue", True))
+                if not (include_memories or include_profiles or clear_sleep_queue):
+                    await self._write_json(
+                        writer,
+                        400,
+                        {"error": "至少选择一项需要清空的内容（长期记忆 / 人物印象档案 / 待整理睡眠队列）"},
+                    )
+                    return
+                counts = self._app.db.purge_all_memories_and_profiles(
+                    include_memories=include_memories,
+                    include_profiles=include_profiles,
+                    clear_midterm_person_tags=clear_midterm_tags,
+                    clear_sleep_queue=clear_sleep_queue,
+                )
+                self._app.state.console.record_event(
+                    action="memory_purge_all",
+                    changes={
+                        "include_memories": include_memories,
+                        "include_profiles": include_profiles,
+                        "clear_midterm_person_tags": clear_midterm_tags,
+                        "clear_sleep_queue": clear_sleep_queue,
+                        **counts,
+                    },
+                    notify_ai=False,
+                    source="webui",
+                )
+                await self._write_json(writer, 200, {"ok": True, **counts})
+                return
+
             if path == "/api/state/reset_adaptive":
                 res = self._app.state.reset_adaptive_controllers()
                 await self._write_json(writer, 200, {"ok": True, **res})

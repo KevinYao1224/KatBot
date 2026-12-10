@@ -107,6 +107,15 @@
       font-weight: 600;
     }
     .btn-primary:hover { background: #1d4ed8; }
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: var(--red);
+    }
+    .btn-danger:hover {
+      background: rgba(239, 68, 68, 0.24);
+      border-color: var(--red);
+    }
     .toggle-label {
       display: inline-flex;
       align-items: center;
@@ -872,9 +881,10 @@
       <div class="card">
         <div class="card-title">
           <span>长期记忆库浏览（支持直接作废或彻底删除受污染 RAG 条目）</span>
-          <div class="row" style="gap:6px">
+          <div class="row" style="gap:6px;flex-wrap:wrap">
             <span id="mem-count-badge" class="badge b-blue">0 条</span>
-            <button class="btn" id="btn-mem-purge-person" style="padding:3px 9px;font-size:12px;border-color:rgba(248,113,113,0.45);color:var(--red)">清理全部人物记忆与档案</button>
+            <button class="btn" id="btn-mem-purge-person" title="仅清空 user 作用域及带人物标签的长期记忆与人物档案，保留纯群聊/自身记忆" style="padding:3px 9px;font-size:12px;border-color:rgba(248,113,113,0.45);color:var(--red)">仅清理人物记忆与档案</button>
+            <button class="btn btn-danger" id="btn-mem-purge-all" title="彻底清空全部作用域 RAG 长期记忆（user/group/self，含归档/失效）、人物印象档案及待整理睡眠队列；保留原始聊天记录与用量账本" style="padding:3px 9px;font-size:12px">清空全部 RAG 记忆与人物印象</button>
           </div>
         </div>
         <div id="mem-action-toast" class="feed-toast" style="margin-bottom:8px"></div>
@@ -1705,6 +1715,23 @@
         </div>
         <div id="toast-dbg-sleep-cons" class="feed-toast"></div>
       </div>
+
+      <div class="card" style="margin-bottom:14px;border-color:rgba(248,113,113,0.35)">
+        <div class="card-title">
+          <span>批量清空全部 RAG 长期记忆与人物印象（保留原始聊天记录）</span>
+          <span class="badge b-red">不可撤销 · 建议先备份 v3 状态包</span>
+        </div>
+        <div class="row" style="gap:14px;flex-wrap:wrap;margin-bottom:10px">
+          <label class="toggle-label"><input type="checkbox" id="dbg-purge-memories" checked /> 清空全部 RAG 长期记忆（user / group / self 全部状态及 FTS5 索引）</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-purge-profiles" checked /> 清空全部人物印象档案（user_profiles，同步移除中期笔记人物标签）</label>
+          <label class="toggle-label"><input type="checkbox" id="dbg-purge-sleep-queue" checked /> 清空待整理睡眠队列（防止当晚睡眠整理回写旧对话印象）</label>
+        </div>
+        <div class="row" style="gap:10px;flex-wrap:wrap">
+          <span class="muted" style="font-size:12px">保留原始聊天记录、会话游标、Token 账本与运行配置；群友下次发言时将按当前昵称自动重建干净档案。</span>
+          <button class="btn btn-danger" id="btn-dbg-purge-all">一键清空选中记忆与印象</button>
+        </div>
+        <div id="toast-dbg-purge-all" class="feed-toast"></div>
+      </div>
       <div class="grid-2">
         <div class="card">
           <div class="card-title">
@@ -2390,6 +2417,9 @@
     async function loadUsers() {
       const data = await api('/api/users');
       state.users = data.users || [];
+      if (state.selectedUserId && !state.users.some((u) => u.user_id === state.selectedUserId)) {
+        state.selectedUserId = null;
+      }
       renderUsersList();
       if (state.selectedUserId) {
         await loadUserDetail(state.selectedUserId);
@@ -2397,6 +2427,10 @@
         state.selectedUserId = state.users[0].user_id;
         renderUsersList();
         await loadUserDetail(state.selectedUserId);
+      } else {
+        $('user-detail-badge').className = 'badge b-muted';
+        $('user-detail-badge').textContent = '请选择用户';
+        $('user-detail').innerHTML = '<div class="empty">暂无已建档用户。</div>';
       }
     }
 
@@ -5281,11 +5315,74 @@
           const res = await postJson('/api/memories/purge_person', { include_profiles: true });
           showToast('mem-action-toast', true, `清理完成：已删人物记忆 ${res.memories_deleted} 条、人物档案 ${res.profiles_deleted} 份、标签 ${res.tags_deleted} 个`);
           await loadMemories();
+          await loadUsers();
           if ($('rag-query') && $('rag-query').value.trim()) await runRagSearch();
         } catch (e) {
           showToast('mem-action-toast', false, `清理失败：${e.message}`);
         }
       };
+    }
+
+    async function runPurgeAllMemoriesAndProfiles(opts, toastId, btnEl) {
+      const incMem = Boolean(opts.include_memories);
+      const incProf = Boolean(opts.include_profiles);
+      const clrSleep = Boolean(opts.clear_sleep_queue);
+      if (!incMem && !incProf && !clrSleep) {
+        showToast(toastId, false, '请至少勾选一项需要清空的内容。');
+        return;
+      }
+      const items = [];
+      if (incMem) items.push('全部 RAG 长期记忆（含 user/group/self 及已归档/失效条目与索引）');
+      if (incProf) items.push('全部人物印象档案（user_profiles）');
+      if (clrSleep) items.push('待整理的睡眠记忆队列（sleep_consolidation_queue）');
+      const ok = confirm(
+        `确定要彻底清空以下数据吗？\n\n• ${items.join('\n• ')}\n\n原始聊天记录、会话游标、Token 账本与配置将保留。\n此操作不可撤销（建议先在「配置台 → 记忆与状态备份」下载 v3 状态包）。`
+      );
+      if (!ok) return;
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await postJson('/api/memories/purge_all', {
+          include_memories: incMem,
+          include_profiles: incProf,
+          clear_midterm_person_tags: incMem || incProf,
+          clear_sleep_queue: clrSleep,
+        });
+        const parts = [];
+        if (incMem) parts.push(`长期记忆 ${res.memories_deleted} 条（标签 ${res.tags_deleted} 个）`);
+        if (incProf) parts.push(`人物档案 ${res.profiles_deleted} 份`);
+        if (res.plans_untagged) parts.push(`中期笔记去标签 ${res.plans_untagged} 条`);
+        if (clrSleep) parts.push(res.sleep_queue_cleared ? '待整理睡眠队列已清空' : '待整理睡眠队列原本为空');
+        showToast(toastId, true, `清空完成：${parts.join('、')}`);
+        await loadMemories();
+        await loadUsers();
+        await refreshActiveTab(false);
+        if (state.activeConsole === 'debug') await loadDebugConsole();
+        if ($('rag-query') && $('rag-query').value.trim()) await runRagSearch();
+      } catch (e) {
+        showToast(toastId, false, `清空失败：${e.message}`);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    }
+
+    if ($('btn-mem-purge-all')) {
+      $('btn-mem-purge-all').onclick = () => runPurgeAllMemoriesAndProfiles(
+        { include_memories: true, include_profiles: true, clear_sleep_queue: true },
+        'mem-action-toast',
+        $('btn-mem-purge-all'),
+      );
+    }
+
+    if ($('btn-dbg-purge-all')) {
+      $('btn-dbg-purge-all').onclick = () => runPurgeAllMemoriesAndProfiles(
+        {
+          include_memories: $('dbg-purge-memories')?.checked ?? true,
+          include_profiles: $('dbg-purge-profiles')?.checked ?? true,
+          clear_sleep_queue: $('dbg-purge-sleep-queue')?.checked ?? true,
+        },
+        'toast-dbg-purge-all',
+        $('btn-dbg-purge-all'),
+      );
     }
 
     $('btn-dbg-events-reload').onclick = loadDebugConsole;
