@@ -828,6 +828,7 @@ class BotState:
         )
         self.psyche.record_session_activity(
             sent_count=actual_sent_cnt,
+            steps=max(0, int(steps)),
             active_duration_sec=max(0.0, float(ended_at) - float(started_at)),
             session_effective_tokens=float(session_effective_tokens or 0.0),
             was_active=bool(was_active),

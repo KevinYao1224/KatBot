@@ -65,6 +65,8 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "window_5h_exit_pct",
         "comfort_waves_per_day",
         "idle_budget_share",
+        "drain_per_session",
+        "drain_per_loop",
         "drain_per_message",
         "drain_per_active_min",
         "drain_per_10k_tokens",
@@ -588,7 +590,13 @@ def apply_sanitized_payload_to_config(
                 coerced = max(1.0, min(12.0, float(coerced)))
             elif sec == "energy" and f == "idle_budget_share":
                 coerced = max(0.05, min(0.50, float(coerced)))
-            elif sec == "energy" and f in ("drain_per_message", "drain_per_active_min", "drain_per_10k_tokens"):
+            elif sec == "energy" and f in (
+                "drain_per_session",
+                "drain_per_loop",
+                "drain_per_message",
+                "drain_per_active_min",
+                "drain_per_10k_tokens",
+            ):
                 coerced = max(0.0, min(30.0, float(coerced)))
             elif sec == "calibration" and f in ("tokens_per_pt", "tokens_per_peek"):
                 coerced = max(0.0, min(500_000.0, float(coerced)))

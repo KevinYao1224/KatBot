@@ -670,10 +670,11 @@ class PsycheStateManager:
     def record_session_activity(
         self,
         *,
-        sent_count: int,
-        active_duration_sec: float,
-        session_effective_tokens: float,
-        was_active: bool,
+        sent_count: int = 0,
+        steps: int = 1,
+        active_duration_sec: float = 0.0,
+        session_effective_tokens: float = 0.0,
+        was_active: bool = False,
         mood_score: float | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -681,6 +682,7 @@ class PsycheStateManager:
         ms = mood_score if mood_score is not None else self.mood.evaluate(ts).score
         return self.energy_engine.record_session_activity(
             sent_count=sent_count,
+            steps=steps,
             active_duration_sec=active_duration_sec,
             session_effective_tokens=session_effective_tokens,
             was_active=was_active,

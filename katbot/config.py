@@ -68,8 +68,8 @@ class TransportConfig:
     send_interval_min_sec: float = 0.8  # 连发多条短句之间的最小拟人间隔
     send_interval_max_sec: float = 2.2
     # v1.9.0 Plane 1 拟人异步发射队列（PacedOutbox）节拍与温和刷屏保护
-    outbox_same_chat_min_sec: float = 2.0  # 同群批量连发相邻消息最小间隔（秒）
-    outbox_same_chat_max_sec: float = 5.5  # 同群批量连发相邻消息最大间隔（秒）
+    outbox_same_chat_min_sec: float = 1.0  # 同群批量连发相邻短句最小间隔（秒，贴近真人连敲回车节奏）
+    outbox_same_chat_max_sec: float = 2.8  # 同群批量连发相邻短句最大间隔（秒）
     outbox_cross_chat_min_sec: float = 0.8  # 跨群错峰发射最小间隔（秒）
     outbox_cross_chat_max_sec: float = 2.2  # 跨群错峰发射最大间隔（秒）
     outbox_extreme_stale_msgs: int = 12  # 温和保护：仅突发极端刷屏 >= N 条时取消同群剩余未发草稿（0 表示不取消）
@@ -464,11 +464,11 @@ class SessionConfig:
     max_duration_sec: float = 90.0  # 非活跃期单次清醒最长时长（90 秒）
     max_steps: int = 8  # 非活跃期单次 Session 最大步数（读写能力同活跃期一致，鼓励 1-2 步批处理收尾）
     soft_limit_ratio: float = 0.8  # 达到预算 80% 注入温和收尾提醒
-    max_messages_sent: int = 2  # 非活跃期单群最大发送消息条数（随口回一两句不进 ACTIVE）
-    rest_batch_max_messages: int = 4  # v1.9.0 非活跃期跨群批处理单轮总发言上限（单群仍受 max_messages_sent 限制）
+    max_messages_sent: int = 4  # 非活跃期单群最大发送消息条数（鼓励同话题拆成 2-3 条连发短句）
+    rest_batch_max_messages: int = 6  # v1.13.0 非活跃期跨群批处理单轮总发言上限（单群受 max_messages_sent 限制）
     active_max_duration_sec: float = 180.0  # ACTIVE 活跃连聊单次 Session 最长时长（3 分钟）
     active_max_steps: int = 20  # ACTIVE 活跃连聊单次 Session 最大步数
-    active_max_messages_sent: int = 8  # ACTIVE 活跃连聊单次允许连续发言 7-8 条
+    active_max_messages_sent: int = 10  # ACTIVE 活跃连聊单次允许连续多气泡发言（最高 10 条短句）
     default_listen_wait_sec: float = 18.0  # listen_chat 默认等待回复时间
     max_listen_wait_sec: float = 35.0  # listen_chat 允许的最大单次等待时间
     listen_debounce_sec: float = 2.5  # 连聊等待到首条新消息后的短防抖窗口
@@ -506,8 +506,10 @@ class EnergyConfig:
     # 拟人社交电量与 PFM 脉冲频率调制参数（Layer 2）
     comfort_waves_per_day: float = 4.5  # 生理舒适上限（每天最多满血水群波次，预算再宽裕也不变话痨）
     idle_budget_share: float = 0.22  # 休息期空转巡检最多占日均可用预算的比例（自动推导休息巡检倍率）
-    drain_per_message: float = 5.0  # 每发送 1 条消息消耗的社交电量点
-    drain_per_active_min: float = 2.5  # 活跃水群每持续 1 分钟消耗的社交电量点
+    drain_per_session: float = 3.0  # v1.13.0 每次有效交互 Session 消耗的基础社交电量点（1 步纯潜水仅 0.25x）
+    drain_per_loop: float = 2.2  # v1.13.0 每个 Agent Loop 步数消耗的社交电量点（与拆句条数解耦，鼓励连发短句）
+    drain_per_message: float = 0.0  # 兼容旧配置字段（v1.13.0 起不再按发言条数扣电，避免惩罚拆句连发）
+    drain_per_active_min: float = 1.5  # 活跃水群每持续 1 分钟消耗的社交电量点
     drain_per_10k_tokens: float = 0.8  # 每消耗 1 万等效 Token 的轻微认知消耗（让纯潜水几乎不掉电）
     # 四级精力分段阈值（作用于拟人社交电量）
     abundant_threshold: float = 0.70
@@ -516,9 +518,9 @@ class EnergyConfig:
     # 社交电量滞回小憩充能锁（<= 15% 进入小憩 -> >= 70% 满血出关）
     recharge_enter_pct: float = 15.0
     recharge_exit_pct: float = 70.0
-    # 极简 15 分钟防刷屏刹车（与社交电量正交）
-    chatter_soft_msgs_15m: int = 6
-    chatter_hard_msgs_15m: int = 10
+    # 兼容旧配置字段（v1.13.0 起已移除 15 分钟防刷屏刹车，不再额外截断发言配额）
+    chatter_soft_msgs_15m: int = 0
+    chatter_hard_msgs_15m: int = 0
     # 心情条与长期均值死区负反馈参数（死区内零梯度保留个性，越界平滑拉回）
     mood_baseline: float = 50.0
     mood_half_life_hours: float = 4.0

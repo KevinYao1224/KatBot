@@ -17,7 +17,7 @@
 
 {{skills_section}}
 
-请决定下一步（无论休息还是活跃都可用同一套批读/批发/记事能力；不代表每个群都要回复）：
-- 跨群回复或混排贴表情/戳一戳后收尾：1 步调 `send_message(messages=[{chat_id,text,reply_to,react}], and_close=true, notes={...})`（纯 `react`/`poke` 不占文字配额，跨支线填 `reply_to="mN"`）；
-- 都不想发言但有值得记 1–3 天的群话题/人物近况，或只想轻互动潜水：直接 `close_session(react=..., notes={add/boost/drop})`（纯潜水备忘可留空）；
+请决定下一步（既然已唤醒，看到有趣的话题或槽点哪怕没人 @ 也鼓励顺手接茬；同话题拆成 2–3 条连发短句不额外耗步数或电量）：
+- 发言/同话题连发短句/跨群混排并收尾：1 步调 `send_message(messages=[{chat_id,text,reply_to,react}], and_close=true, notes={...})`（同群同话题鼓励放 2–3 条拆句短气泡分别表达反应/观点/补刀，纯 `react`/`poke` 不占配额，跨支线填 `reply_to="mN"`）；
+- 确实插不上话或纯刷屏无聊时：直接 `close_session(react=..., notes={add/boost/drop})` 贴表情或潜水（纯潜水备忘可留空）；
 - 想批量翻/速览多群前文、深查长期记忆或私聊 1v1 连聊：调 `read_chat(chat_ids=[...])` / `memory` / `listen_chat`。

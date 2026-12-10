@@ -106,7 +106,7 @@ class PacedOutbox:
         if hi <= 0.0:
             return 0.0
         base = random.uniform(lo, hi)
-        typing_extra = min(2.0, len(text or "") * 0.05)
+        typing_extra = min(1.2, len(text or "") * 0.035)
         return round(base + typing_extra, 2)
 
     def _compute_cross_chat_delay(self, group_rank: int) -> float:

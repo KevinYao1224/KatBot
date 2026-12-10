@@ -1025,15 +1025,15 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(snap_recovered.recharging)
             self.assertGreaterEqual(snap_recovered.energy, 0.70)
 
-            # 6. 验证 15 分钟极简防刷屏刹车（与 Token 精力正交）
+            # 6. v1.13.0 验证已移除 15 分钟防刷屏刹车：高频发言不再强制把配额压成 1
             t_brake = t0 + 70 * 60
             app.state.psyche.energy_engine.record_sent_messages(
-                [t_brake - 120 + i * 10 for i in range(cfg.energy.chatter_hard_msgs_15m)],
+                [t_brake - 120 + i * 10 for i in range(12)],
                 now=t_brake,
             )
             snap_brake = app.state.psyche.energy_engine.evaluate(t_brake)
-            self.assertTrue(snap_brake.chatter_throttled)
-            self.assertLessEqual(snap_brake.effective_max_messages, 1)
+            self.assertFalse(snap_brake.chatter_throttled)
+            self.assertEqual(snap_brake.effective_max_messages, cfg.session.max_messages_sent)
         finally:
             await app.stop()
 

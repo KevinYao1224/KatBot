@@ -145,6 +145,7 @@ def _build_wake_reason_text(
     elif mode == "active":
         guidance = (
             f"（{prefix}当前处于 ACTIVE，单轮配额≤{total_cap}条；支持多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池，"
+            "没人 @ 也可积极顺着在聊的话题插话，同一话题鼓励拆成 2-3 条不同角度短句放进同一 messages 批包连发；"
             "私聊 1v1 或明确追问可 listen_chat；默认保持 ACTIVE 30s 巡检，想歇十几秒选 next_mode='active_soon'，聊尽兴或冷场选 next_mode='rest' 下线蓄电）"
         )
     else:
@@ -156,7 +157,8 @@ def _build_wake_reason_text(
         listen_hint = "私聊 1v1 期待对方紧接着回复时可 listen_chat；" if is_private else ""
         guidance = (
             f"（{prefix}与活跃期共享同一套多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池能力"
-            f"[{quota_desc}]；{listen_hint}优先 1–2 步高效处理完后按 next_mode='rest' 回归休息节律，"
+            f"[{quota_desc}]；既然已醒，看到有聊头的话题哪怕没人 @ 也鼓励顺手接茬，同一话题可拆成 2-3 条短句放进同一 messages 批包连发（不额外耗步数或电量）；"
+            f"{listen_hint}优先 1–2 步处理完后按 next_mode='rest' 回归休息节律，"
             "若撞上想连续对聊的话题可带 enter_active=true 或 next_mode='active'/'active_soon' 转入活跃）"
         )
 

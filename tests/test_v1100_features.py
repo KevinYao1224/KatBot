@@ -97,6 +97,7 @@ class V1100FeaturesTests(unittest.IsolatedAsyncioTestCase):
             eng.record_usage(role="main", model="qwen3.8-flash", prompt_tokens=50_000, now=t_chat)
             res_act = eng.record_session_activity(
                 sent_count=7,
+                steps=18,
                 active_duration_sec=480.0,
                 session_effective_tokens=50_000.0,
                 was_active=True,
@@ -156,7 +157,7 @@ class V1100FeaturesTests(unittest.IsolatedAsyncioTestCase):
         app = KatBotApp(cfg, transport=transport, llm=MockLLMClient(), capabilities=[])
         try:
             eng = app.state.psyche.energy_engine
-            t0 = datetime.datetime(2026, 12, 10, 10, 0, 0).timestamp()
+            t0 = time.time() - 2000.0
 
             # 连续两波突发把 5h 窗口打穿至 <10%（先扣 140k，1 小时后再扣 130k）
             # 先按当前 month_health 算出实际 eff_5h 上限
@@ -212,7 +213,7 @@ class V1100FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 )
                 eng.record_usage(role="main", model="expensive-pro", prompt_tokens=180_000, now=tw + 60)
                 eng.record_session_activity(
-                    sent_count=8, active_duration_sec=240.0, session_effective_tokens=180_000.0, was_active=True, now=tw + 60
+                    sent_count=8, steps=16, active_duration_sec=240.0, session_effective_tokens=180_000.0, was_active=True, now=tw + 60
                 )
 
             adapted = eng.evaluate(t0 + 6 * 3600.0)
@@ -254,7 +255,7 @@ class V1100FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 )
                 eng_a.record_usage(role="main", model="qwen3.8-flash", prompt_tokens=90_000, now=ti + 30)
                 eng_a.record_session_activity(
-                    sent_count=8, active_duration_sec=240.0, session_effective_tokens=90_000.0, was_active=True, now=ti + 30
+                    sent_count=8, steps=16, active_duration_sec=240.0, session_effective_tokens=90_000.0, was_active=True, now=ti + 30
                 )
 
             mgr_a = ConfigPackManager(cfg_a, db=app_a.db)
@@ -317,7 +318,7 @@ class V1100FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 ti = t0 + i * 300
                 eng_d.record_usage(role="main", model="qwen3.8-flash", prompt_tokens=30_000, now=ti)
                 eng_d.record_session_activity(
-                    sent_count=8, active_duration_sec=240.0, session_effective_tokens=30_000.0, was_active=True, now=ti
+                    sent_count=8, steps=16, active_duration_sec=240.0, session_effective_tokens=30_000.0, was_active=True, now=ti
                 )
             local_tpp_before = eng_d.calibrator.snapshot().tokens_per_pt
             self.assertLess(local_tpp_before, 900.0)

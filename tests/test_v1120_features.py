@@ -68,12 +68,12 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
     async def test_1_version_and_unified_policy_matrix_all_wake_reasons(self) -> None:
-        """验证版本号为 1.12.0，且全部 8 种 WakeReason 在 RESTING/ACTIVE 下都共享统一能力与视野。"""
-        self.assertEqual(__version__, "1.12.0")
+        """验证版本号为 1.13.0，且全部 8 种 WakeReason 在 RESTING/ACTIVE 下都共享统一能力与视野。"""
+        self.assertEqual(__version__, "1.13.0")
         cfg = _make_v1120_config(self._tmp_dir / "t1", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
         try:
-            # RESTING 下的全部 8 种唤醒
+            # RESTING 下的全部 8 种唤醒（v1.13.0 默认单群 4 / 跨群 6，鼓励连发短句）
             app.rhythm.state = RhythmState.RESTING
             psyche_rest = app.state.evaluate_psyche()
             for reason in WakeReason:
@@ -89,15 +89,11 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pol.preview_msgs_per_chat, 10)
                 self.assertEqual(pol.preview_chars_per_chat, 900)
                 self.assertIn("多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池", pol.wake_reason_text)
-                if reason == WakeReason.SPECIAL_PRIVATE:
-                    # 私聊在休息期单群上限提升为 3，匹配 listen_chat 限次
-                    self.assertEqual(pol.per_chat_max_messages, 3)
-                    self.assertEqual(pol.total_max_messages, 4)
-                else:
-                    self.assertEqual(pol.per_chat_max_messages, 2)
-                    self.assertEqual(pol.total_max_messages, 4)
+                self.assertIn("2-3 条短句", pol.wake_reason_text)
+                self.assertEqual(pol.per_chat_max_messages, 4)
+                self.assertEqual(pol.total_max_messages, 6)
 
-            # 私聊 AT_BOT 也拿到 per_chat=3
+            # 私聊 AT_BOT 也拿到 per_chat=4, total=6
             pol_dm = resolve_session_policy(
                 signal=WakeSignal(
                     reason=WakeReason.AT_BOT,
@@ -109,10 +105,10 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                 cfg=cfg,
             )
             self.assertTrue(pol_dm.is_private_wake)
-            self.assertEqual(pol_dm.per_chat_max_messages, 3)
-            self.assertEqual(pol_dm.total_max_messages, 4)
+            self.assertEqual(pol_dm.per_chat_max_messages, 4)
+            self.assertEqual(pol_dm.total_max_messages, 6)
 
-            # ACTIVE 下的全部 8 种唤醒：默认退场维持 active，保留 ACTIVE_CYCLE 原有描述并带批处理引导
+            # ACTIVE 下的全部 8 种唤醒：默认退场维持 active，默认配额 10，保留 ACTIVE_CYCLE 原有描述并带连发短句引导
             app.rhythm.enter_active()
             psyche_act = app.state.evaluate_psyche()
             for reason in WakeReason:
@@ -121,6 +117,7 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pol.mode, "active")
                 self.assertTrue(pol.is_active)
                 self.assertEqual(pol.default_next_mode, "active")
+                self.assertEqual(pol.total_max_messages, 10)
                 self.assertIn("多群批读/跨群错峰回复/混排贴表情或戳一戳及退场 notes 维护中期记忆池", pol.wake_reason_text)
                 if reason == WakeReason.ACTIVE_CYCLE:
                     self.assertIn("自然上线刷刷群水一会儿", pol.wake_reason_text)
@@ -128,8 +125,10 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             await app.stop()
 
     async def test_2_single_and_batch_send_share_exact_per_chat_and_total_caps(self) -> None:
-        """验证单发 send_message 与批量 send_message(messages=[...]) 在 RESTING 下共用 (per_chat=2, total=4) 口径。"""
+        """验证单发 send_message 与批量 send_message(messages=[...]) 在 RESTING 下共用 (per_chat, total) 口径。"""
         cfg = _make_v1120_config(self._tmp_dir / "t2", self._repo_root)
+        cfg.session.max_messages_sent = 2
+        cfg.session.rest_batch_max_messages = 4
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
         try:
@@ -172,8 +171,10 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             await app.stop()
 
     async def test_3_private_dm_resting_allows_3_messages_in_same_chat(self) -> None:
-        """验证 RESTING 下私聊唤醒允许在同一私聊中连发 3 条，不再在第 3 条提前被 2 条群聊上限截断。"""
+        """验证 RESTING 下即使群单群配额调低为 2，私聊唤醒仍至少允许同私聊连发 3 条。"""
         cfg = _make_v1120_config(self._tmp_dir / "t3", self._repo_root)
+        cfg.session.max_messages_sent = 2
+        cfg.session.rest_batch_max_messages = 4
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
         try:
@@ -298,6 +299,59 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             pending = app.state.console.list_pending_events()
             self.assertEqual(len(pending), 1)
             self.assertIn("ACTIVE", pending[0]["console_message"])
+        finally:
+            await app.stop()
+
+    async def test_6_v1130_session_loop_drain_decoupled_from_msg_count_and_no_chatter_brake(self) -> None:
+        """验证 v1.13.0：社交耗电按 Session+Loop 步数结算（1 句与连发 4 句完全同耗电），且移除 15m 防刷屏刹车。"""
+        import time
+
+        cfg = _make_v1120_config(self._tmp_dir / "t6", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
+        try:
+            eng = app.state.psyche.energy_engine
+            t0 = time.time()
+
+            # 1. 同一步数（steps=1）发 1 条长话 vs 拆成 4 条短句连发 -> 耗电必须完全一致！
+            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
+            r_1msg = eng.record_session_activity(
+                sent_count=1, steps=1, active_duration_sec=5.0, session_effective_tokens=4000.0, was_active=False, now=t0
+            )
+            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
+            r_4msg = eng.record_session_activity(
+                sent_count=4, steps=1, active_duration_sec=5.0, session_effective_tokens=4000.0, was_active=False, now=t0
+            )
+            self.assertAlmostEqual(r_1msg["social_drain"], r_4msg["social_drain"], places=4)
+            self.assertAlmostEqual(r_1msg["battery_after"], r_4msg["battery_after"], places=4)
+
+            # 2. 更多 Agent Loop 步数（steps=5 vs steps=1）显著消耗更多社交电量
+            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
+            r_5steps = eng.record_session_activity(
+                sent_count=1, steps=5, active_duration_sec=15.0, session_effective_tokens=4000.0, was_active=False, now=t0
+            )
+            self.assertGreater(r_5steps["social_drain"], r_1msg["social_drain"] * 2.0)
+
+            # 3. 1 步纯潜水巡检（sent_count=0, steps=1, was_active=False）仍保持极轻耗电 (< 1.5 点)
+            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
+            r_peek = eng.record_session_activity(
+                sent_count=0, steps=1, active_duration_sec=2.0, session_effective_tokens=4000.0, was_active=False, now=t0
+            )
+            self.assertLess(r_peek["social_drain"], 1.5)
+            self.assertTrue(r_peek["is_idle_peek"])
+
+            # 4. 15 分钟内发 20 条也不触发防刷屏刹车，不截断配额
+            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
+            eng.record_sent_messages([t0 - 100 + i * 3 for i in range(20)], now=t0)
+            snap = eng.evaluate(t0)
+            self.assertFalse(snap.chatter_throttled)
+            self.assertEqual(snap.effective_max_messages, cfg.session.max_messages_sent)
+            self.assertEqual(snap.effective_max_messages, 4)
+
+            # 5. System Prompt 含积极插话与同话题连发短句引导，且严守 < 1250 字符红线
+            sp = app.context_builder.build_system_prompt()
+            self.assertLess(len(sp), 1250)
+            self.assertIn("同群同话题连发", sp)
+            self.assertIn("哪怕没人 @ 也鼓励自然插话", sp)
         finally:
             await app.stop()
 

@@ -1610,7 +1610,7 @@ def register_chat_tools(
                         "action": {"type": "string", "enum": ["open", "up", "skim", "ref", "list"]},
                         "chat_id": {"type": "string"},
                         "chat_ids": {"type": "array", "items": {"type": "string"}},
-                        "target": {"type": "string", "description": "skim时间/f1/r1"},
+                        "target": {"type": "string", "description": "skim时间;ref填f1/r1"},
                         "mode": {"type": "string", "enum": ["browse", "skim"]},
                         "page": {"type": "integer"},
                         "memo": {"type": "string"},

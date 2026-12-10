@@ -1148,14 +1148,15 @@ class TokenEnergyEngine:
     def record_session_activity(
         self,
         *,
-        sent_count: int,
-        active_duration_sec: float,
-        session_effective_tokens: float,
-        was_active: bool,
+        sent_count: int = 0,
+        steps: int = 1,
+        active_duration_sec: float = 0.0,
+        session_effective_tokens: float = 0.0,
+        was_active: bool = False,
         mood_score: float = 50.0,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Session 结束时按真实社交耗神度结算放电，并驱动在线成本自校准器更新单耗。"""
+        """Session 结束时按 Session 次数 + Agent Loop 步数结算放电（与拆句条数解耦），并驱动单耗自校准。"""
         ts = now if now is not None else time.time()
         st = self._load_battery(ts)
         cal_before = self.calibrator.snapshot(ts)
@@ -1176,14 +1177,23 @@ class TokenEnergyEngine:
             is_active=was_active,
         )
 
-        # 社交行为耗电（Token 认知部分已在 record_usage 实时扣除，此处只算发言 + 活跃时长，零重复扣电）
-        w_msg = max(0.0, float(getattr(self._cfg, "drain_per_message", 5.0)))
-        w_min = max(0.0, float(getattr(self._cfg, "drain_per_active_min", 2.5)))
+        # v1.13.0 社交行为耗电：按 Session 次数 + Agent Loop 步数 + 活跃时长结算，
+        # 不再按发言气泡条数惩罚（拆成 2-4 条连发短句与发 1 条长话耗电完全相同）；
+        # Token 认知部分已在 record_usage 实时扣除，零重复扣电。
+        w_sess = max(0.0, float(getattr(self._cfg, "drain_per_session", 3.0)))
+        w_loop = max(0.0, float(getattr(self._cfg, "drain_per_loop", 2.2)))
+        w_min = max(0.0, float(getattr(self._cfg, "drain_per_active_min", 1.5)))
         w_tok = max(0.0, float(getattr(self._cfg, "drain_per_10k_tokens", 0.8)))
         mood_drain_mult = max(0.85, min(1.15, 1.0 - (float(mood_score) - 50.0) / 333.0))
 
-        act_min = max(0.0, float(active_duration_sec) / 60.0) if was_active else 0.0
-        social_drain = (max(0, int(sent_count)) * w_msg + act_min * w_min) * mood_drain_mult
+        loop_steps = max(0, int(steps))
+        is_quick_peek = (not was_active) and (int(sent_count) == 0) and (loop_steps <= 1)
+        if is_quick_peek:
+            # 1 步纯潜水巡检：极轻耗电（保留“纯潜水几乎不掉电”）
+            social_drain = (w_sess * 0.25) * mood_drain_mult
+        else:
+            act_min = max(0.0, float(active_duration_sec) / 60.0) if was_active else 0.0
+            social_drain = (w_sess + loop_steps * w_loop + act_min * w_min) * mood_drain_mult
         social_drain = min(65.0, social_drain)
 
         tok_drain_already = min(25.0, (max(0.0, float(session_effective_tokens)) / 10_000.0) * w_tok * mood_drain_mult)
@@ -1195,7 +1205,7 @@ class TokenEnergyEngine:
             evolved.recharging = True
         self._save_battery(evolved)
 
-        is_idle_peek = (not was_active) and (int(sent_count) == 0) and (total_drain < 2.0)
+        is_idle_peek = is_quick_peek
         cal_after = self.calibrator.record_session(
             session_tokens=session_effective_tokens,
             battery_drained=total_drain,
@@ -1584,22 +1594,13 @@ class TokenEnergyEngine:
             eff_steps = 5 if is_admin_wake else 4
             tier_desc = "电量告急（进入省电休整，仅响应开发者私聊或群内@）"
 
-        # 15 分钟极简防刷屏刹车（与社交电量正交）
+        # v1.13.0：已移除 15 分钟防刷屏刹车（由单轮配额 + 社交电量 + 5h/月预算统一节流，不再额外截断连发短句）
         chatter_throttled = False
-        if not month_exhausted and msgs_15m >= self._cfg.chatter_hard_msgs_15m:
-            chatter_throttled = True
-            cap = 3 if is_active else 1
-            eff_msgs = min(eff_msgs, max(1 if is_admin_wake else 0, cap))
-        elif not month_exhausted and msgs_15m >= self._cfg.chatter_soft_msgs_15m:
-            chatter_throttled = True
-            eff_msgs = max(1 if is_admin_wake else 0, eff_msgs - 1)
-
-        chatter_hint = f"，近15分钟已说{msgs_15m}句请略克制" if chatter_throttled else ""
         health_pct = round(b1["month_health"] * 100.0)
         label = (
             f"{round(energy * 100):.0f}%（{tier_desc} · "
             f"社交电量{round(battery_pct):.0f}% / 5h窗口{round(b1['window_5h_pct']):.0f}% / "
-            f"月健康度{health_pct}%{chatter_hint}）"
+            f"月健康度{health_pct}%）"
         )
 
         month_raw_ratio = max(0.0, min(1.0, b1["rem_month"] / max(1.0, float(b1["monthly_eff"]))))
