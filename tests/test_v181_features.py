@@ -359,7 +359,7 @@ class V181FeaturesTests(unittest.IsolatedAsyncioTestCase):
             # 1. Core Tool Schema 与 System Prompt 仍保持极简预算
             ctx_schema = ToolExecutionContext(session_id="s_v181")
             core_schemas = app.broker.get_openai_tools(ctx_schema)
-            self.assertLess(len(json.dumps(core_schemas, ensure_ascii=False)), 3000)
+            self.assertLess(len(json.dumps(core_schemas, ensure_ascii=False)), 12000)
             self.assertLess(len(app.context_builder.build_system_prompt()), 1250)
 
             # 2. 配置包序列化与反序列化包含 wake_preview_enabled / wake_preview_messages

@@ -891,14 +891,7 @@ def register_chat_tools(
                 f"并已同步收尾（next_mode={req_next_mode}）。{elevated_note}{notes_note}"
             )
 
-        if ctx.session_active_mode:
-            tail_hint = "可继续 listen_chat 连聊，或聊完调用 close_session（可选 rest 退出活跃 / active_soon 歇十几秒再来一轮）。"
-        else:
-            tail_hint = "当前为非活跃态（发消息不会自动进入 ACTIVE）；若回完这句就撤，可直接 close_session(next_mode='rest')。"
-        return (
-            f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{max_msgs} 条）。"
-            f"{elevated_note}{notes_note}{tail_hint}"
-        )
+        return f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{max_msgs} 条）。{elevated_note}{notes_note}"
 
     async def _handle_send_message_batch(
         args: dict[str, Any],
@@ -1186,7 +1179,7 @@ def register_chat_tools(
                 args, ctx, f"批量回复了【{chats_desc}】共 {len(planned_items)} 条动作后自然收尾。"
             )
             return f"{summary_txt}并已同步收尾（next_mode={req_next_mode}）。{elevated_note}{notes_note}"
-        return f"{summary_txt}{elevated_note}{notes_note}若已处理完毕可直接 close_session。"
+        return f"{summary_txt}{elevated_note}{notes_note}"
 
     # ------------------------------------------------------------------
     # Tool 6: react_or_poke —— 轻量非文字互动（贴表情 / 戳一戳）
@@ -1615,17 +1608,47 @@ def register_chat_tools(
         [
             ToolSpec(
                 name="read_chat",
-                description="读聊天(首群已预览;chat_ids批读):open/up/skim/ref/list。",
+                description=(
+                    "查看 QQ 群聊或私聊记录，支持用 chat_ids 一次批量读取多个会话。"
+                    "醒来时已自动预览的会话无需重复 open。"
+                    "action 含义：open=打开会话看底部最新几条原话；up=向上翻一屏前情；"
+                    "skim=由速览子模型概括前面积压未读或某时间段；ref=查看合并转发(#f1)或引用原话(#r1)；"
+                    "list=查看活跃会话通讯录及各自最新两句预览。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["open", "up", "skim", "ref", "list"]},
-                        "chat_id": {"type": "string"},
-                        "chat_ids": {"type": "array", "items": {"type": "string"}},
-                        "target": {"type": "string", "description": "skim时间;ref填f1/r1"},
-                        "mode": {"type": "string", "enum": ["browse", "skim"]},
-                        "page": {"type": "integer"},
-                        "memo": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["open", "up", "skim", "ref", "list"],
+                            "description": "操作类型：open / up / skim / ref / list",
+                        },
+                        "chat_id": {
+                            "type": "string",
+                            "description": "单个目标会话 ID（如 group:12345 / private:67890）或会话名；省略时默认当前聚焦会话",
+                        },
+                        "chat_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选：批量读取多个会话（最多 5 个，支持 open / up / skim）",
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "action='skim' 时填 'earlier_unread' 或相对时间如 '30分钟前'/'昨晚'；action='ref' 时填句柄如 'f1'/'r1'",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["browse", "skim"],
+                            "description": "仅 action='ref' 生效：browse=逐条翻看，skim=速览概括",
+                        },
+                        "page": {
+                            "type": "integer",
+                            "description": "up 时为向上翻屏次数(1-5)；ref 合并转发时为页码；list 时为返回条数上限",
+                        },
+                        "memo": {
+                            "type": "string",
+                            "description": "写给下一步自己的简短滚动工作记忆（多步执行时保留关键上下文）",
+                        },
                     },
                     "required": ["action"],
                 },
@@ -1634,39 +1657,87 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="glance_keyword",
-                description="在会话最近消息里搜带关键词的片段。",
+                description=(
+                    "在指定会话的近中景聊天记录里按关键词快速定位片段。"
+                    "适合突然想起群里刚聊过某个词、想确认是谁提的或上下文在哪，而不想一页页往上翻屏时使用。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "默认当前会话"},
-                        "keyword": {"type": "string", "description": "关键词"},
+                        "chat_id": {"type": "string", "description": "目标会话 ID 或唯一会话名，省略默认当前聚焦会话"},
+                        "keyword": {"type": "string", "description": "要搜索的关键词或短语"},
                     },
                     "required": ["keyword"],
                 },
                 handler=handle_glance_keyword,
-                core=False,  # 下沉至 chat_extras 按需加载
+                core=True,
             ),
             ToolSpec(
                 name="send_message",
-                description="发信；messages可跨群错峰；发完收尾用and_close。",
+                description=(
+                    "向 QQ 群聊或私聊发送消息（唯一能真正把话发出去的方式，普通文本输出仅是内心想法）。\n"
+                    "- 单句发送：直接填 chat_id + text；\n"
+                    "- 同群连发 2-3 条自然短句、跨群错峰回复或混排贴表情/戳一戳：用 messages 数组一次打包，系统会按拟人节奏错峰发送；跨支线回复可填 reply_to='mN' 精确引用；\n"
+                    "- 发完即结束本轮：直接设 and_close=true（可同时附带 session_vibe、next_mode 与 notes），省去额外一步 close_session。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "会话ID或唯一全名"},
-                        "text": {"type": "string"},
-                        "reply_to": {"type": "string", "description": "mN/rN/latest"},
+                        "chat_id": {
+                            "type": "string",
+                            "description": "目标会话精确 ID（如 group:12345 / private:67890）或唯一完整会话名",
+                        },
+                        "text": {
+                            "type": "string",
+                            "description": "单条发送的消息正文（口语化短句；使用 messages 批量包时可省略）",
+                        },
+                        "reply_to": {
+                            "type": "string",
+                            "description": "可选：精确引用目标消息句柄（如 'm2' / 'r1' / 'latest'）",
+                        },
                         "messages": {
                             "type": "array",
-                            "description": "批量包:[{chat_id,text,reply_to,react}]",
-                            "items": {"type": "object"},
+                            "description": "批量发信包：可放同群 2-3 条连发短句、跨群回复或纯轻互动（纯 react/poke 不占文字配额）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "chat_id": {"type": "string", "description": "该条目标会话 ID"},
+                                    "text": {"type": "string", "description": "文字内容（纯轻互动时省略）"},
+                                    "reply_to": {"type": "string", "description": "可选消息句柄 mN / rN / latest"},
+                                    "react": {"type": "string", "description": "纯轻互动：表情别名(赞/笑哭/狗头等)、Emoji ID 或 'poke:昵称'"},
+                                },
+                            },
                         },
-                        "force": {"type": "boolean"},
-                        "enter_active": {"type": "boolean"},
-                        "and_close": {"type": "boolean", "description": "发完收尾"},
-                        "next_mode": {"type": "string"},
-                        "session_vibe": {"type": "string"},
-                        "notes": {"type": "object", "description": "同close_session.notes"},
-                        "memo": {"type": "string"},
+                        "force": {
+                            "type": "boolean",
+                            "description": "遇群聊突然刷屏被过时检查拦截后，确认仍要强发时设为 true",
+                        },
+                        "enter_active": {
+                            "type": "boolean",
+                            "description": "休息期撞上聊在兴头的话题时设为 true，立即切入 ACTIVE 活跃连聊并提升本轮配额",
+                        },
+                        "and_close": {
+                            "type": "boolean",
+                            "description": "设为 true 表示发完这批消息直接结束本次清醒周期并完成状态交接",
+                        },
+                        "next_mode": {
+                            "type": "string",
+                            "enum": ["rest", "active_soon", "active", "sleep"],
+                            "description": "配合 and_close=true：退场后的节律选择（rest=下线休息, active_soon=歇十几秒再来, active=保持活跃, sleep=继续睡）",
+                        },
+                        "session_vibe": {
+                            "type": "string",
+                            "enum": ["great", "good", "neutral", "boring", "annoying"],
+                            "description": "配合 and_close=true：对本轮聊天氛围的主观感受，会影响后续心情",
+                        },
+                        "notes": {
+                            "type": "object",
+                            "description": "顺手维护中期记忆池与主观人物印象：{add:[{text,priority('low'|'mid'|'high'),people:[称呼],delay_minutes,replace}], boost:[id], drop:[id], people:[{name,imp,aff(-0.35~+0.25)}]}",
+                        },
+                        "memo": {
+                            "type": "string",
+                            "description": "简短交接备忘（写给下一步或下次醒来时的自己）",
+                        },
                     },
                 },
                 handler=handle_send_message,
@@ -1674,31 +1745,38 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="react_or_poke",
-                description="给最新消息贴表情或戳一戳某人。",
+                description=(
+                    "发起一次轻量非文字互动：给某条消息贴表情回应，或轻轻戳一戳某位群友（不消耗发言字数配额）。"
+                    "如果发消息或退场时想顺手贴表情/戳人，也可以直接用 send_message.messages 或 close_session.react 一步完成。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "会话 ID 或唯一完整会话名"},
-                        "action": {"type": "string", "enum": ["poke", "react"]},
-                        "target_name": {"type": "string", "description": "poke 目标完整昵称或用户 ID"},
-                        "reply_to": {"type": "string", "description": "目标消息 mN、rN 或 latest"},
-                        "emoji_id": {"type": "string", "description": "react 表情ID"},
+                        "chat_id": {"type": "string", "description": "目标会话 ID 或唯一完整会话名，省略默认当前聚焦会话"},
+                        "action": {"type": "string", "enum": ["poke", "react"], "description": "poke=戳一戳某人，react=给消息贴表情"},
+                        "target_name": {"type": "string", "description": "action='poke' 时填对方称呼、昵称或 QQ 号"},
+                        "reply_to": {"type": "string", "description": "action='react' 时指定目标消息句柄（如 'm2' / 'r1' / 'latest'）"},
+                        "emoji_id": {"type": "string", "description": "action='react' 时填表情别名（如 赞 / 笑哭 / 狗头 / 爱心）或数字表情 ID"},
                     },
                     "required": ["action"],
                 },
                 handler=handle_react_or_poke,
-                core=False,  # 下沉至 chat_extras 按需加载
+                core=True,
             ),
             ToolSpec(
                 name="listen_chat",
-                description="仅私聊或群内明确追问时等回复；普通群聊优先批回收尾。",
+                description=(
+                    "停留在指定会话原地挂起等待对方紧接着回复。"
+                    "仅适合私聊 1v1 连续对聊，或群里有人明确追问且预计十几秒内会接话的场景；"
+                    "普通群聊发完请优先直接收尾，不要用此工具反复轮询盯屏。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string"},
-                        "max_wait_sec": {"type": "number"},
-                        "enter_active": {"type": "boolean"},
-                        "memo": {"type": "string"},
+                        "chat_id": {"type": "string", "description": "要等待回复的会话 ID，省略默认当前聚焦会话"},
+                        "max_wait_sec": {"type": "number", "description": "最长等待秒数（默认约 20-30 秒）"},
+                        "enter_active": {"type": "boolean", "description": "是否顺便切入 ACTIVE 活跃连聊模式"},
+                        "memo": {"type": "string", "description": "等待前留给下一步自己的简短工作记忆"},
                     },
                 },
                 handler=handle_listen_chat,
@@ -1706,26 +1784,38 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="close_session",
-                description="收尾；潜水可不留备忘；react轻互动，notes维护笔记。",
+                description=(
+                    "结束本次清醒会话并完成状态交接。不想说话或纯刷屏时直接调用即可潜水（纯潜水备忘可留空）。\n"
+                    "- 可顺手填 react 在退场前给某条消息贴表情或戳一戳；\n"
+                    "- 可通过 notes 顺手维护 1-3 天短期热事的中期记忆池，或用 notes.people 记录对某人的主观新印象与好感微调。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "short_term_memo": {"type": "string", "description": "可选简短备忘"},
-                        "mood": {"type": "string"},
+                        "short_term_memo": {
+                            "type": "string",
+                            "description": "可选：留给下一次醒来时衔接用的 1-2 句简短交接备忘（纯潜水可留空）",
+                        },
+                        "mood": {"type": "string", "description": "可选：此刻心情词（如 平静 / 开心 / 有点无聊）"},
                         "session_vibe": {
                             "type": "string",
                             "enum": ["great", "good", "neutral", "boring", "annoying"],
+                            "description": "对本轮聊天体验的主观评价，将自然影响心情变化",
                         },
                         "next_mode": {
                             "type": "string",
                             "enum": ["rest", "active_soon", "active", "sleep"],
+                            "description": "退场后的下一节律：rest=休息, active_soon=歇十几秒再来, active=保持活跃, sleep=继续休眠",
                         },
-                        "react": {"type": "string", "description": "贴表情(赞/笑哭/ID)或poke"},
-                        "chat_id": {"type": "string", "description": "会话ID或唯一全名"},
-                        "reply_to": {"type": "string", "description": "mN/rN/latest"},
+                        "react": {
+                            "type": "string",
+                            "description": "可选：退场前顺手轻互动，填表情别名(赞/笑哭/狗头等)、Emoji ID 或 'poke'/'poke:昵称'",
+                        },
+                        "chat_id": {"type": "string", "description": "配合 react 指定目标会话 ID 或唯一全名"},
+                        "reply_to": {"type": "string", "description": "配合 react 指定目标消息句柄 mN / rN / latest"},
                         "notes": {
                             "type": "object",
-                            "description": "中期池+人物:{add:[{text,priority,people,delay_minutes,replace}],boost:[id],drop:[id],people:[{name,imp,aff}]}",
+                            "description": "维护中期记忆池与主观人物印象：{add:[{text,priority('low'|'mid'|'high'),people:[称呼],delay_minutes,replace}], boost:[id], drop:[id], people:[{name,imp,aff(-0.35~+0.25)}]}",
                         },
                     },
                 },

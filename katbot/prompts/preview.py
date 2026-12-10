@@ -17,6 +17,7 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from ..llm.thinking import resolve_main_thinking, resolve_subtask_thinking
 from ..runtime.policy import resolve_session_policy
 from ..state.psyche import MoodSnapshot, MoodTracker, PsycheSnapshot, RhythmState
 from ..store.models import WakeReason, WakeSignal
@@ -214,12 +215,12 @@ def _mock_main_sections(
         "上一阵子备忘（18分钟前，心情：愉快）：刚在摸鱼茶水间吐槽完午饭外卖涨价，顺手给阿明贴了个笑哭。"
     )
     plans_section = (
-        "【中期记忆池（2/8 条 · 54/320 字；随时间自然衰减，满额自动淘汰最低优先级，久留/多次续火自动转长期；退出时可用 notes 顺手新增/续火/移除）】\n"
+        "【中期记忆池（2/8 条 · 54/320 字）】\n"
         "- #12 [温热·0.76 | 3h前 | 续×1] @阿明 今晚要发新买的键盘开箱图，刷到记得围观\n"
         "- #15 [微温·0.58 | 1h前] @小林 周末打算去爬山，怕下雨还在纠结"
     )
     serendipity_section = (
-        "【脑海里顺带浮现的相关印象（含随机飘过的零星联想，仅供参考，相关才顺口带过，不相关直接忽略）】\n"
+        "【脑海里顺带浮现的相关印象】\n"
         "- [@阿明] 记得阿明特别痴迷客制化机械键盘，但每次都说这是最后一把（约 5天前）\n"
         "- 隐约记得群里之前玩过“双人餐一人吃”的自给自足梗（约 2周前）"
     )
@@ -233,7 +234,6 @@ def _mock_main_sections(
         )
         preview_section = (
             "【醒来自动预览 (1/2)：阿明 (private:10086) · 最新 2 条】\n"
-            "(已自动展开最新消息：可直接用 send_message 单条或批量回复[支持 reply_to='mN']、close_session 潜水/贴表情，或 read_chat 切换其他会话)\n"
             f"[m1] [{t2}] 阿明: 喂 {bot_name} 在吗\n"
             f"[m2] [{t3}] 阿明: 帮我看看我刚下单那把键盘是不是又冲动消费了\n\n"
             "【醒来自动预览 (2/2)：摸鱼茶水间 (group:888001) · 最新 3 条】\n"
@@ -253,7 +253,6 @@ def _mock_main_sections(
         )
         preview_section = (
             "【醒来自动预览 (1/2)：摸鱼茶水间 (group:888001) · 最新 4 条】\n"
-            "(已自动展开最新消息：可直接用 send_message 单条或批量回复[支持 reply_to='mN']、close_session 潜水/贴表情，或 read_chat 切换其他会话)\n"
             f"[m1] [{t1}] 小林: 刚点了个双人餐准备一个人干完\n"
             f"[m2] [{t2}] 老王: 你这也太能吃了\n"
             f"[m3] [{t2}] 阿明{at_tag}: @{bot_name} 你评评理，一个人点双人餐算浪费吗\n"
@@ -398,6 +397,127 @@ def _live_main_sections(
     }
 
 
+_TURN_STAGES: tuple[str, ...] = (
+    "step1",
+    "multi_turn_compact",
+    "multi_turn_soft_limit",
+    "no_tool_reminder",
+)
+
+
+def _build_multi_turn_messages(
+    app: KatBotApp,
+    *,
+    turn_stage: str,
+    is_private: bool,
+    pack: str,
+    draft_overrides: dict[str, str] | None,
+    now: float,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """构造 Step 2+ 多轮运行时真实注入的 assistant / tool / user 样板消息（严格复刻 session.py）。"""
+    if turn_stage == "step1":
+        return [], []
+
+    dt = datetime.datetime.fromtimestamp(now)
+    t_prev = (dt - datetime.timedelta(minutes=5)).strftime("%H:%M")
+    t_now = dt.strftime("%H:%M")
+    chat_id = "private:10086" if is_private else "group:888001"
+    chat_label = "阿明" if is_private else "摸鱼茶水间"
+    extra_warnings: list[str] = []
+
+    if turn_stage == "no_tool_reminder":
+        rem_trace = app.prompts.render_with_trace(
+            "no_tool_reminder", {}, pack=pack, draft_overrides=draft_overrides
+        )
+        extra_warnings.extend(rem_trace.get("warnings") or [])
+        return (
+            [
+                {
+                    "role": "assistant",
+                    "content": "（内心OS：阿明又冲动买键盘了，感觉可以调侃他一句“上个月也说最后一把”。）",
+                },
+                {
+                    "role": "user",
+                    "content": rem_trace["rendered"],
+                },
+            ],
+            extra_warnings,
+        )
+
+    # multi_turn_compact / multi_turn_soft_limit：严格按 session.py 滚动 Compact 定长 4 消息格式
+    if is_private:
+        tool_args = {"chat_id": chat_id, "action": "up", "page": 1, "memo": "阿明私聊问新键盘，先翻前几句确认买的是哪款"}
+        tool_result = (
+            f"=== 向上翻屏：{chat_label} ({chat_id}) · 更早 3 条 ===\n"
+            f"[m7] [{t_prev}] 阿明: 刚刷到一把 75% 铝坨坨现货，带旋钮的\n"
+            f"[m8] [{t_prev}] 阿明: 只要 599 感觉很值啊\n"
+            f"[m9] [{t_now}] 阿明: 已下单，现在开始自我怀疑了"
+        )
+        compact_content = (
+            "【滚动工作记忆】\n"
+            "阿明私聊问新键盘，先翻前几句确认买的是哪款\n\n"
+            "【近期动作账本】\n"
+            f"S1: read_chat(up,{chat_id}) -> === 向上翻屏：{chat_label} ({chat_id})…"
+        )
+    else:
+        tool_args = {"chat_id": chat_id, "action": "up", "page": 1, "memo": "摸鱼茶水间阿明拉我评理双人餐，往上翻几句看前情"}
+        tool_result = (
+            f"=== 向上翻屏：{chat_label} ({chat_id}) · 更早 3 条 ===\n"
+            f"[m7] [{t_prev}] 小林: 外卖凑满减实在凑不齐，双人餐反而更便宜\n"
+            f"[m8] [{t_prev}] 老王: 商家就喜欢你这种算账天才\n"
+            f"[m9] [{t_now}] 阿明: 所以吃不完明天热一下真不算浪费？\n\n"
+            "[旁路新动态]\n"
+            "- [游戏开黑群] 老周 刚发了新消息：9点怪猎还差 1 人，谁来？"
+        )
+        compact_content = (
+            "【滚动工作记忆】\n"
+            "摸鱼茶水间阿明拉我评理双人餐，往上翻几句看前情\n\n"
+            "【近期动作账本】\n"
+            f"S1: read_chat(up,{chat_id}) -> === 向上翻屏：{chat_label} ({chat_id})…"
+        )
+
+    if turn_stage == "multi_turn_soft_limit":
+        soft_trace = app.prompts.render_with_trace(
+            "soft_limit_hint", {}, pack=pack, draft_overrides=draft_overrides
+        )
+        extra_warnings.extend(soft_trace.get("warnings") or [])
+        tool_result = tool_result + "\n\n" + soft_trace["rendered"]
+        compact_content = (
+            "【滚动工作记忆】\n"
+            f"已在{chat_label}聊了几个来回，准备再接最后一句就收尾下线\n\n"
+            "【近期动作账本】\n"
+            f"S1: read_chat(up,{chat_id}) -> === 向上翻屏：{chat_label}…\n"
+            f"S2: send_message({chat_id},凑满减能便宜那叫精打细算) -> 已发送\n"
+            f"S3: listen_chat({chat_id}) -> 收到新消息（1 条）"
+        )
+
+    call_id = "call_preview_s1"
+    return (
+        [
+            {
+                "role": "assistant",
+                "content": compact_content,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_chat",
+                            "arguments": json.dumps(tool_args, ensure_ascii=False),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_result,
+            },
+        ],
+        extra_warnings,
+    )
+
+
 def _preview_main_scenario(
     app: KatBotApp,
     *,
@@ -409,12 +529,14 @@ def _preview_main_scenario(
     energy_tier: str,
     mood_preset: str,
     unlocked_skills: list[str],
+    turn_stage: str,
     draft_overrides: dict[str, str] | None,
     now: float,
 ) -> dict[str, Any]:
     rhythm_state = _parse_rhythm(rhythm)
     reason_enum = _parse_wake_reason(wake_reason)
     is_admin_wake = reason_enum == WakeReason.ADMIN_MESSAGE
+    stage = turn_stage if turn_stage in _TURN_STAGES else "step1"
 
     signal = WakeSignal(
         reason=reason_enum,
@@ -553,6 +675,23 @@ def _preview_main_scenario(
     by_layer["tools"]["chars"] += tools_chars
     by_layer["tools"]["est_tokens"] += tools_tokens
 
+    extra_msgs, extra_stage_warnings = _build_multi_turn_messages(
+        app,
+        turn_stage=stage,
+        is_private=is_private,
+        pack=pack,
+        draft_overrides=draft_overrides,
+        now=now,
+    )
+    all_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": sys_trace["rendered"]},
+        {"role": "user", "content": user_trace["rendered"]},
+        *extra_msgs,
+    ]
+    extra_turns_json = json.dumps(extra_msgs, ensure_ascii=False) if extra_msgs else ""
+    extra_turns_chars = len(extra_turns_json)
+    extra_turns_tokens = estimate_tokens(extra_turns_json) if extra_msgs else 0
+
     warnings = list(
         dict.fromkeys(
             [
@@ -560,11 +699,31 @@ def _preview_main_scenario(
                 *(state_trace.get("warnings") or []),
                 *(guidance_trace.get("warnings") or []),
                 *(user_trace.get("warnings") or []),
+                *extra_stage_warnings,
             ]
         )
     )
 
     main_route = app.cfg.llm.route("main")
+    sim_step_index = 1 if stage == "step1" else (4 if stage == "multi_turn_soft_limit" else 2)
+    sim_chat_count = 2 if not is_private else 1
+    thinking_level, thinking_scene = resolve_main_thinking(
+        app.cfg.thinking,
+        wake_reason=reason_enum,
+        is_admin_wake=is_admin_wake,
+        is_active=(policy.mode == "active"),
+        chat_count=sim_chat_count,
+        step_index=sim_step_index,
+    )
+    request_payload: dict[str, Any] = {
+        "model": main_route.model,
+        "temperature": main_route.temperature,
+        "max_tokens": main_route.max_tokens,
+        "thinking_level": thinking_level,
+        "thinking_scene": thinking_scene,
+        "tools": tools_schema,
+        "messages": all_messages,
+    }
     return {
         "target": "main",
         "pack": pack,
@@ -577,12 +736,15 @@ def _preview_main_scenario(
             "energy_tier": energy_tier,
             "mood_preset": mood_preset,
             "unlocked_skills": list(unlocked_skills or []),
+            "turn_stage": stage,
         },
         "model": {
             "role": "main",
             "model": main_route.model,
             "temperature": main_route.temperature,
             "max_tokens": main_route.max_tokens,
+            "thinking_level": thinking_level,
+            "thinking_scene": thinking_scene,
         },
         "policy": {
             "mode": policy.mode,
@@ -594,11 +756,13 @@ def _preview_main_scenario(
             "default_next_mode": policy.default_next_mode,
             "wake_fact": policy.wake_fact,
         },
-        "messages": [
-            {"role": "system", "content": sys_trace["rendered"]},
-            {"role": "user", "content": user_trace["rendered"]},
-        ],
+        "payload_layout_note": (
+            "OpenAI 兼容接口中，tools 与 messages 是同级顶层字段；服务端渲染时通常将 tools 拼入静态 system 前缀（位于首条 user 消息之前），"
+            "因此 tools + system 共同组成静态 Prefix KV Cache。多轮开启滚动 Compact 时，messages 始终定长为 4 条（[system, user(wake), assistant(compact+tool_calls), tool]）。"
+        ),
+        "messages": all_messages,
         "tools": tools_schema,
+        "request_payload": request_payload,
         "system_segments": sys_trace["segments"],
         "system_by_file": sys_trace["by_file"],
         "user_sections": user_sections_out,
@@ -609,8 +773,10 @@ def _preview_main_scenario(
             "user_est_tokens": usr_tokens,
             "tools_chars": tools_chars,
             "tools_est_tokens": tools_tokens,
-            "total_chars": sys_chars + usr_chars + tools_chars,
-            "total_est_tokens": sys_tokens + usr_tokens + tools_tokens,
+            "extra_turns_chars": extra_turns_chars,
+            "extra_turns_est_tokens": extra_turns_tokens,
+            "total_chars": sys_chars + usr_chars + tools_chars + extra_turns_chars,
+            "total_est_tokens": sys_tokens + usr_tokens + tools_tokens + extra_turns_tokens,
             "by_layer": by_layer,
         },
         "warnings": warnings,
@@ -763,11 +929,21 @@ def _preview_subagent_scenario(
     )
     route = app.cfg.llm.route(spec.llm_role)
     enabled, status_note = app.subagents.is_enabled(spec, app.cfg)
+    subtask_key = (
+        "sleep_consolidate"
+        if spec.id == "sleep_consolidate"
+        else ("skim" if spec.id == "skim_chat" else "memory_consolidate")
+    )
+    thinking_level, thinking_scene = resolve_subtask_thinking(app.cfg.thinking, subtask_key)
 
     sys_chars = len(sys_trace["rendered"])
     sys_tokens = estimate_tokens(sys_trace["rendered"])
     usr_chars = len(user_prompt)
     usr_tokens = estimate_tokens(user_prompt)
+    sub_messages = [
+        {"role": "system", "content": sys_trace["rendered"]},
+        {"role": "user", "content": user_prompt},
+    ]
 
     return {
         "target": f"subagent:{spec.id}",
@@ -794,12 +970,20 @@ def _preview_subagent_scenario(
             "model": route.model,
             "temperature": spec.default_temperature,
             "max_tokens": spec.default_max_tokens,
+            "thinking_level": thinking_level,
+            "thinking_scene": thinking_scene,
         },
-        "messages": [
-            {"role": "system", "content": sys_trace["rendered"]},
-            {"role": "user", "content": user_prompt},
-        ],
+        "payload_layout_note": "后台 Subagent 单轮无工具调用，仅发送 [system, user] 两条消息并期望直接返回结构化结果。",
+        "messages": sub_messages,
         "tools": [],
+        "request_payload": {
+            "model": route.model,
+            "temperature": spec.default_temperature,
+            "max_tokens": spec.default_max_tokens,
+            "thinking_level": thinking_level,
+            "thinking_scene": thinking_scene,
+            "messages": sub_messages,
+        },
         "system_segments": sys_trace["segments"],
         "system_by_file": sys_trace["by_file"],
         "user_sections": [
@@ -820,6 +1004,8 @@ def _preview_subagent_scenario(
             "user_est_tokens": usr_tokens,
             "tools_chars": 0,
             "tools_est_tokens": 0,
+            "extra_turns_chars": 0,
+            "extra_turns_est_tokens": 0,
             "total_chars": sys_chars + usr_chars,
             "total_est_tokens": sys_tokens + usr_tokens,
             "by_layer": sys_trace.get("by_layer") or {},
@@ -878,6 +1064,7 @@ def build_scenario_preview(
         mood_preset = str(req.get("mood_preset") or "neutral").strip().lower()
         raw_skills = req.get("unlocked_skills") or []
         unlocked = [str(s).strip() for s in raw_skills if str(s).strip()] if isinstance(raw_skills, list) else []
+        turn_stage = str(req.get("turn_stage") or "step1").strip().lower()
         return _preview_main_scenario(
             app,
             pack=target_pack,
@@ -888,6 +1075,7 @@ def build_scenario_preview(
             energy_tier=energy_tier,
             mood_preset=mood_preset,
             unlocked_skills=unlocked,
+            turn_stage=turn_stage,
             draft_overrides=drafts,
             now=now,
         )

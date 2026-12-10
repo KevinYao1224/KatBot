@@ -87,8 +87,6 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
     def _build_app(
         self, llm: MockLLMClient, db_name: str = "test.db"
     ) -> tuple[KatBotApp, MockTransport]:
-        from katbot.capabilities import SelfOverviewCapability
-
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
         transport = MockTransport()
@@ -96,7 +94,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             cfg,
             transport=transport,
             llm=llm,
-            capabilities=[FunDiceCapability(), SelfOverviewCapability(self._repo_root)],
+            capabilities=[FunDiceCapability()],
         )
         return app, transport
 
@@ -637,19 +635,19 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
-    async def test_self_architecture_skill_and_project_overview_tool(self) -> None:
-        """验证自我认知 Skill 按需加载与只读项目总览工具（防伪人感/防胡编机制）。"""
+    async def test_casual_games_sample_skill_and_roll_or_pick_tool(self) -> None:
+        """验证按需样板 Skill（casual_games）动态加载并解锁 roll_or_pick 工具。"""
         llm = MockLLMClient(
             scripted_responses=[
                 LLMResponse(
-                    tool_calls=[ToolCall("sa1", "load_skill", {"skill_name": "self_architecture"})]
+                    tool_calls=[ToolCall("cg1", "load_skill", {"skill_name": "casual_games"})]
                 ),
                 LLMResponse(
-                    tool_calls=[ToolCall("sa2", "read_project_overview", {"doc": "readme"})]
+                    tool_calls=[ToolCall("cg2", "roll_or_pick", {"mode": "coin"})]
                 ),
                 LLMResponse(
                     tool_calls=[
-                        ToolCall("sa3", "close_session", {"short_term_memo": "核对了自己的架构总览"})
+                        ToolCall("cg3", "close_session", {"short_term_memo": "顺手抛了个硬币"})
                     ]
                 ),
             ]
@@ -660,12 +658,12 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.close_reason, "model_closed")
 
             wake_msg = llm.call_history[0]["messages"][1]["content"]
-            self.assertIn("self_architecture", wake_msg)
+            self.assertIn("casual_games", wake_msg)
+            self.assertNotIn("self_architecture", wake_msg)
 
             tool_outputs = _collect_tool_outputs(llm.call_history)
-            self.assertIn("已为你解锁专属工具：read_project_overview", tool_outputs[0])
-            self.assertIn("项目总览 (README.md)", tool_outputs[1])
-            self.assertIn("KatBot", tool_outputs[1])
+            self.assertIn("已为你解锁专属工具：roll_or_pick", tool_outputs[0])
+            self.assertIn("硬币抛出来了", tool_outputs[1])
         finally:
             await app.stop()
 
@@ -1041,13 +1039,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
         llm = MockLLMClient(
             scripted_responses=[
-                # 1. 打开群聊看到眼熟发言人提示 -> 按需加载 person_profile 技能 -> 调低无聊刷@群友的好感 -> 查档案 -> 结束
+                # 1. 打开群聊看到眼熟发言人提示 -> 直接调核心工具 update_person_impression / check_person -> 结束
                 LLMResponse(tool_calls=[ToolCall("p1", "open_chat", {"chat_id": "group:9200"})]),
-                LLMResponse(
-                    tool_calls=[
-                        ToolCall("p1_sk", "load_skill", {"skill_name": "person_profile"})
-                    ]
-                ),
                 LLMResponse(
                     tool_calls=[
                         ToolCall(
@@ -1148,13 +1141,12 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             # 等待后台巩固完成并写回 profile_updates
             await app.bus.wait_background_tasks(timeout=3.0)
 
-            tool_outputs = _collect_tool_outputs(llm.call_history[:5])
+            tool_outputs = _collect_tool_outputs(llm.call_history[:4])
             self.assertIn("【眼熟的发言人】", tool_outputs[0])
             self.assertIn("段子手", tool_outputs[0])
-            self.assertIn("person_profile", tool_outputs[1])
-            self.assertIn("已更新对 原名小张（现名：刷屏哥） 的印象", tool_outputs[2])
-            self.assertIn("原名小张", tool_outputs[3])
-            self.assertIn("老爱无聊刷@没啥干货", tool_outputs[3])
+            self.assertIn("已更新对 原名小张（现名：刷屏哥） 的印象", tool_outputs[1])
+            self.assertIn("原名小张", tool_outputs[2])
+            self.assertIn("老爱无聊刷@没啥干货", tool_outputs[2])
 
             # 调低好感后，刷屏哥的接受概率比降好感前更低，好感为 -0.30
             prof_spammer = app.db.get_user_profile("20001")
@@ -1245,33 +1237,21 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             migrated.close()
 
-        # 2. 验证运行时入站硬编码首次起名（0 LLM 调用）+ 隐藏 rename_person 工具的两级可见性
+        # 2. 验证运行时入站硬编码首次起名（0 LLM 调用）+ 核心 rename_person 工具唯一性校验与按需工具隔离
         llm = MockLLMClient(
             scripted_responses=[
                 # Session 1:
                 # 1) 打开群聊，看到已硬编码区分开的唯一称呼
                 LLMResponse(tool_calls=[ToolCall("n1", "open_chat", {"chat_id": "group:9300"})]),
-                # 2) 未加载 person_naming Skill 前直接调用隐藏工具 rename_person -> 被拦截
-                LLMResponse(
-                    tool_calls=[
-                        ToolCall(
-                            "n2",
-                            "rename_person",
-                            {"name_or_id": "小明#2", "new_name": "熬夜小明"},
-                        )
-                    ]
-                ),
-                # 3) 加载 person_naming Skill -> 动态解锁 rename_person
-                LLMResponse(
-                    tool_calls=[ToolCall("n3", "load_skill", {"skill_name": "person_naming"})]
-                ),
-                # 4) 尝试改成已占用的 "小明" -> 被唯一性校验拒绝
+                # 2) 未加载 casual_games Skill 前直接调用按需工具 roll_or_pick -> 被拦截
+                LLMResponse(tool_calls=[ToolCall("n2", "roll_or_pick", {"mode": "coin"})]),
+                # 3) 尝试把小明(同名)改成已占用的 "小明" -> 被唯一性校验拒绝
                 LLMResponse(
                     tool_calls=[
                         ToolCall("n4", "rename_person", {"name_or_id": "小明(同名)", "new_name": "小明"})
                     ]
                 ),
-                # 5) 改成新的唯一外号 "熬夜小明" -> 成功
+                # 4) 改成新的唯一外号 "熬夜小明" -> 成功
                 LLMResponse(
                     tool_calls=[
                         ToolCall(
@@ -1281,14 +1261,14 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                         )
                     ]
                 ),
-                # 6) 再次 open_chat，确认消息行已改用新称呼 "熬夜小明"
+                # 5) 再次 open_chat，确认消息行已改用新称呼 "熬夜小明"
                 LLMResponse(tool_calls=[ToolCall("n6", "open_chat", {"chat_id": "group:9300"})]),
                 LLMResponse(
                     tool_calls=[
                         ToolCall("n7", "close_session", {"short_term_memo": "把撞名的小明(同名)改名叫熬夜小明了"})
                     ]
                 ),
-                # Session 2: 验证 rename_person 在新 Session 中重新隐藏
+                # Session 2: 验证 rename_person 常驻可见、roll_or_pick 保持隐藏
                 LLMResponse(
                     tool_calls=[
                         ToolCall("n8", "close_session", {"short_term_memo": "下一次醒来检查工具可见性"})
@@ -1345,18 +1325,15 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
             await app.trigger_manual_wake()
 
-            # 检查 Session 1 每一步暴露的工具列表：load_skill 前不可见，load_skill 后可见
+            # 检查 Session 1 暴露的工具列表：rename_person 已并入 Core Tools 常驻可见，按需工具 roll_or_pick 隐藏
             s1_calls = [c for c in llm.call_history if c["role"] == "main"]
             tool_names = lambda call: [t["function"]["name"] for t in (call["tools"] or [])]
-            self.assertNotIn("rename_person", tool_names(s1_calls[0]))
-            self.assertNotIn("rename_person", tool_names(s1_calls[1]))
-            self.assertNotIn("rename_person", tool_names(s1_calls[2]))
-            self.assertIn("rename_person", tool_names(s1_calls[3]))
-            self.assertIn("rename_person", tool_names(s1_calls[4]))
+            self.assertIn("rename_person", tool_names(s1_calls[0]))
+            self.assertNotIn("roll_or_pick", tool_names(s1_calls[0]))
 
-            # Wake 目录里应列出 person_profile Skill（合并了 rename_person，旧名 person_naming 仍兼容加载）
+            # Wake 目录里仅列出样板 casual_games Skill
             wake_msg = s1_calls[0]["messages"][1]["content"]
-            self.assertIn("person_profile", wake_msg)
+            self.assertIn("casual_games", wake_msg)
 
             tool_outputs = _collect_tool_outputs(s1_calls)
             # open_chat(第1次) 能清晰区分三人，并标出改名后的现名
@@ -1364,25 +1341,24 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("大强（现名：小明）: 我群名片也叫小明但QQ昵称叫大强", tool_outputs[0])
             self.assertIn("小明(同名)（现名：小明）: 我群名片和QQ昵称全叫小明", tool_outputs[0])
             self.assertIn("小明（现名：绝世高手）: 我刚改了群名片", tool_outputs[0])
-            # 未加载 skill 直接调 rename_person 被拦
+            # 未加载 skill 直接调按需工具 roll_or_pick 被拦
             self.assertIn("尚未启用", tool_outputs[1])
-            # load_skill 解锁成功
-            self.assertIn("rename_person", tool_outputs[2])
             # 改成已被占用的 "小明" 被拒绝
-            self.assertIn("已经被另一位群友占用", tool_outputs[3])
+            self.assertIn("已经被另一位群友占用", tool_outputs[2])
             # 改成 "熬夜小明" 成功
-            self.assertIn("改为「熬夜小明」", tool_outputs[4])
+            self.assertIn("改为「熬夜小明」", tool_outputs[3])
             # 再次 open_chat 立刻生效，且原名小明(同名)已留在 aliases
-            self.assertIn("熬夜小明（现名：小明）: 我群名片和QQ昵称全叫小明", tool_outputs[5])
+            self.assertIn("熬夜小明（现名：小明）: 我群名片和QQ昵称全叫小明", tool_outputs[4])
 
             p3_after = app.db.get_user_profile("30003")
             self.assertEqual(p3_after.canonical_name, "熬夜小明")
             self.assertIn("小明(同名)", p3_after.aliases)
 
-            # Session 2 醒来后，rename_person 自动重新隐藏
+            # Session 2 醒来后，rename_person 常驻可用、按需工具 roll_or_pick 仍隐藏
             await app.trigger_manual_wake()
             s2_call = [c for c in llm.call_history if c["role"] == "main"][-1]
-            self.assertNotIn("rename_person", tool_names(s2_call))
+            self.assertIn("rename_person", tool_names(s2_call))
+            self.assertNotIn("roll_or_pick", tool_names(s2_call))
         finally:
             await app.stop()
 

@@ -753,11 +753,6 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             scripted_responses=[
                 LLMResponse(
                     tool_calls=[
-                        ToolCall("sk1", "load_skill", {"skill_name": "chat_extras"})
-                    ]
-                ),
-                LLMResponse(
-                    tool_calls=[
                         ToolCall("g1", "glance_keyword", {"chat_id": "group:quiet", "keyword": "秘密暗号"})
                     ]
                 ),
@@ -805,10 +800,9 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                 for m in c["messages"]
                 if m["role"] == "tool"
             ]
-            self.assertIn("chat_extras", tool_outputs[0])
-            self.assertIn("秘密暗号123", tool_outputs[1])
+            self.assertIn("秘密暗号123", tool_outputs[0])
             # And in busy group (520 msgs, latest 5 shown, 515 skipped), earlier_unread_cnt capped at newest 500
-            self.assertIn("约 500 条更早的未读消息", tool_outputs[2])
+            self.assertIn("约 500 条更早的未读消息", tool_outputs[1])
         finally:
             await app.stop()
 

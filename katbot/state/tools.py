@@ -1,13 +1,9 @@
-"""由统一状态模块（BotState）向 ToolBroker 暴露的状态类 Tool（v1.7.0 精简 Schema 版）。
+"""由统一状态模块（BotState）向 ToolBroker 暴露的状态类核心工具。
 
-Core Tools（常驻极简 Schema）：
-- `recall_memory`：检索长期记忆
-- `manage_notes`（别名 `manage_plan`）：自主中期记忆笔记板（严格字数/条数限额，删时可选沉淀进长期记忆或忘掉）
-
-On-Demand Tools（按需通过 load_skill 激活，省去日常每步输入 Token）：
-- `note_impression`（经 `chat_extras` 解锁，支持 `about_nickname` 绑定群友 `user:<uid>`）
-- `check_person` / `update_person_impression`（经 `person_profile` 解锁）
-- `rename_person`（经 `person_naming` 或 `person_profile` 解锁）
+Core Tools（直接注册为常驻工具）：
+- `memory`：检索长期记忆（FTS5 + 语义向量混合检索）
+- `note_impression`：主动写入长期记忆（支持 `people` / `about_nickname` 锚定群友 `user_id`）
+- `check_person` / `update_person_impression` / `rename_person`：查看与维护群友档案、印象、好感与固定称呼
 """
 
 from __future__ import annotations
@@ -99,7 +95,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
             ttl_days=ttl_days,
             person_ids=pids,
         )
-        return "已经记在心里了（请自然继续聊天，不要向对方汇报“已记录”）。"
+        return "已经记在心里了。"
 
     async def handle_manage_notes(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         action = str(args.get("action") or "list").strip().lower()
@@ -252,7 +248,6 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         return (
             f"已更新对 {display_name} 的印象（熟络度={updated.familiarity}，"
             f"好感={updated.affinity:+.2f}，当前@响应概率约 {ev.accept_prob:.0%}）。"
-            "请自然继续，不要向对方播报你修改了他的好感度。"
         )
 
     async def handle_rename_person(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
@@ -267,12 +262,15 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         [
             ToolSpec(
                 name="memory",
-                description="深查长期记忆(近期中期池与在场人物记忆已自动浮现,不够再查)。",
+                description=(
+                    "按关键词或人名深查长期记忆库（FTS5 + 语义向量混合检索）。"
+                    "醒来时系统已自动浮现在场人物绑定记忆与高相关印象，仅当眼前信息不够、需要主动回忆过往细节时再调用。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "回忆线索或人名"},
-                        "memo": {"type": "string"},
+                        "query": {"type": "string", "description": "想回忆的关键词、事件线索或群友称呼"},
+                        "memo": {"type": "string", "description": "写给下一步自己的简短工作记忆"},
                     },
                 },
                 handler=handle_memory,
@@ -280,72 +278,94 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
             ),
             ToolSpec(
                 name="note_impression",
-                description="手动将值得长期记住的事记入长期记忆（填 people 或 about_nickname 自动锚定对应群友）。",
+                description=(
+                    "手动把一件值得长期记住的事实、群梗、偏好或约定写入长期记忆库。"
+                    "1-3 天内的短期热事优先记入 send_message/close_session 的 notes 中期记忆池；"
+                    "明确想长期留存的再调用本工具，并填 people 或 about_nickname 绑定到对应群友。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "content": {"type": "string", "description": "简短印象描述"},
+                        "content": {"type": "string", "description": "精炼完整的长期记忆内容（1-2 句话说清谁、什么事）"},
                         "people": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "可选：关联的群友唯一称呼列表",
+                            "description": "可选：这条记忆涉及的群友唯一称呼列表，绑定后对方在场会自动浮现",
                         },
-                        "about_nickname": {"type": "string", "description": "可选：关联的单个群友称呼/QQ号"},
+                        "about_nickname": {"type": "string", "description": "可选：关联的单个群友称呼、昵称或 QQ 号"},
                         "category": {
                             "type": "string",
                             "enum": ["fact", "preference", "episode", "meme", "relation"],
+                            "description": "记忆分类：fact=事实，preference=偏好，episode=事件经历，meme=群梗，relation=人物关系",
                         },
-                        "keywords": {"type": "string", "description": "2-4个检索词"},
-                        "importance": {"type": "number", "description": "0.1~1.0"},
-                        "ttl_days": {"type": "number", "description": "可选有效期天数"},
+                        "keywords": {"type": "string", "description": "2-4 个便于日后检索的关键词（空格分隔）"},
+                        "importance": {"type": "number", "description": "重要度 0.1~1.0（越重要越不易随时间衰减）"},
+                        "ttl_days": {"type": "number", "description": "可选有效期天数（适合有明确过期时间的事）"},
                     },
                     "required": ["content"],
                 },
                 handler=handle_note_impression,
-                core=False,  # 下沉至 chat_extras 按需加载
+                core=True,
             ),
             ToolSpec(
                 name="check_person",
-                description="查看群友完整档案（外号、熟络度、好感、@频率与相关记忆）。",
+                description=(
+                    "查阅某位群友的完整档案：固定称呼、曾用名、初识来源、熟络度、主观好感度、"
+                    "近期互动统计，以及所有锚定在此人身上的中期与长期记忆。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "name_or_id": {"type": "string", "description": "群友称呼/昵称/QQ号"}
+                        "name_or_id": {"type": "string", "description": "群友的固定称呼、当前昵称或 QQ 号"}
                     },
                     "required": ["name_or_id"],
                 },
                 handler=handle_check_person,
-                core=False,  # 下沉至 person_profile 按需加载
+                core=True,
             ),
             ToolSpec(
                 name="update_person_impression",
-                description="更新群友印象、熟络度或微调好感（affinity_delta ∈ [-0.35,+0.25]；降好感会提高自动忽略其@的概率）。",
+                description=(
+                    "直接更新某位群友的主观人物印象、熟络度或微调好感度。"
+                    "日常对话收尾时也可直接通过 send_message/close_session 的 notes.people 零额外步数顺手更新；"
+                    "需要单独调整印象或拉低骚扰者好感（会提高后续忽略其 @ 的概率）时可调用本工具。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "name_or_id": {"type": "string", "description": "群友称呼或QQ号"},
-                        "impression": {"type": "string", "description": "1-2句人物印象"},
-                        "familiarity": {"type": "string", "enum": ["陌生", "眼熟", "熟络"]},
-                        "affinity_delta": {"type": "number", "description": "-0.35~+0.25"},
+                        "name_or_id": {"type": "string", "description": "群友固定称呼、昵称或 QQ 号"},
+                        "impression": {"type": "string", "description": "1-2 句关于此人的自然主观印象"},
+                        "familiarity": {
+                            "type": "string",
+                            "enum": ["陌生", "眼熟", "熟络"],
+                            "description": "可选：手动校准与对方的熟络度档位",
+                        },
+                        "affinity_delta": {
+                            "type": "number",
+                            "description": "可选：单次好感度微调量，范围 -0.35 到 +0.25",
+                        },
                     },
                     "required": ["name_or_id"],
                 },
                 handler=handle_update_person_impression,
-                core=False,  # 下沉至 person_profile 按需加载
+                core=True,
             ),
             ToolSpec(
                 name="rename_person",
-                description="修改群友的全局唯一固定称呼/外号（原称呼保留为曾用名）。",
+                description=(
+                    "修改某位群友的全局唯一固定称呼/外号（当对方改名、外号已叫熟或初始称呼太长/容易撞名时使用）。"
+                    "改名后所有历史与未来记忆中的人物标签会自动同步，原称呼会保留在曾用名中。"
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "name_or_id": {"type": "string", "description": "当前称呼/名片/QQ号"},
-                        "new_name": {"type": "string", "description": "新的唯一称呼（1~20字）"},
+                        "name_or_id": {"type": "string", "description": "目标群友当前的固定称呼、昵称或 QQ 号"},
+                        "new_name": {"type": "string", "description": "新的全局唯一称呼（1~20 字，避免与已有群友重名）"},
                     },
                     "required": ["name_or_id", "new_name"],
                 },
                 handler=handle_rename_person,
-                core=False,  # 仅加载 person_naming / person_profile 后解锁
+                core=True,
             ),
         ]
     )

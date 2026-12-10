@@ -38,12 +38,15 @@ def register_skill_tool(broker: ToolBroker, *, skills: SkillManager) -> None:
     broker.register(
         ToolSpec(
             name="load_skill",
-            description="加载Skill说明并解锁其工具。",
+            description=(
+                "按需加载醒来时「可用技能目录」中列出的某项扩展技能，获取其说明并解锁绑定的专属工具"
+                "（例如加载 casual_games 解锁抛硬币/摇骰子/抽签工具）。"
+            ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "skill_name": {"type": "string"},
-                    "memo": {"type": "string"},
+                    "skill_name": {"type": "string", "description": "要加载的技能名称（来自醒来时的技能目录）"},
+                    "memo": {"type": "string", "description": "写给下一步自己的简短工作记忆"},
                 },
                 "required": ["skill_name"],
             },

@@ -34,8 +34,13 @@ _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周
 _ENERGY_TIER_DESC_CN = {
     "abundant": "精力充沛",
     "normal": "状态平稳",
-    "tired": "有些疲惫，省着点聊",
+    "tired": "有些疲惫",
     "critical": "电量告急",
+}
+_RHYTHM_SHORT_CN = {
+    "active": "活跃期",
+    "resting": "休息期",
+    "sleeping": "深夜休眠",
 }
 
 
@@ -100,6 +105,7 @@ class WakeContextBuilder:
             "bot_name": self._cfg.bot.name,
             "time_str": time_str,
             "rhythm_mode": policy.mode,
+            "rhythm_short": _RHYTHM_SHORT_CN.get(policy.mode, policy.mode),
             "rhythm_label": psyche.rhythm_label,
             "energy_pct": int(round(e.energy_pct)),
             "battery_pct": int(round(e.battery_pct)),
@@ -614,15 +620,7 @@ class WakeContextBuilder:
                     header += f"\n(上次在这聊过 · {rel}：{chat_info.last_interaction_summary})"
 
             if earlier_unread_cnt > 0:
-                header += (
-                    f"\n(上面还有约 {earlier_unread_cnt} 条更早未读；"
-                    "若想看前情可直接 read_chat(action='up') 或 read_chat(action='skim')，无需重复 open)"
-                )
-            elif idx == 0:
-                header += (
-                    "\n(已自动展开最新消息：可直接用 send_message 单条或批量回复[支持 reply_to='mN']、"
-                    "close_session 潜水/贴表情，或 read_chat 切换其他会话)"
-                )
+                header += f"\n(上面还有约 {earlier_unread_cnt} 条更早未读)"
 
             body = format_messages_verbatim(
                 latest_msgs,

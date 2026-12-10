@@ -314,9 +314,8 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Rust CLI 工具", obs)
             self.assertIn("机械键盘", obs)
 
-            # check_person 同时展示初识来源、关联中期池条目与锚定长期记忆
+            # check_person 已并入 Core Tools，同时展示初识来源、关联中期池条目与锚定长期记忆
             ctx = ToolExecutionContext(session_id="s_chk", focus_chat_id="group:301")
-            await app.broker.execute("load_skill", {"skill_name": "person_profile"}, ctx)
             card = await app.broker.execute("check_person", {"name_or_id": "熬夜杰"}, ctx)
             self.assertIn("初识来源：游戏俱乐部群", card)
             self.assertIn("机械键盘", card)
@@ -538,7 +537,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             schemas = app.broker.get_openai_tools(ToolExecutionContext(session_id="s_t6"))
             schema_len = len(json.dumps(schemas, ensure_ascii=False))
             prompt_len = len(app.context_builder.build_system_prompt())
-            self.assertLess(schema_len, 3000)
+            self.assertLess(schema_len, 12000)
             self.assertLess(prompt_len, 1250)
 
             close_spec = next(t["function"] for t in schemas if t["function"]["name"] == "close_session")
@@ -634,7 +633,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             obs = await app.context_builder.build_wake_observation_async(
                 WakeSignal(reason=WakeReason.HEARTBEAT, priority=10)
             )
-            self.assertIn("中期记忆池（0/8 条 · 空）", obs)
+            self.assertIn("中期记忆池 · 空（0/8 条）", obs)
             self.assertIn("最新:", obs)
             self.assertIn("群4消息第2条内容", obs)
             self.assertEqual(app.db.get_read_cursor("group:704"), 0)
@@ -653,8 +652,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("有人在群里直接 @ 了你", obs_at)
             self.assertIn("优先回应主触发会话", obs_at)
-            self.assertIn("跨群混排", obs_at)
-            self.assertIn("notes={...}", obs_at)
+            self.assertIn("当前节律 · 休息期", obs_at)
             self.assertIn("测试群1", obs_at)
             self.assertIn("测试群2", obs_at)
 
@@ -668,7 +666,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("有人发来私聊找你", obs_dm)
             self.assertIn("优先回应主触发会话", obs_dm)
-            self.assertIn("listen_chat", obs_dm)
+            self.assertIn("当前节律 · 休息期", obs_dm)
             self.assertIn("老朋友", obs_dm)
             self.assertIn("测试群1", obs_dm)
 

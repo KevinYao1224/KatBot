@@ -1,4 +1,0 @@
-- `send_message`：单发或 `messages=[{chat_id,text,reply_to,react}]` 同群连发/跨群混排（跨支线填 `reply_to="mN"`）；发完即走带 `and_close=true`、`memo`。
-- `read_chat`：`open`/`up`/`skim`/`ref`(`#f1`/`#r1`)/`list`，支持 `chat_ids` 批读。
-- 记忆：`memory` 深查长期库；退场用 `notes` 记短期热事或主观人物印象(`people`)。
-- `listen_chat` 仅私聊 1v1 或明确追问；潜水直接 `close_session`（可带 `react`）；扩展能力按需 `load_skill`。

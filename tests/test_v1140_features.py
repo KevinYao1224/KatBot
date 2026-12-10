@@ -115,15 +115,15 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
         try:
-            # 1. 验证 System Prompt < 1250 与 Core Schema < 3000 硬红线
+            # 1. 验证 System Prompt < 1250 与 Core Schema（含 12 个核心自然语言工具）在合理预算内，且 Tool Schema 含 notes
             sp = app.context_builder.build_system_prompt()
             schema_txt = json.dumps(
                 app.broker.get_openai_tools(ToolExecutionContext(session_id="chk")),
                 ensure_ascii=False,
             )
             self.assertLess(len(sp), 1250)
-            self.assertLess(len(schema_txt), 3000)
-            self.assertIn("notes", sp)
+            self.assertLess(len(schema_txt), 12000)
+            self.assertIn("notes", schema_txt)
 
             # 2. 注入消息后跑 1 步 send_message(..., and_close=True, notes={add, people})
             await transport.inject_message(

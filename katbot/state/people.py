@@ -5,7 +5,7 @@
    - 首次见到某个 QQ 号时，由程序 0-Token 硬编码分配全局唯一的固定称呼 `canonical_name`
      （优先取群名片/QQ昵称，撞名则依次尝试备用昵称或自动加 `#2/#3` 区分）；
    - 后续即使对方频繁改群名片或与他人撞名，聊天流中仍始终以 `canonical_name` 稳定识别（并附注现名）；
-   - 仅在模型加载 `person_naming` Skill 解锁隐藏工具 `rename_person` 后，才可修改为新的全局唯一称呼/外号；
+   - 可通过 `rename_person` 工具修改为新的全局唯一称呼/外号；
 2. **群成员交流频率统计 + 个体 @ 回复意愿概率门控与负反馈稳态**：
    - 开发者（`admin_ids` / `admin_labels`）与特殊私聊用户（`special_private_ids`）永远豁免（忽略概率 `p = 0`）；
    - 普通群友接受概率：
@@ -289,7 +289,7 @@ class PeopleStateManager:
         name_or_id: str,
         new_name: str,
     ) -> tuple[bool, str, UserProfile | None]:
-        """修改某位群友的全局唯一固定称呼（仅通过按需 Skill 工具调用，强校验全局唯一）。"""
+        """修改某位群友的全局唯一固定称呼（强校验全局唯一）。"""
         ref = str(name_or_id or "").strip()
         if not ref:
             return False, "请指明要改称呼的群友（传当前固定称呼、群名片或 QQ 号）。", None
@@ -323,7 +323,7 @@ class PeopleStateManager:
         return (
             True,
             f"已将该群友的固定称呼从「{old_name}」改为「{cleaned}」"
-            f"（原称呼已保留在曾用名中，后续聊天记录都会用「{cleaned}」标识此人；请自然聊天，不要向对方机械播报改名）。",
+            f"（原称呼已保留在曾用名中，后续聊天记录都会用「{cleaned}」标识此人）。",
             prof,
         )
 

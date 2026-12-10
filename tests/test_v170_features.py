@@ -64,50 +64,49 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
     async def test_1_slim_core_tool_schema_and_skill_unlocking(self) -> None:
-        """验证 Core Tool 合并瘦身（6 核心工具 < 2,200 字符，较旧版 6,441 字符降幅 >65%）与 System Prompt 精简。"""
+        """验证 Core Tools 合并收敛（12 核心工具 + 自然语言 Schema）、System Prompt 精简与按需 Skill（casual_games）解锁。"""
+        from katbot.capabilities import FunDiceCapability
+
         cfg = _make_v170_config(self._tmp_dir / "t1", self._repo_root)
-        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[FunDiceCapability()])
         try:
             ctx = ToolExecutionContext(session_id="s_schema")
             core_schemas = app.broker.get_openai_tools(ctx)
             core_names = {t["function"]["name"] for t in core_schemas}
             serialized = json.dumps(core_schemas, ensure_ascii=False)
 
-            # 合并为 6 个核心工具（含 v1.8.0 memo/think_next 可选字段），较旧版 6,441 字符降幅 >54%
+            # 12 个常驻核心工具（含原 chat_extras 与 person_profile 工具全部直入核心库）
             self.assertEqual(
                 core_names,
-                {"read_chat", "send_message", "listen_chat", "memory", "load_skill", "close_session"},
+                {
+                    "read_chat",
+                    "glance_keyword",
+                    "send_message",
+                    "react_or_poke",
+                    "listen_chat",
+                    "close_session",
+                    "memory",
+                    "note_impression",
+                    "check_person",
+                    "update_person_impression",
+                    "rename_person",
+                    "load_skill",
+                },
             )
-            self.assertLess(len(serialized), 3000)
+            self.assertLess(len(serialized), 12000)
 
-            # System Prompt 精简验证（Basic 包 < 1,250 字符）
+            # System Prompt 精简验证（Basic 包移除 tools/guide.md 后更加轻量 < 1,250 字符）
             sys_prompt = app.context_builder.build_system_prompt()
             self.assertLess(len(sys_prompt), 1250)
 
-            # 低频工具已下沉为按需加载，默认不占常驻 Schema
-            for demoted in (
-                "check_person",
-                "update_person_impression",
-                "rename_person",
-                "glance_keyword",
-                "react_or_poke",
-                "note_impression",
-            ):
-                self.assertNotIn(demoted, core_names)
-
-            # 未加载技能前调用下沉工具会被拒绝
-            denied = await app.broker.execute("note_impression", {"content": "测试"}, ctx)
+            # 仅保留 casual_games 作为按需样板 Skill，roll_or_pick 默认隐藏
+            self.assertNotIn("roll_or_pick", core_names)
+            denied = await app.broker.execute("roll_or_pick", {"mode": "coin"}, ctx)
             self.assertIn("尚未启用", denied)
 
-            # 加载 chat_extras 后解锁 note_impression / glance_keyword / react_or_poke
-            loaded = await app.broker.execute("load_skill", {"skill_name": "chat_extras"}, ctx)
-            self.assertIn("note_impression", loaded)
-            self.assertIn("note_impression", ctx.active_dynamic_tools)
-
-            # 加载 person_profile 后解锁 check_person / update_person_impression / rename_person
-            loaded2 = await app.broker.execute("load_skill", {"skill_name": "person_profile"}, ctx)
-            self.assertIn("check_person", loaded2)
-            self.assertIn("update_person_impression", ctx.active_dynamic_tools)
+            loaded = await app.broker.execute("load_skill", {"skill_name": "casual_games"}, ctx)
+            self.assertIn("roll_or_pick", loaded)
+            self.assertIn("roll_or_pick", ctx.active_dynamic_tools)
 
             # 合并后的 memory 与 read_chat 正常执行，且旧工具名零 Schema 成本向后兼容
             res_mem = await app.broker.execute("memory", {"action": "list"}, ctx)
@@ -281,7 +280,6 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
             # 1. 验证 note_impression(about_nickname="小王") 自动归属到 user:u_wang
             ctx = ToolExecutionContext(session_id="s_mem", focus_chat_id="group:800", focus_chat_type="group")
-            await app.broker.execute("load_skill", {"skill_name": "chat_extras"}, ctx)
             await app.broker.execute(
                 "note_impression",
                 {

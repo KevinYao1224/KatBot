@@ -86,8 +86,10 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
         files_by_path = {f["path"]: f for f in inspected["files"]}
         self.assertIn("system.md", files_by_path)
         self.assertIn("persona/identity.md", files_by_path)
+        self.assertIn("persona/chat_style.md", files_by_path)
         self.assertIn("harness/runtime_model.md", files_by_path)
-        self.assertIn("tools/guide.md", files_by_path)
+        self.assertNotIn("tools/guide.md", files_by_path)
+        self.assertIn("tools/overrides.toml", files_by_path)
         self.assertIn("state/psyche_block.md", files_by_path)
         self.assertIn("context/wake_observation.md", files_by_path)
         self.assertIn("subagents/memory_dedup.md", files_by_path)
@@ -109,8 +111,9 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
         self.assertIn("开发者与维护者", traced_with_admin["rendered"])
         self.assertIn("佛系群友", traced_with_admin["rendered"])
         self.assertTrue(any(s["source_path"] == "persona/identity.md" for s in traced_with_admin["segments"]))
+        self.assertTrue(any(s["source_path"] == "persona/chat_style.md" for s in traced_with_admin["segments"]))
         self.assertTrue(any(s["layer"] == "harness" for s in traced_with_admin["segments"]))
-        self.assertTrue(any(s["layer"] == "tools" for s in traced_with_admin["segments"]))
+        self.assertFalse(any(s["source_path"] == "tools/guide.md" for s in traced_with_admin["segments"]))
 
         traced_no_admin = pm.render_with_trace(
             "system",
@@ -239,11 +242,56 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
             self.assertIn("佛系群友", res_live["messages"][0]["content"])
             self.assertIn("只读测试群", res_live["messages"][1]["content"])
             self.assertIn("别消费这条投喂", res_live["messages"][1]["content"])
-            self.assertIn("本轮行动参考 · 休息期", res_live["messages"][1]["content"])
+            self.assertIn("当前节律 · 休息期", res_live["messages"][1]["content"])
             self.assertTrue(any(t["function"]["name"] == "roll_or_pick" for t in res_live["tools"]))
+            self.assertIn("request_payload", res_live)
+            self.assertIn("thinking_level", res_live["model"])
+            self.assertEqual(res_live["request_payload"]["messages"], res_live["messages"])
             self.assertIn("compare", res_live)
             self.assertIn("佛系群友", res_live["compare"]["system_diff"])
             self.assertGreater(res_live["metrics"]["total_est_tokens"], 0)
+
+            # 多轮样板预览：Step 2 Compact、Step N soft_limit_hint、异常 no_tool_reminder（含草稿覆写）
+            res_compact = build_scenario_preview(
+                app,
+                {
+                    "target": "main",
+                    "pack": "Basic",
+                    "rhythm": "active",
+                    "wake_reason": "at_bot",
+                    "data_source": "mock",
+                    "turn_stage": "multi_turn_compact",
+                },
+            )
+            self.assertEqual(len(res_compact["messages"]), 4)
+            self.assertEqual([m["role"] for m in res_compact["messages"]], ["system", "user", "assistant", "tool"])
+            self.assertIn("【滚动工作记忆】", res_compact["messages"][2]["content"])
+            self.assertTrue(bool(res_compact["messages"][2].get("tool_calls")))
+            self.assertGreater(res_compact["metrics"]["extra_turns_est_tokens"], 0)
+
+            res_soft = build_scenario_preview(
+                app,
+                {
+                    "target": "main",
+                    "pack": "Basic",
+                    "turn_stage": "multi_turn_soft_limit",
+                    "draft_overrides": {"harness/soft_limit_hint.md": "[草稿收尾测试] 准备下线"},
+                },
+            )
+            self.assertEqual(len(res_soft["messages"]), 4)
+            self.assertIn("[草稿收尾测试] 准备下线", res_soft["messages"][3]["content"])
+
+            res_notool = build_scenario_preview(
+                app,
+                {
+                    "target": "main",
+                    "pack": "Basic",
+                    "turn_stage": "no_tool_reminder",
+                    "draft_overrides": {"harness/no_tool_reminder.md": "[草稿未调工具提醒] 请调工具"},
+                },
+            )
+            self.assertEqual([m["role"] for m in res_notool["messages"]], ["system", "user", "assistant", "user"])
+            self.assertIn("[草稿未调工具提醒] 请调工具", res_notool["messages"][3]["content"])
 
             # 断言严格只读：游标未推进，开发者通知未被消费！
             self.assertEqual(app.db.get_read_cursor("group:7001"), 0)
@@ -282,7 +330,8 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
                 ov = r_ov.json()
                 self.assertEqual(ov["active_pack"], "Basic")
                 self.assertEqual(len(ov["subagents"]), 4)
-                self.assertGreaterEqual(len(ov["skills"]), 4)
+                self.assertEqual([s["name"] for s in ov["skills"]], ["casual_games"])
+                self.assertEqual(ov["tools_summary"]["core_count"], 12)
                 self.assertEqual(ov["inspected"]["issues"], [])
 
                 # 2. 创建扩展包 -> 覆写文件 -> 还原继承 -> 删除包
@@ -379,7 +428,7 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(r_prev.status_code, 200)
-                self.assertIn("本轮行动参考 · 活跃期", r_prev.json()["messages"][1]["content"])
+                self.assertIn("当前节律 · 活跃期", r_prev.json()["messages"][1]["content"])
 
                 # 6. 路径穿越拦截
                 r_bad = await client.get("/api/prompt-studio/file?pack=Basic&path=../config.toml")

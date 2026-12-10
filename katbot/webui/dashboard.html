@@ -1274,9 +1274,18 @@
               </select>
             </div>
             <div class="field">
-              <label>模拟通过 load_skill 解锁的工具</label>
-              <div id="ps-prev-skills-checks" class="row" style="gap:8px;padding-top:4px;justify-content:flex-start"></div>
+              <label>Session 轮次样板（首轮 / 多轮 Compact / 收尾）</label>
+              <select id="ps-prev-turn-stage">
+                <option value="step1">Step 1 · 醒来首轮（完整初始请求）</option>
+                <option value="multi_turn_compact">Step 2 · 多轮工具返回（滚动 Compact 样板）</option>
+                <option value="multi_turn_soft_limit">Step N · 临近上限收尾提醒（soft_limit_hint）</option>
+                <option value="no_tool_reminder">异常纠偏 · 纯内心未调工具（no_tool_reminder）</option>
+              </select>
             </div>
+          </div>
+          <div class="row" style="margin-bottom:10px;justify-content:flex-start;gap:12px">
+            <span class="muted" style="font-size:12px">模拟 load_skill 解锁按需工具：</span>
+            <div id="ps-prev-skills-checks" class="row" style="gap:8px;justify-content:flex-start"></div>
           </div>
         </div>
 
@@ -1306,7 +1315,8 @@
       <div class="card">
         <div class="row" style="margin-bottom:10px">
           <div class="ps-subtabs" id="ps-prev-view-tabs" style="margin-bottom:0">
-            <button class="ps-subtab active" data-pview="raw">完整原始消息 (System + User)</button>
+            <button class="ps-subtab active" data-pview="raw">完整请求消息 (Tools + Messages)</button>
+            <button class="ps-subtab" data-pview="json">原始 API 请求体 JSON</button>
             <button class="ps-subtab" data-pview="trace">来源溯源与分块视图</button>
             <button class="ps-subtab" data-pview="tools">Tools JSON Schema</button>
             <button class="ps-subtab" data-pview="diff">双包 Diff 对比</button>
@@ -1314,6 +1324,7 @@
           <div class="row" style="gap:6px">
             <button class="btn ps-btn-sm" id="btn-ps-copy-sys">复制 System</button>
             <button class="btn ps-btn-sm" id="btn-ps-copy-user">复制 User</button>
+            <button class="btn ps-btn-sm" id="btn-ps-copy-json">复制全量 JSON</button>
           </div>
         </div>
         <div id="ps-prev-view-body"></div>
@@ -1354,23 +1365,56 @@
       <div class="grid-2" id="ps-subagents-grid"></div>
     </section>
 
-    <!-- PS TAB 5: Skills & Tools Polish -->
+    <!-- PS TAB 5: Tools & Skills Polish -->
     <section class="panel" id="panel-ps-tools-skills">
-      <div class="grid-2" style="margin-bottom:14px">
-        <!-- Skills Editor -->
-        <div class="card">
-          <div class="card-title">
-            <span>渐进式技能目录（skills/*.md · 实时热重载）</span>
-            <button class="btn ps-btn-sm" id="btn-ps-new-skill">+ 新建 Skill</button>
+      <!-- Tools Master-Detail Editor (Primary) -->
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>Tools 工具与参数自然语言描述精校（直接注入 Tool Schema · tools/overrides.toml）</span>
+          <span id="ps-tools-schema-badge" class="badge b-green">-</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;gap:10px;flex-wrap:wrap">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <span class="mono" style="font-size:12px">作用包：<strong id="ps-tools-pack-label">-</strong></span>
+            <div class="ps-subtabs" id="ps-tools-filter-tabs" style="margin-bottom:0">
+              <button class="ps-subtab active" data-tfilter="all">全部工具</button>
+              <button class="ps-subtab" data-tfilter="core">Core 常驻</button>
+              <button class="ps-subtab" data-tfilter="ondemand">按需解锁</button>
+              <button class="ps-subtab" data-tfilter="overridden">已覆写</button>
+            </div>
           </div>
-          <div class="tail-item" style="margin-bottom:10px">
-            <div class="kpi-label" style="margin-bottom:4px">Wake 开头实际注入的极简索引预览：</div>
-            <pre id="ps-skills-index-preview" class="mono" style="margin:0;font-size:12px;white-space:pre-wrap"></pre>
+          <div class="row" style="gap:6px">
+            <button class="btn btn-primary ps-btn-sm" id="btn-ps-save-tools-ov">保存全部工具描述覆写</button>
+            <button class="btn ps-btn-sm ps-btn-danger" id="btn-ps-reset-tools-ov">重置本包覆写</button>
           </div>
-          <div id="ps-skills-list" class="scroll-box" style="max-height:240px;margin-bottom:10px"></div>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px">
+          模型直接通过 Tool Schema 理解每个工具的用途与参数边界（无需冗余的 tool guide 文档）。右侧直接编辑自然语言描述即可覆盖默认值，不改动参数类型/枚举/必填校验。
+        </div>
+        <div id="toast-ps-tools" class="feed-toast" style="margin-bottom:8px"></div>
+        <div style="display:grid;grid-template-columns:270px minmax(0,1fr);gap:14px;align-items:start">
+          <div id="ps-tools-sidebar" class="scroll-box" style="max-height:640px;padding-right:4px"></div>
+          <div id="ps-tool-detail" class="tail-item" style="margin:0;padding:14px"></div>
+        </div>
+      </div>
+
+      <!-- Skills Editor (Optional On-Demand Sample) -->
+      <div class="card">
+        <div class="card-title">
+          <span>按需技能目录与样板（skills/*.md · 实时热重载）</span>
+          <button class="btn ps-btn-sm" id="btn-ps-new-skill">+ 新建 Skill</button>
+        </div>
+        <div class="grid-2">
+          <div>
+            <div class="tail-item" style="margin-bottom:10px">
+              <div class="kpi-label" style="margin-bottom:4px">Wake 开头实际注入的极简技能索引预览：</div>
+              <pre id="ps-skills-index-preview" class="mono" style="margin:0;font-size:12px;white-space:pre-wrap"></pre>
+            </div>
+            <div id="ps-skills-list" class="scroll-box" style="max-height:260px"></div>
+          </div>
           <div id="ps-skill-editor-wrap">
             <div class="row" style="margin-bottom:6px">
-              <strong class="mono" id="ps-skill-editor-title">点击上方技能进行编辑</strong>
+              <strong class="mono" id="ps-skill-editor-title">点击左侧技能进行编辑</strong>
               <span id="ps-skill-tools-badge" class="badge b-muted">-</span>
             </div>
             <textarea id="ps-skill-editor" class="code-editor" style="min-height:220px" placeholder="---&#10;name: my_skill&#10;description: 一句话触发说明&#10;tools: []&#10;---&#10;&#10;技能详细指引..."></textarea>
@@ -1383,26 +1427,6 @@
             </div>
             <div id="toast-ps-skill" class="feed-toast"></div>
           </div>
-        </div>
-
-        <!-- Tools Overrides Editor -->
-        <div class="card">
-          <div class="card-title">
-            <span>Tools 工具与参数描述精校（tools/overrides.toml）</span>
-            <span id="ps-tools-schema-badge" class="badge b-green">-</span>
-          </div>
-          <div class="muted" style="font-size:12px;margin-bottom:10px">
-            仅覆写发给模型的自然语言描述，绝不改动参数类型/枚举/必填校验；留空即自动使用代码默认描述。
-          </div>
-          <div class="row" style="margin-bottom:10px">
-            <span class="mono" style="font-size:12px">作用包：<strong id="ps-tools-pack-label">-</strong></span>
-            <div class="row" style="gap:6px">
-              <button class="btn btn-primary ps-btn-sm" id="btn-ps-save-tools-ov">保存全部工具描述覆写</button>
-              <button class="btn ps-btn-sm ps-btn-danger" id="btn-ps-reset-tools-ov">重置本包覆写</button>
-            </div>
-          </div>
-          <div id="toast-ps-tools" class="feed-toast" style="margin-bottom:8px"></div>
-          <div id="ps-tools-list" class="scroll-box" style="max-height:560px"></div>
         </div>
       </div>
     </section>
@@ -1727,6 +1751,9 @@
       psPreviewView: 'raw',
       psSelectedSkill: null,
       psToolsData: null,
+      psSelectedTool: null,
+      psToolDrafts: {},
+      psToolsFilter: 'all',
       pendingStateFile: null,
       memories: [],
       users: [],
@@ -3288,6 +3315,7 @@
         data_source: $('ps-prev-source').value,
         energy_tier: $('ps-prev-energy').value,
         mood_preset: $('ps-prev-mood').value,
+        turn_stage: ($('ps-prev-turn-stage') && $('ps-prev-turn-stage').value) || 'step1',
         unlocked_skills: unlocked,
         draft_overrides: useDrafts ? psGetPackDrafts(pack) : {},
       };
@@ -3314,7 +3342,10 @@
     function renderPsPreviewResult(res) {
       const m = res.metrics || {};
       const mod = res.model || {};
-      $('ps-prev-model-badge').textContent = `${mod.role || '-'} · ${mod.model || '-'} (T=${mod.temperature ?? '-'})`;
+      const thinkTxt = mod.thinking_level
+        ? ` · think=${mod.thinking_level}${mod.thinking_scene ? `(${mod.thinking_scene})` : ''}`
+        : '';
+      $('ps-prev-model-badge').textContent = `${mod.role || '-'} · ${mod.model || '-'}${thinkTxt} · T=${mod.temperature ?? '-'}`;
 
       if (res.policy) {
         const p = res.policy;
@@ -3328,11 +3359,13 @@
         ? `<div class="feed-toast err" style="margin-top:0">${warns.map((w) => `⚠ ${esc(w)}`).join('<br/>')}</div>`
         : '';
 
+      const extraTok = Number(m.extra_turns_est_tokens || 0);
+      const extraSub = extraTok > 0 ? ` · 含多轮 +${extraTok}t` : '';
       $('ps-prev-kpis').innerHTML = `
         <div class="card">
           <div class="kpi-label">本次请求总估算 Tokens</div>
           <div class="kpi-value" style="color:var(--accent)">${(m.total_est_tokens || 0).toLocaleString()}</div>
-          <div class="kpi-sub mono">${(m.total_chars || 0).toLocaleString()} 字符 · 链: ${(res.pack_chain || []).join('→')}</div>
+          <div class="kpi-sub mono">${(m.total_chars || 0).toLocaleString()} 字符${extraSub} · 链: ${(res.pack_chain || []).join('→')}</div>
         </div>
         <div class="card">
           <div class="kpi-label">System Prompt（静态 KV Cache）</div>
@@ -3391,20 +3424,91 @@
       const usrMsg = (res.messages && res.messages[1] && res.messages[1].content) || '';
 
       if (view === 'raw') {
+        const msgs = res.messages || [];
+        const tools = res.tools || [];
+        const layoutBanner = res.payload_layout_note
+          ? `<div class="tail-item" style="margin-bottom:10px;font-size:12px;color:var(--muted)"><strong>传输顺序说明：</strong>${esc(res.payload_layout_note)}</div>`
+          : '';
+        const toolsPrefixCard = tools.length
+          ? `
+          <div class="ps-seg-card">
+            <div class="ps-seg-hdr">
+              <div class="row" style="gap:6px">
+                <span class="badge b-green">tools (顶层参数 · 静态前缀)</span>
+                <strong>${tools.length} 个可见工具</strong>
+                <span class="muted mono" style="font-size:11.5px">[${tools.map((t) => esc(t?.function?.name || '?')).join(', ')}]</span>
+              </div>
+              <span class="muted mono">${(res.metrics?.tools_chars || 0).toLocaleString()} 字 · ~${res.metrics?.tools_est_tokens || 0} tok</span>
+            </div>
+            <details style="padding:8px 12px">
+              <summary style="cursor:pointer;font-size:12px;color:var(--accent)">展开查看发送给模型的完整 tools JSON 定义</summary>
+              <pre class="ps-seg-body" style="max-height:360px;margin-top:8px">${esc(JSON.stringify(tools, null, 2))}</pre>
+            </details>
+          </div>
+          `
+          : '';
+
+        const roleBadgeMap = {
+          system: { cls: 'b-purple', hint: '静态 KV Cache' },
+          user: { cls: 'b-amber', hint: '动态输入' },
+          assistant: { cls: 'b-blue', hint: '上轮思考/Compact + tool_calls' },
+          tool: { cls: 'b-green', hint: '工具返回结果' },
+        };
+        const msgCards = msgs.map((msg, idx) => {
+          const role = msg.role || 'unknown';
+          const info = roleBadgeMap[role] || { cls: 'b-muted', hint: '' };
+          const text = msg.content || '';
+          const stageHint = idx === 0 && role === 'system'
+            ? '静态 KV Cache'
+            : (idx === 1 && role === 'user' ? 'Wake Observation（醒来输入）' : (idx > 1 && role === 'user' ? '运行时纠偏提醒 (no_tool_reminder)' : info.hint));
+          const callIdTag = msg.tool_call_id ? ` <span class="muted mono" style="font-size:11.5px">tool_call_id=${esc(msg.tool_call_id)}</span>` : '';
+          const toolCallsBlock = Array.isArray(msg.tool_calls) && msg.tool_calls.length
+            ? `<div style="border-top:1px dashed var(--border);padding:8px 12px;background:rgba(59,130,246,0.05)">
+                 <div class="kpi-label" style="margin-bottom:4px">tool_calls (${msg.tool_calls.length})</div>
+                 <pre class="ps-seg-body" style="padding:0;max-height:240px">${esc(JSON.stringify(msg.tool_calls, null, 2))}</pre>
+               </div>`
+            : '';
+          const tokHint = idx === 0 && role === 'system'
+            ? `${text.length} 字 · ~${res.metrics?.system_est_tokens || 0} tok`
+            : (idx === 1 && role === 'user'
+              ? `${text.length} 字 · ~${res.metrics?.user_est_tokens || 0} tok`
+              : `${text.length} 字`);
+          return `
+            <div class="ps-seg-card">
+              <div class="ps-seg-hdr">
+                <div class="row" style="gap:6px">
+                  <span class="badge ${info.cls}">#${idx + 1} role: ${esc(role)}</span>
+                  <span class="muted" style="font-size:12px">${esc(stageHint)}</span>${callIdTag}
+                </div>
+                <span class="muted mono">${tokHint}</span>
+              </div>
+              <pre class="ps-seg-body">${esc(text || '(空)')}</pre>
+              ${toolCallsBlock}
+            </div>
+          `;
+        }).join('');
+
+        body.innerHTML = layoutBanner + toolsPrefixCard + msgCards;
+        return;
+      }
+
+      if (view === 'json') {
+        const reqPayload = res.request_payload || {
+          model: res.model?.model,
+          temperature: res.model?.temperature,
+          max_tokens: res.model?.max_tokens,
+          thinking_level: res.model?.thinking_level,
+          tools: res.tools || [],
+          messages: res.messages || [],
+        };
+        const pretty = JSON.stringify(reqPayload, null, 2);
         body.innerHTML = `
           <div class="ps-seg-card">
             <div class="ps-seg-hdr">
-              <strong>role: system</strong>
-              <span class="muted mono">${sysMsg.length} 字 · ~${res.metrics.system_est_tokens} tok</span>
+              <strong>完整 OpenAI 兼容请求体（model + thinking + tools + ${(res.messages || []).length} 条 messages）</strong>
+              <span class="muted mono">${pretty.length.toLocaleString()} 字符</span>
             </div>
-            <pre class="ps-seg-body">${esc(sysMsg)}</pre>
-          </div>
-          <div class="ps-seg-card">
-            <div class="ps-seg-hdr">
-              <strong>role: user</strong>
-              <span class="muted mono">${usrMsg.length} 字 · ~${res.metrics.user_est_tokens} tok</span>
-            </div>
-            <pre class="ps-seg-body">${esc(usrMsg)}</pre>
+            <pre class="ps-seg-body" style="max-height:660px">${esc(pretty)}</pre>
           </div>
         `;
         return;
@@ -3617,6 +3721,227 @@
     }
 
     // ---------- PS TAB 5: Skills & Tools Polish ----------
+    function psGetToolDraft(t) {
+      if (!state.psToolDrafts[t.name]) {
+        const params = {};
+        (t.params || []).forEach((p) => {
+          params[p.name] = p.effective_description || '';
+        });
+        state.psToolDrafts[t.name] = {
+          description: t.effective_description || '',
+          params,
+        };
+      }
+      return state.psToolDrafts[t.name];
+    }
+
+    function psToolHasCustomDiff(t) {
+      const d = psGetToolDraft(t);
+      if ((d.description || '').trim() !== (t.default_description || '').trim()) return true;
+      return (t.params || []).some((p) => (d.params?.[p.name] || '').trim() !== (p.default_description || '').trim());
+    }
+
+    function psToolHasUnsavedEdit(t) {
+      const d = psGetToolDraft(t);
+      if ((d.description || '').trim() !== (t.effective_description || '').trim()) return true;
+      return (t.params || []).some((p) => (d.params?.[p.name] || '').trim() !== (p.effective_description || '').trim());
+    }
+
+    function psBuildLiveToolSchema(t) {
+      const d = psGetToolDraft(t);
+      const schema = JSON.parse(JSON.stringify(t.schema || {}));
+      if (schema.function) {
+        const desc = (d.description || '').trim();
+        schema.function.description = desc || t.default_description || '';
+        const props = schema.function.parameters && schema.function.parameters.properties;
+        if (props && typeof props === 'object') {
+          (t.params || []).forEach((p) => {
+            if (props[p.name] && typeof props[p.name] === 'object') {
+              const pdesc = (d.params?.[p.name] || '').trim();
+              if (pdesc) props[p.name].description = pdesc;
+              else if (p.default_description) props[p.name].description = p.default_description;
+            }
+          });
+        }
+      }
+      return schema;
+    }
+
+    function renderPsToolsSidebar() {
+      const toolData = state.psToolsData;
+      const box = $('ps-tools-sidebar');
+      if (!toolData || !box) return;
+      const filter = state.psToolsFilter || 'all';
+      const allTools = toolData.tools || [];
+      const filtered = allTools.filter((t) => {
+        if (filter === 'core') return !!t.core;
+        if (filter === 'ondemand') return !t.core;
+        if (filter === 'overridden') return psToolHasCustomDiff(t) || !!t.is_overridden;
+        return true;
+      });
+      if (!filtered.length) {
+        box.innerHTML = '<div class="empty">当前筛选条件下无工具</div>';
+        return;
+      }
+      if (!filtered.some((t) => t.name === state.psSelectedTool)) {
+        state.psSelectedTool = filtered[0].name;
+      }
+      box.innerHTML = filtered.map((t) => {
+        const active = t.name === state.psSelectedTool;
+        const dirty = psToolHasUnsavedEdit(t);
+        const custom = psToolHasCustomDiff(t);
+        const badgeHtml = t.core
+          ? '<span class="badge b-blue" style="font-size:10.5px;padding:1px 6px">Core</span>'
+          : `<span class="badge b-muted" style="font-size:10.5px;padding:1px 6px">${esc((t.unlocked_by_skills || [])[0] || '按需')}</span>`;
+        const stateTag = dirty
+          ? '<span class="badge b-amber" style="font-size:10.5px;padding:1px 6px">未保存</span>'
+          : (custom ? '<span class="badge b-green" style="font-size:10.5px;padding:1px 6px">已覆写</span>' : '');
+        return `
+          <div class="list-item ${active ? 'selected' : ''}" data-ps-tool-select="${esc(t.name)}" style="padding:8px 10px;margin-bottom:6px">
+            <div class="row" style="gap:6px">
+              <strong class="mono" style="font-size:12.5px">${esc(t.name)}</strong>
+              <span class="muted mono" style="font-size:11px">~${t.schema_est_tokens}t</span>
+            </div>
+            <div class="row" style="gap:5px;justify-content:flex-start;margin-top:4px">
+              ${badgeHtml}
+              ${stateTag}
+              <span class="muted" style="font-size:11px">${(t.params || []).length} 参数</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      box.querySelectorAll('[data-ps-tool-select]').forEach((el) => {
+        el.onclick = () => {
+          state.psSelectedTool = el.dataset.psToolSelect;
+          renderPsToolsSidebar();
+          renderPsToolDetail();
+        };
+      });
+    }
+
+    function syncPsToolLiveSchema(t) {
+      const schema = psBuildLiveToolSchema(t);
+      const raw = JSON.stringify(schema);
+      const estTok = Math.max(1, Math.round(raw.length / 2.2));
+      const statEl = $('ps-tool-live-stats');
+      if (statEl) statEl.textContent = `${raw.length} 字 · ~${estTok} tok`;
+      const preEl = $('ps-tool-live-schema-pre');
+      if (preEl) preEl.textContent = JSON.stringify(schema, null, 2);
+    }
+
+    function renderPsToolDetail() {
+      const toolData = state.psToolsData;
+      const box = $('ps-tool-detail');
+      if (!toolData || !box) return;
+      const tools = toolData.tools || [];
+      const t = tools.find((x) => x.name === state.psSelectedTool) || tools[0];
+      if (!t) {
+        box.innerHTML = '<div class="empty">暂无可编辑的工具</div>';
+        return;
+      }
+      state.psSelectedTool = t.name;
+      const draft = psGetToolDraft(t);
+      const liveSchema = psBuildLiveToolSchema(t);
+      const liveRaw = JSON.stringify(liveSchema);
+      const liveTok = Math.max(1, Math.round(liveRaw.length / 2.2));
+
+      const paramsHtml = (t.params || []).map((p) => {
+        const enumBadge = (p.enum && p.enum.length)
+          ? `<span class="badge b-muted" style="font-size:10.5px;padding:1px 6px">enum: ${esc(p.enum.join(' | '))}</span>`
+          : '';
+        const val = draft.params?.[p.name] ?? p.effective_description ?? '';
+        return `
+          <div style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:rgba(255,255,255,0.015)">
+            <div class="row" style="margin-bottom:5px;gap:6px;flex-wrap:wrap">
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <strong class="mono" style="font-size:12.5px">${esc(p.name)}</strong>
+                <span class="badge b-blue" style="font-size:10.5px;padding:1px 6px">${esc(p.type)}</span>
+                ${p.required ? '<span class="badge b-amber" style="font-size:10.5px;padding:1px 6px">必填</span>' : '<span class="muted" style="font-size:11px">可选</span>'}
+                ${enumBadge}
+              </div>
+              <button class="btn ps-btn-sm" data-ps-reset-param="${esc(p.name)}" style="font-size:11px;padding:2px 7px">恢复默认</button>
+            </div>
+            <textarea class="code-editor" data-ps-tool-param="${esc(p.name)}" rows="2" style="min-height:48px;font-size:12.5px;line-height:1.45" placeholder="留空则沿用代码默认描述...">${esc(val)}</textarea>
+            <div class="muted" style="font-size:11px;margin-top:4px">默认：${esc(p.default_description || '(无)')}</div>
+          </div>
+        `;
+      }).join('');
+
+      box.innerHTML = `
+        <div class="row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <strong class="mono" style="font-size:15px">${esc(t.name)}</strong>
+            <span class="badge ${t.core ? 'b-blue' : 'b-muted'}">${t.core ? 'Core 常驻工具' : `按需解锁 (${esc((t.unlocked_by_skills || []).join(', ') || '隐藏')})`}</span>
+            ${t.is_overridden ? `<span class="badge b-green">已覆写 (${esc(t.override_source_pack || toolData.pack)})</span>` : ''}
+          </div>
+          <div class="row" style="gap:8px">
+            <span id="ps-tool-live-stats" class="muted mono" style="font-size:12px">${liveRaw.length} 字 · ~${liveTok} tok</span>
+            <button class="btn ps-btn-sm" id="btn-ps-reset-this-tool">恢复此工具全部默认</button>
+          </div>
+        </div>
+
+        <div style="margin-bottom:12px">
+          <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px">工具自然语言描述（直接写入 Tool Schema 的 function.description）</label>
+          <textarea id="ps-tool-desc-editor" class="code-editor" rows="5" style="min-height:104px;font-size:13px;line-height:1.55">${esc(draft.description || '')}</textarea>
+          <details style="margin-top:6px">
+            <summary style="cursor:pointer;font-size:11.5px;color:var(--muted)">查看代码内置默认描述（对照参考）</summary>
+            <pre class="mono" style="margin:6px 0 0;padding:8px;border-radius:6px;background:rgba(0,0,0,0.2);font-size:11.5px;white-space:pre-wrap;color:var(--muted)">${esc(t.default_description || '')}</pre>
+          </details>
+        </div>
+
+        <div style="margin-bottom:12px">
+          <div class="row" style="margin-bottom:6px">
+            <span style="font-size:12.5px;font-weight:600">参数自然语言描述（共 ${(t.params || []).length} 个参数 · 仅改文案，不改类型/枚举/校验）</span>
+          </div>
+          ${paramsHtml || '<div class="muted" style="font-size:12px">该工具无需参数。</div>'}
+        </div>
+
+        <details>
+          <summary style="cursor:pointer;font-size:12px;color:var(--accent)">预览该工具最终发给模型的 OpenAI JSON Schema（随编辑实时更新）</summary>
+          <pre id="ps-tool-live-schema-pre" class="ps-seg-body" style="max-height:320px;margin-top:8px">${esc(JSON.stringify(liveSchema, null, 2))}</pre>
+        </details>
+      `;
+
+      const descEl = $('ps-tool-desc-editor');
+      if (descEl) {
+        descEl.oninput = () => {
+          draft.description = descEl.value;
+          syncPsToolLiveSchema(t);
+          renderPsToolsSidebar();
+        };
+      }
+      box.querySelectorAll('[data-ps-tool-param]').forEach((ta) => {
+        ta.oninput = () => {
+          const pn = ta.dataset.psToolParam;
+          draft.params[pn] = ta.value;
+          syncPsToolLiveSchema(t);
+          renderPsToolsSidebar();
+        };
+      });
+      box.querySelectorAll('[data-ps-reset-param]').forEach((btn) => {
+        btn.onclick = () => {
+          const pn = btn.dataset.psResetParam;
+          const p = (t.params || []).find((x) => x.name === pn);
+          if (!p) return;
+          draft.params[pn] = p.default_description || '';
+          renderPsToolDetail();
+          renderPsToolsSidebar();
+        };
+      });
+      const resetToolBtn = $('btn-ps-reset-this-tool');
+      if (resetToolBtn) {
+        resetToolBtn.onclick = () => {
+          draft.description = t.default_description || '';
+          (t.params || []).forEach((p) => {
+            draft.params[p.name] = p.default_description || '';
+          });
+          renderPsToolDetail();
+          renderPsToolsSidebar();
+        };
+      }
+    }
+
     async function loadPsToolsAndSkills() {
       const pack = state.psPack || 'Basic';
       const [skData, toolData] = await Promise.all([
@@ -3624,6 +3949,7 @@
         api(`/api/prompt-studio/tools?pack=${encodeURIComponent(pack)}`),
       ]);
       state.psToolsData = toolData;
+      state.psToolDrafts = {};
 
       $('ps-skills-index-preview').textContent = skData.index_preview || '(暂无技能)';
       const skills = skData.skills || [];
@@ -3642,41 +3968,21 @@
       $('ps-skills-list').querySelectorAll('[data-ps-skill]').forEach((el) => {
         el.onclick = () => openPsSkill(el.dataset.psSkill);
       });
-      if (!state.psSelectedSkill && skills.length) {
+      if ((!state.psSelectedSkill || !skills.some((s) => s.name === state.psSelectedSkill)) && skills.length) {
         await openPsSkill(skills[0].name);
       }
 
-      // Render Tools Overrides
+      // Render Tools Master-Detail Editor
       $('ps-tools-pack-label').textContent = `${toolData.pack}（链: ${(toolData.pack_chain || []).join(' → ')}）`;
-      $('ps-tools-schema-badge').textContent = `Core ${toolData.core_count} 个 · ${toolData.core_schema_chars} 字符 (~${toolData.core_schema_est_tokens} tok)`;
+      $('ps-tools-schema-badge').textContent = `Core ${toolData.core_count} 个 · 按需 ${toolData.ondemand_count || 0} 个 · ${toolData.core_schema_chars} 字 (~${toolData.core_schema_est_tokens} tok)`;
 
       const tools = toolData.tools || [];
-      $('ps-tools-list').innerHTML = tools.map((t) => {
-        const paramsHtml = (t.params || []).map((p) => `
-          <div style="margin-top:6px;padding-left:8px;border-left:2px solid var(--border)">
-            <div class="row" style="font-size:11.5px;margin-bottom:2px">
-              <span class="mono"><strong>${esc(p.name)}</strong> <span class="muted">(${esc(p.type)}${p.required ? ' · 必填' : ''})</span></span>
-              <span class="muted">默认: ${esc(p.default_description || '(无)')}</span>
-            </div>
-            <input type="text" data-tov-tool="${esc(t.name)}" data-tov-param="${esc(p.name)}" value="${esc(p.override_description || '')}" placeholder="留空使用默认描述..." style="width:100%;padding:5px 8px;font-size:12px" />
-          </div>
-        `).join('');
-        return `
-          <div class="ps-tool-card">
-            <div class="row" style="margin-bottom:6px">
-              <div class="row" style="gap:6px">
-                <strong class="mono">${esc(t.name)}</strong>
-                <span class="badge ${t.core ? 'b-blue' : 'b-muted'}">${t.core ? 'Core 常驻' : `按需 (${(t.unlocked_by_skills || []).join(',') || '隐藏'})`}</span>
-                ${t.is_overridden ? `<span class="badge b-green">已覆写 (${esc(t.override_source_pack || toolData.pack)})</span>` : ''}
-              </div>
-              <span class="muted mono" style="font-size:11.5px">${t.schema_chars} 字 · ~${t.schema_est_tokens}t</span>
-            </div>
-            <div class="muted" style="font-size:11.5px;margin-bottom:4px">默认描述：${esc(t.default_description)}</div>
-            <input type="text" data-tov-tool="${esc(t.name)}" data-tov-desc="1" value="${esc(t.override_description || '')}" placeholder="输入自定义工具描述（留空则沿用默认）..." style="width:100%;padding:6px 9px;font-size:12.5px" />
-            ${paramsHtml ? `<details style="margin-top:7px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">参数描述覆写（${t.params.length} 个参数）</summary>${paramsHtml}</details>` : ''}
-          </div>
-        `;
-      }).join('');
+      tools.forEach((t) => psGetToolDraft(t));
+      if (!state.psSelectedTool && tools.length) {
+        state.psSelectedTool = tools[0].name;
+      }
+      renderPsToolsSidebar();
+      renderPsToolDetail();
     }
 
     async function openPsSkill(name) {
@@ -4250,7 +4556,7 @@
 
     // 场景预览器事件绑定
     $('ps-prev-target').onchange = () => { togglePsPreviewMainOpts(); runPsPreview(); };
-    ['ps-prev-pack', 'ps-prev-compare', 'ps-prev-rhythm', 'ps-prev-reason', 'ps-prev-source', 'ps-prev-energy', 'ps-prev-mood', 'ps-prev-private', 'ps-prev-use-drafts'].forEach((id) => {
+    ['ps-prev-pack', 'ps-prev-compare', 'ps-prev-rhythm', 'ps-prev-reason', 'ps-prev-source', 'ps-prev-energy', 'ps-prev-mood', 'ps-prev-turn-stage', 'ps-prev-private', 'ps-prev-use-drafts'].forEach((id) => {
       if ($(id)) $(id).onchange = runPsPreview;
     });
     $('ps-prev-skills-checks').onchange = runPsPreview;
@@ -4270,6 +4576,12 @@
       const txt = state.psPreviewResult?.messages?.[1]?.content || '';
       if (txt && navigator.clipboard) navigator.clipboard.writeText(txt);
     };
+    if ($('btn-ps-copy-json')) {
+      $('btn-ps-copy-json').onclick = () => {
+        const req = state.psPreviewResult?.request_payload;
+        if (req && navigator.clipboard) navigator.clipboard.writeText(JSON.stringify(req, null, 2));
+      };
+    }
 
     // Skills & Tools 事件绑定
     $('btn-ps-new-skill').onclick = () => {
@@ -4312,16 +4624,39 @@
         showToast('toast-ps-skill', false, `删除失败：${e.message}`);
       }
     };
+    if ($('ps-tools-filter-tabs')) {
+      $('ps-tools-filter-tabs').querySelectorAll('[data-tfilter]').forEach((btn) => {
+        btn.onclick = () => {
+          state.psToolsFilter = btn.dataset.tfilter || 'all';
+          $('ps-tools-filter-tabs').querySelectorAll('[data-tfilter]').forEach((b) => b.classList.toggle('active', b === btn));
+          renderPsToolsSidebar();
+          renderPsToolDetail();
+        };
+      });
+    }
     $('btn-ps-save-tools-ov').onclick = async () => {
       const pack = state.psPack || 'Basic';
+      const tools = state.psToolsData?.tools || [];
       const overrides = {};
-      document.querySelectorAll('#ps-tools-list [data-tov-tool]').forEach((inp) => {
-        const tn = inp.dataset.tovTool;
-        const val = (inp.value || '').trim();
-        if (!val) return;
-        overrides[tn] = overrides[tn] || { description: '', params: {} };
-        if (inp.dataset.tovDesc) overrides[tn].description = val;
-        else if (inp.dataset.tovParam) overrides[tn].params[inp.dataset.tovParam] = val;
+      tools.forEach((t) => {
+        const d = psGetToolDraft(t);
+        const desc = (d.description || '').trim();
+        const defDesc = (t.default_description || '').trim();
+        const paramsOut = {};
+        (t.params || []).forEach((p) => {
+          const pv = (d.params?.[p.name] || '').trim();
+          const defPv = (p.default_description || '').trim();
+          if (pv && pv !== defPv) {
+            paramsOut[p.name] = pv;
+          }
+        });
+        const hasDescOv = Boolean(desc && desc !== defDesc);
+        if (hasDescOv || Object.keys(paramsOut).length > 0) {
+          overrides[t.name] = {
+            description: hasDescOv ? desc : '',
+            params: paramsOut,
+          };
+        }
       });
       try {
         await postJson('/api/prompt-studio/tools/overrides', { pack, overrides });

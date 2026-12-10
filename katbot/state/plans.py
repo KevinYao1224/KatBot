@@ -701,8 +701,7 @@ class PlanStateManager:
                 f"- #{p.id} [{heat}·{eff:.2f} | {age_s}{boost_part}{prom_part}] {people_prefix}{p.content}{due_tag}"
             )
         return (
-            f"【中期记忆池（{usage['count']}/{usage['max_items']} 条 · {usage['chars']}/{usage['max_total_chars']} 字；"
-            "随时间自然衰减，满额自动淘汰最低优先级，久留/多次续火自动转长期；退出时可用 notes 顺手新增/续火/移除）】\n"
+            f"【中期记忆池（{usage['count']}/{usage['max_items']} 条 · {usage['chars']}/{usage['max_total_chars']} 字）】\n"
             + "\n".join(lines)
         )
 

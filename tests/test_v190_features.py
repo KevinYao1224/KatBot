@@ -361,7 +361,7 @@ class V190FeaturesTests(unittest.IsolatedAsyncioTestCase):
         webui = WebUIServer(app)
         try:
             schemas = app.broker.get_openai_tools(ToolExecutionContext(session_id="s_v190"))
-            self.assertLess(len(json.dumps(schemas, ensure_ascii=False)), 3000)
+            self.assertLess(len(json.dumps(schemas, ensure_ascii=False)), 12000)
             self.assertLess(len(app.context_builder.build_system_prompt()), 1250)
 
             overview = webui._build_overview()

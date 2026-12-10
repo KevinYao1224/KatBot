@@ -100,9 +100,7 @@ class SkillManager:
             return 0
         return self.load_from_dir(self._skills_dir)
 
-    _SKILL_ALIASES: dict[str, str] = {
-        "person_naming": "person_profile",
-    }
+    _SKILL_ALIASES: dict[str, str] = {}
 
     def get(self, name: str) -> Skill | None:
         direct = self._skills.get(name)

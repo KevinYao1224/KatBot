@@ -686,12 +686,9 @@ class LongTermMemoryState:
         if serendipity_items and not rag_items:
             return self.format_serendipity_section(serendipity_items, current)
         if serendipity_items:
-            header = (
-                "【脑海里顺带浮现的相关印象（含随机飘过的零星联想，仅供参考，"
-                "相关才顺口带过，不相关直接忽略）】"
-            )
+            header = "【脑海里顺带浮现的相关印象（含零星联想）】"
         else:
-            header = "【脑海里顺带浮现的相关印象（仅供参考，相关才顺口带过，不相关直接忽略）】"
+            header = "【脑海里顺带浮现的相关印象】"
         return f"{header}\n" + "\n".join(lines)
 
     def format_memories_as_impressions(
@@ -824,10 +821,7 @@ class LongTermMemoryState:
         spark_lines = [
             f"- ({format_relative_time(s.created_at, current)}) {s.content}" for s in sparks
         ]
-        return (
-            "【脑海里随机飘过的零星联想（纯属走神念头，不必强行使用）】\n"
-            + "\n".join(spark_lines)
-        )
+        return "【脑海里随机飘过的零星联想】\n" + "\n".join(spark_lines)
 
     # ------------------------------------------------------------------
     # 3. 后台异步巩固（v1.14.0 昼夜双轨：白天持久化观察区间，夜晚睡眠期单次全局巩固）
