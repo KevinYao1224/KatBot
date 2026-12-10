@@ -273,7 +273,6 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
                     "properties": {
                         "query": {"type": "string", "description": "回忆线索或人名"},
                         "memo": {"type": "string"},
-                        "think_next": {"type": "boolean"},
                     },
                 },
                 handler=handle_memory,

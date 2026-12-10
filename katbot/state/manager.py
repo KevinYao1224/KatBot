@@ -112,6 +112,7 @@ class BotState:
             bot_cfg=cfg.bot,
             people=self.people,
             short_term=self.short_term,
+            thinking_cfg=cfg.thinking,
         )
         self.psyche = PsycheStateManager(
             db,

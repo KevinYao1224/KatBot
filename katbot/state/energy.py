@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import CalibrationConfig, EnergyConfig, RhythmConfig, SessionConfig
 from ..llm.base import BaseLLMClient, LLMBudgetExhausted
+from ..llm.thinking import summarize_thinking_fingerprint
 from ..store.db import KatBotDB
 
 if TYPE_CHECKING:
@@ -102,14 +103,7 @@ def compute_calibration_fingerprint(cfg: KatBotConfig | None) -> tuple[str, str,
     try:
         main_r = cfg.llm.route("main")
         model = (main_r.model or "").strip()
-        if main_r.enable_thinking is True:
-            t_mode = "always"
-        elif main_r.enable_thinking is False:
-            t_mode = "off"
-        elif getattr(cfg.session, "dynamic_thinking_enabled", True):
-            t_mode = "dynamic"
-        else:
-            t_mode = "off"
+        t_mode = summarize_thinking_fingerprint(cfg)
     except Exception:
         model = ""
         t_mode = ""
@@ -1106,6 +1100,8 @@ class TokenEnergyEngine:
             step_index=int(m.get("step_index") or 0),
             thinking_enabled=bool(m.get("thinking_enabled", False)),
             thinking_requested=bool(m.get("thinking_requested", False)),
+            thinking_level=str(m.get("thinking_level") or ""),
+            thinking_scene=str(m.get("thinking_scene") or ""),
             compact_chars=int(m.get("compact_chars") or 0),
         )
         self.calibrator.add_pending_tokens(eff, now=ts)

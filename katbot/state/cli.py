@@ -788,6 +788,8 @@ async def import_state_bundle_dict(
                 "step_index": _count(u.get("step_index", 0)),
                 "thinking_enabled": _flag(u.get("thinking_enabled", False)),
                 "thinking_requested": _flag(u.get("thinking_requested", False)),
+                "thinking_level": str(u.get("thinking_level") or ""),
+                "thinking_scene": str(u.get("thinking_scene") or ""),
                 "compact_chars": _count(u.get("compact_chars", 0)),
             })
 

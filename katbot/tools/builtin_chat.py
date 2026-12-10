@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from ..bus import AsyncEventBus
 from ..config import HorizonConfig, KatBotConfig
 from ..llm.base import BaseLLMClient
+from ..llm.thinking import resolve_subtask_thinking
 from ..store.db import KatBotDB
 from ..store.models import Message
 from ..transport.base import BaseTransport
@@ -371,6 +372,7 @@ def register_chat_tools(
             if prompts is not None
             else _SKIM_SUBAGENT_PROMPT
         )
+        skim_level, skim_scene = resolve_subtask_thinking(cfg.thinking, "skim")
         resp = await llm.chat_safe(
             [
                 {"role": "system", "content": skim_system},
@@ -379,7 +381,13 @@ def register_chat_tools(
             role="skim",
             temperature=0.4,
             max_tokens=300,
-            usage_meta={"session_id": ctx.session_id},
+            thinking_level=skim_level,
+            usage_meta={
+                "session_id": ctx.session_id,
+                "thinking_level": skim_level,
+                "thinking_scene": skim_scene,
+                "thinking_enabled": skim_level != "off",
+            },
         )
         impression = (resp.content or "").strip()
         if not impression or resp.finish_reason != "stop" or resp.tool_calls:
@@ -1614,7 +1622,6 @@ def register_chat_tools(
                         "mode": {"type": "string", "enum": ["browse", "skim"]},
                         "page": {"type": "integer"},
                         "memo": {"type": "string"},
-                        "think_next": {"type": "boolean"},
                     },
                     "required": ["action"],
                 },
@@ -1656,7 +1663,6 @@ def register_chat_tools(
                         "session_vibe": {"type": "string"},
                         "notes": {"type": "object", "description": "同close_session.notes"},
                         "memo": {"type": "string"},
-                        "think_next": {"type": "boolean"},
                     },
                 },
                 handler=handle_send_message,
@@ -1689,7 +1695,6 @@ def register_chat_tools(
                         "max_wait_sec": {"type": "number"},
                         "enter_active": {"type": "boolean"},
                         "memo": {"type": "string"},
-                        "think_next": {"type": "boolean"},
                     },
                 },
                 handler=handle_listen_chat,

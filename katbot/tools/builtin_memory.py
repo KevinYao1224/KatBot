@@ -44,7 +44,6 @@ def register_skill_tool(broker: ToolBroker, *, skills: SkillManager) -> None:
                 "properties": {
                     "skill_name": {"type": "string"},
                     "memo": {"type": "string"},
-                    "think_next": {"type": "boolean"},
                 },
                 "required": ["skill_name"],
             },

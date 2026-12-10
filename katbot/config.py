@@ -171,10 +171,10 @@ class LLMRouteConfig:
     max_tokens: int = 1024
     timeout_sec: float | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
-    # 可选思考/推理控制（enable_thinking=None 表示遵循角色默认：main 由动态开关控制，memory/skim 默认关闭）
+    # 可选思考/推理总闸（None=由 [thinking] 场景策略决定；false=强制关闭该路由思考）
     enable_thinking: bool | None = None
-    thinking_budget: int = 512  # 开启思考时的单步低档思考 Token 上限（0 表示不限，适用于 Qwen/DeepSeek 等）
-    thinking_effort: str = "low"  # 开启思考时的推理档位："minimal" | "low" | "medium" | "high"（默认低档，适用于 GPT-5/6/o1/o3/Claude）
+    thinking_budget: int = 512  # 兼容旧配置：未传 thinking_level 时的默认低档 Token 上限
+    thinking_effort: str = "low"  # 兼容旧配置：未传 thinking_level 时的默认低档推理档位
     thinking_param_mode: str = "auto"  # "auto" | "qwen" | "openai" | "none"
     # 可选内联定价覆盖（每百万 Token）；未填写时自动从 models.toml 的 [pricing."<model>"] 查找
     currency: str = ""
@@ -475,12 +475,44 @@ class SessionConfig:
     max_listen_calls_group: int = 1  # v1.9.0 普通群聊单轮 listen_chat 硬限次（防副轨退化为逐条轮询）
     max_listen_calls_private: int = 3  # 私聊/管理员 1v1 单轮 listen_chat 上限
     stale_check_threshold: int = 12  # 思考期间同群暴涨超过该条数触发过时提醒
-    # v1.8.0 滚动 Compact 定长循环 + 模型按需单步 Thinking 控制
+    # v1.8.0 滚动 Compact 定长循环
     rolling_compact_enabled: bool = True  # 开启后每步固定 4 消息窗口（静态前缀高缓存 + 滚动 Compact 摘要），O(N^2)->O(N)
     compact_max_chars: int = 400  # 每步滚动工作记忆字符硬上限（略宽裕，保护语境连贯）
     compact_breadcrumb_steps: int = 6  # 程序自动维护的近期动作流水最大步数
-    dynamic_thinking_enabled: bool = True  # Step 1 永远关闭 Thinking；Step 2+ 由模型 think_next=true 单步按需开启
+    dynamic_thinking_enabled: bool = False  # 已弃用（仅保留读取兼容；思考档位统一改由 [thinking] 场景策略控制）
     active_window_token_budget: int = 35_000  # 单次 ACTIVE 水群窗口软预算上限（超额自然收尾回 RESTING）
+
+
+@dataclass(slots=True)
+class ThinkingConfig:
+    """基于场景的思考档位策略配置（以全量 low 为默认基准，支持按场景自定义升/降档）。
+
+    可选档位：""（继承 default，仅主对话覆盖项允许）| "off" | "minimal" | "low" | "medium" | "high"
+    """
+
+    # 1. 主对话基础档位（全量基准点）
+    default: str = "low"
+    # 可选按唤醒类型覆盖（留空 "" 继承 default）
+    resting_heartbeat: str = ""  # RESTING 普通心跳巡检（默认跟随 low；省钱可设 "off" / "minimal"）
+    direct_call: str = ""  # 群 @Bot / 普通私聊 / 特别关注私聊
+    admin: str = ""  # 开发者私聊 / 群 @
+    proactive: str = ""  # 主动挑起话题 / 计划到点
+
+    # 2. 主对话复杂场景自动提档（与基础档位取更高者；留空 "" 表示不额外提档）
+    active: str = "medium"  # 处于 ACTIVE 活跃水群状态时
+    multi_chat: str = "medium"  # 并发处理 >= 2 个活跃会话（多群并发唤醒 / 跨群并发回复）时
+    multi_step: str = ""  # 进入 Step 2+ 深入回合（翻前情/查记忆后继续决策）
+
+    # 3. 后台子任务独立档位
+    sleep_consolidate: str = "medium"  # 深夜全局睡眠记忆整理（每天最多 1 次）
+    memory_consolidate: str = "off"  # 日间/按次常规记忆巩固
+    skim: str = "off"  # read_chat(action="skim") 中景速览子模型
+
+    # 4. Qwen / DeepSeek-v3 等 budget 类模型各档位 Token 上限
+    budget_minimal: int = 256
+    budget_low: int = 512
+    budget_medium: int = 1536
+    budget_high: int = 4096
 
 
 @dataclass(slots=True)
@@ -560,7 +592,7 @@ class CalibrationConfig:
     tokens_per_peek: float = 0.0  # >0 表示有效先验：每次 RESTING 空转巡检的实测等效 Token
     source_model: str = ""  # 产出该先验的主模型名（环境指纹）
     prompt_pack: str = ""  # 产出该先验的提示词包名（环境指纹）
-    thinking_mode: str = ""  # "off" | "dynamic" | "always"（环境指纹）
+    thinking_mode: str = ""  # 思考策略环境指纹（如 "low" / "low|active:medium,multi_chat:medium" / "off"）
     sample_waves: float = 0.0  # 导出时已累积的有效折合波次（先验置信度）
     calibrated_at: float = 0.0  # 最近标定时间戳
 
@@ -685,6 +717,7 @@ class KatBotConfig:
     profiles: ProfilesConfig = field(default_factory=ProfilesConfig)
     horizon: HorizonConfig = field(default_factory=HorizonConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
+    thinking: ThinkingConfig = field(default_factory=ThinkingConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     webui: WebUIConfig = field(default_factory=WebUIConfig)
 
@@ -787,6 +820,7 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     _merge_dataclass(cfg.profiles, raw.get("profiles"))
     _merge_dataclass(cfg.horizon, raw.get("horizon"))
     _merge_dataclass(cfg.session, raw.get("session"))
+    _merge_dataclass(cfg.thinking, raw.get("thinking"))
     _merge_dataclass(cfg.memory, raw.get("memory"))
     _merge_dataclass(cfg.webui, raw.get("webui"))
 

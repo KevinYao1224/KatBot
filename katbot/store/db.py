@@ -410,6 +410,8 @@ class KatBotDB:
             ("step_index", "INTEGER NOT NULL DEFAULT 0"),
             ("thinking_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("thinking_requested", "INTEGER NOT NULL DEFAULT 0"),
+            ("thinking_level", "TEXT NOT NULL DEFAULT ''"),
+            ("thinking_scene", "TEXT NOT NULL DEFAULT ''"),
             ("compact_chars", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col_name not in tu_cols:
@@ -2344,6 +2346,8 @@ class KatBotDB:
         step_index: int = 0,
         thinking_enabled: bool = False,
         thinking_requested: bool = False,
+        thinking_level: str = "",
+        thinking_scene: str = "",
         compact_chars: int = 0,
     ) -> None:
         self._conn.execute(
@@ -2352,8 +2356,8 @@ class KatBotDB:
                 ts, day_key, role, model, prompt_tokens, cached_tokens,
                 completion_tokens, reasoning_tokens, effective_tokens,
                 session_id, wake_reason, step_index, thinking_enabled,
-                thinking_requested, compact_chars
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                thinking_requested, thinking_level, thinking_scene, compact_chars
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -2370,6 +2374,8 @@ class KatBotDB:
                 int(step_index or 0),
                 1 if thinking_enabled else 0,
                 1 if thinking_requested else 0,
+                str(thinking_level or ""),
+                str(thinking_scene or ""),
                 int(compact_chars or 0),
             ),
         )
@@ -2407,7 +2413,7 @@ class KatBotDB:
                 id, ts, role, model, prompt_tokens, cached_tokens,
                 completion_tokens, reasoning_tokens, effective_tokens,
                 session_id, wake_reason, step_index, thinking_enabled,
-                thinking_requested, compact_chars
+                thinking_requested, thinking_level, thinking_scene, compact_chars
             FROM token_usage
             WHERE ts >= ?
             ORDER BY ts ASC, id ASC
@@ -2436,6 +2442,8 @@ class KatBotDB:
         think_on_out: list[int] = []
         think_off_out: list[int] = []
         think_on_reas: list[int] = []
+        by_think_level: dict[str, dict[str, Any]] = {}
+        by_think_scene: dict[str, dict[str, Any]] = {}
         compact_samples: list[int] = []
         main_prompt_samples: list[int] = []
 
@@ -2457,6 +2465,10 @@ class KatBotDB:
             step_idx = int(r["step_index"] or 0)
             th_en = bool(int(r["thinking_enabled"] or 0) or (r_tok > 0 and role == "main"))
             th_req = bool(int(r["thinking_requested"] or 0))
+            th_lv = str(r["thinking_level"] or "").strip().lower()
+            if not th_lv and role in ("main", "memory", "skim"):
+                th_lv = "low" if th_en else "off"
+            th_sc = str(r["thinking_scene"] or "").strip()
             c_chars = int(r["compact_chars"] or 0)
             ts_val = float(r["ts"] or 0.0)
 
@@ -2493,6 +2505,37 @@ class KatBotDB:
             rb["effective_tokens"] += eff
             if model:
                 rb["models"][model] = rb["models"].get(model, 0) + 1
+
+            if role in ("main", "memory", "skim") and th_lv:
+                lb = by_think_level.setdefault(
+                    th_lv,
+                    {
+                        "level": th_lv,
+                        "calls": 0,
+                        "main_calls": 0,
+                        "effective_tokens": 0.0,
+                        "reasoning_tokens": 0,
+                    },
+                )
+                lb["calls"] += 1
+                if role == "main":
+                    lb["main_calls"] += 1
+                lb["effective_tokens"] += eff
+                lb["reasoning_tokens"] += r_tok
+                if th_sc:
+                    scb = by_think_scene.setdefault(
+                        th_sc,
+                        {
+                            "scene": th_sc,
+                            "level": th_lv,
+                            "calls": 0,
+                            "effective_tokens": 0.0,
+                            "reasoning_tokens": 0,
+                        },
+                    )
+                    scb["calls"] += 1
+                    scb["effective_tokens"] += eff
+                    scb["reasoning_tokens"] += r_tok
 
             if role == "main":
                 main_total_steps += 1
@@ -2658,6 +2701,40 @@ class KatBotDB:
                 }
             )
 
+        level_order = ("off", "minimal", "low", "medium", "high")
+        total_level_calls = sum(int(v["calls"]) for v in by_think_level.values())
+        level_list = []
+        for lv_name in level_order:
+            lb = by_think_level.get(lv_name)
+            if not lb:
+                continue
+            cnt = int(lb["calls"])
+            level_list.append(
+                {
+                    "level": lv_name,
+                    "calls": cnt,
+                    "main_calls": int(lb["main_calls"]),
+                    "share_pct": round((cnt / total_level_calls * 100.0) if total_level_calls > 0 else 0.0, 1),
+                    "effective_tokens": round(float(lb["effective_tokens"]), 1),
+                    "avg_eff": round((float(lb["effective_tokens"]) / cnt) if cnt > 0 else 0.0, 1),
+                    "reasoning_tokens": int(lb["reasoning_tokens"]),
+                    "avg_reasoning": round((int(lb["reasoning_tokens"]) / cnt) if cnt > 0 else 0.0, 1),
+                }
+            )
+        scene_list = sorted(
+            (
+                {
+                    "scene": v["scene"],
+                    "level": v["level"],
+                    "calls": int(v["calls"]),
+                    "effective_tokens": round(float(v["effective_tokens"]), 1),
+                    "reasoning_tokens": int(v["reasoning_tokens"]),
+                }
+                for v in by_think_scene.values()
+            ),
+            key=lambda x: (-x["calls"], -x["effective_tokens"]),
+        )[:12]
+
         return {
             "totals": {
                 "calls": total_calls,
@@ -2681,6 +2758,8 @@ class KatBotDB:
                 "on_avg_out": round(sum(think_on_out) / len(think_on_out), 1) if think_on_out else 0.0,
                 "off_avg_out": round(sum(think_off_out) / len(think_off_out), 1) if think_off_out else 0.0,
                 "on_avg_reasoning": round(sum(think_on_reas) / len(think_on_reas), 1) if think_on_reas else 0.0,
+                "by_level": level_list,
+                "by_scene": scene_list,
             },
             "compact": {
                 "avg_compact_chars": (
@@ -3070,7 +3149,7 @@ class KatBotDB:
             for row in self._conn.execute(
                 f"""SELECT ts, day_key, role, model, prompt_tokens, cached_tokens, completion_tokens,
                            reasoning_tokens, effective_tokens, session_id, wake_reason, step_index,
-                           thinking_enabled, thinking_requested, compact_chars
+                           thinking_enabled, thinking_requested, thinking_level, thinking_scene, compact_chars
                     FROM token_usage {where} ORDER BY ts, id LIMIT ?""",
                 params,
             )

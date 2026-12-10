@@ -93,6 +93,7 @@ class BaseLLMClient(ABC):
         temperature: float | None = None,
         max_tokens: int | None = None,
         enable_thinking: bool | None = None,
+        thinking_level: str | None = None,
         usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
         """执行一次多轮对话/工具调用推理。"""
@@ -106,9 +107,10 @@ class BaseLLMClient(ABC):
         temperature: float | None = None,
         max_tokens: int | None = None,
         enable_thinking: bool | None = None,
+        thinking_level: str | None = None,
         usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
-        """兼容自定义 BaseLLMClient 子类（未声明新关键字参数时自动回退旧签名）。"""
+        """兼容自定义 BaseLLMClient 子类（未声明新关键字参数时自动逐级回退旧签名）。"""
         try:
             return await self.chat(
                 messages,
@@ -117,16 +119,28 @@ class BaseLLMClient(ABC):
                 temperature=temperature,
                 max_tokens=max_tokens,
                 enable_thinking=enable_thinking,
+                thinking_level=thinking_level,
                 usage_meta=usage_meta,
             )
         except TypeError:
-            return await self.chat(
-                messages,
-                tools=tools,
-                role=role,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            try:
+                return await self.chat(
+                    messages,
+                    tools=tools,
+                    role=role,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    enable_thinking=enable_thinking,
+                    usage_meta=usage_meta,
+                )
+            except TypeError:
+                return await self.chat(
+                    messages,
+                    tools=tools,
+                    role=role,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
 
     async def embed(self, texts: list[str]) -> list[list[float]] | None:
         """将文本批量转为向量；未配置 Embedding 模型或调用失败时返回 None（触发优雅降级）。"""

@@ -66,12 +66,11 @@ class V180FeaturesTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
-    async def test_1_rolling_compact_fixed_window_and_dynamic_thinking_toggle(self) -> None:
-        """验证滚动 Compact 固定 4 消息窗口（不线性累积）、memo 硬截断、动作账本、以及 Step1 永关 + think_next 单步开关复位。"""
+    async def test_1_rolling_compact_fixed_window_and_scene_thinking_baseline(self) -> None:
+        """验证滚动 Compact 固定 4 消息窗口（不线性累积）、memo 硬截断、动作账本、以及场景思考基准（忽略旧 think_next）。"""
         cfg = _make_v180_config(self._tmp_dir / "t1", self._repo_root)
         cfg.session.rolling_compact_enabled = True
         cfg.session.compact_max_chars = 160
-        cfg.session.dynamic_thinking_enabled = True
 
         long_memo = "我在摸鱼群看到大家讨论周末去吃火锅还是烤肉，小明说七点集合，小红刚才艾特了我。" * 6
         llm = MockLLMClient(
@@ -148,14 +147,18 @@ class V180FeaturesTests(unittest.IsolatedAsyncioTestCase):
             main_calls = [c for c in llm.call_history if c["role"] == "main"]
             self.assertEqual(len(main_calls), 4)
 
-            # 1. 验证 Thinking 开关序列：[False, True, False, False]
+            # 1. 验证场景化思考基准：单群非活跃唤醒全步默认 low（不再依赖模型 think_next 切换）
+            self.assertEqual(
+                [c["thinking_level"] for c in main_calls],
+                ["low", "low", "low", "low"],
+            )
             self.assertEqual(
                 [c["enable_thinking"] for c in main_calls],
-                [False, True, False, False],
+                [True, True, True, True],
             )
             self.assertEqual(
                 [c["usage_meta"]["thinking_requested"] for c in main_calls],
-                [False, True, False, False],
+                [False, False, False, False],
             )
 
             # 2. 验证固定窗口长度：Step 1 = 2 条消息，Step 2/3/4 全部严格固定为 4 条消息（绝不平方膨胀）
