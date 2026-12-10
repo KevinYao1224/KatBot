@@ -41,6 +41,7 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "wake_observation",
         "skim_subagent",
         "memory_consolidate",
+        "sleep_consolidate",
         "soft_limit_hint",
         "no_tool_reminder",
     ),
@@ -189,7 +190,12 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "memory": (
         "enable_background_consolidation",
+        "consolidation_schedule",
         "consolidation_two_stage",
+        "sleep_consolidation_min_interval_hours",
+        "sleep_consolidation_max_transcript_chars",
+        "sleep_consolidation_max_recent_memories",
+        "sleep_consolidation_max_profiles",
         "serendipity_count",
         "recall_default_top_k",
         "wake_rag_enabled",
@@ -642,6 +648,17 @@ def apply_sanitized_payload_to_config(
                 coerced = max(0.0, min(5.0, float(coerced)))
             elif sec == "horizon" and f.endswith("_mult"):
                 coerced = max(1.0, min(20.0, float(coerced)))
+            elif sec == "memory" and f == "consolidation_schedule":
+                v = str(coerced).strip().lower()
+                coerced = v if v in ("sleep_nightly", "realtime", "off") else "sleep_nightly"
+            elif sec == "memory" and f == "sleep_consolidation_min_interval_hours":
+                coerced = max(1.0, min(168.0, float(coerced)))
+            elif sec == "memory" and f == "sleep_consolidation_max_transcript_chars":
+                coerced = max(600, min(16000, int(coerced)))
+            elif sec == "memory" and f == "sleep_consolidation_max_recent_memories":
+                coerced = max(4, min(80, int(coerced)))
+            elif sec == "memory" and f == "sleep_consolidation_max_profiles":
+                coerced = max(2, min(40, int(coerced)))
             elif sec == "memory" and f == "serendipity_count":
                 coerced = max(0, min(10, int(coerced)))
             elif sec == "memory" and f == "recall_default_top_k":

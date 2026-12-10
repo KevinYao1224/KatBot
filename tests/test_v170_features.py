@@ -272,6 +272,7 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         cfg = _make_v170_config(self._tmp_dir / "t3", self._repo_root)
+        cfg.memory.consolidation_schedule = "realtime"
         cfg.memory.consolidation_two_stage = True
         llm = _TwoStageLLM()
         app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])

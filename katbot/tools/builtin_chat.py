@@ -1716,7 +1716,7 @@ def register_chat_tools(
                         "reply_to": {"type": "string", "description": "mN/rN/latest"},
                         "notes": {
                             "type": "object",
-                            "description": "中期池:{add:[{text,priority(low/mid/high),people,delay_minutes,replace}],boost:[id],drop:[id]}",
+                            "description": "中期池+人物:{add:[{text,priority,people,delay_minutes,replace}],boost:[id],drop:[id],people:[{name,imp,aff}]}",
                         },
                     },
                 },

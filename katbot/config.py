@@ -604,7 +604,12 @@ class MemoryConfig:
     """v1.11.0 记忆系统、优先级衰减中期记忆池、人物标签与随机联想配置。"""
 
     enable_background_consolidation: bool = True
-    consolidation_two_stage: bool = True  # 两阶段精确巩固（抽候选原子事实 -> 逐条混合检索旧记忆 -> 精细更新）
+    consolidation_schedule: str = "sleep_nightly"  # v1.14.0: "sleep_nightly"(夜晚睡眠全局单次巩固) | "realtime"(旧版每轮) | "off"
+    consolidation_two_stage: bool = True  # realtime 模式下的两阶段精确巩固（sleep_nightly 默认单阶段全局整理）
+    sleep_consolidation_min_interval_hours: float = 18.0  # 夜晚自动全局整理的最小间隔（防跨午夜同夜重复跑）
+    sleep_consolidation_max_transcript_chars: int = 3600  # 夜晚整理注入当天已观察聊天片段的总字符硬上限
+    sleep_consolidation_max_recent_memories: int = 24  # 夜晚整理注入今日新增与相关旧记忆的最大条数
+    sleep_consolidation_max_profiles: int = 12  # 夜晚整理注入今日活跃人物档案的最大人数
     serendipity_count: int = 1  # 非紧急唤醒时随机联想抽样条数（0 表示关闭）
     recall_default_top_k: int = 6
     # v1.8.2 / v1.11.0 醒来混合 Embedding RAG 高阈值预注入（touch=False、短超时降级、与中期池/人物标签互补去重）
@@ -642,6 +647,7 @@ class PromptsConfig:
     wake_observation: str = "runtime/wake_observation.md"
     skim_subagent: str = "subagents/skim_chat.md"
     memory_consolidate: str = "subagents/memory_consolidate.md"
+    sleep_consolidate: str = "subagents/sleep_consolidate.md"
     soft_limit_hint: str = "runtime/soft_limit_hint.md"
     no_tool_reminder: str = "runtime/no_tool_reminder.md"
 

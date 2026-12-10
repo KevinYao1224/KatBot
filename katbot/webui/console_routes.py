@@ -216,7 +216,23 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
         )
         return {"ok": True, "action": action, "woke_now": woke, **res}
 
+    if action == "sleep_consolidate":
+        force = bool(payload.get("force", True))
+        stats = await app.state.maybe_run_sleep_consolidation(force=force)
+        ev = console.record_event(
+            action="sleep_consolidate",
+            changes={"force": force, "stats": stats},
+            notify_ai=notify_ai,
+            console_message=console_message or (
+                f"开发者手动触发了一次全局记忆整理（applied={stats.get('applied', 0)}, profiles={stats.get('profiles_updated', 0)}）。"
+                if notify_ai
+                else ""
+            ),
+            source="webui",
+        )
+        return {"ok": True, "action": action, "stats": stats, "event": ev}
+
     raise ValueError(
         f"不支持的调试台动作 action='{action}'（支持 token_feed / mood_adjust / energy_adjust / "
-        "memory_add / memory_update / memory_delete / profile_adjust / rhythm_adjust / console_message）"
+        "memory_add / memory_update / memory_delete / profile_adjust / rhythm_adjust / console_message / sleep_consolidate）"
     )

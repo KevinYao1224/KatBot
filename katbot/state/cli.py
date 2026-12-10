@@ -1083,6 +1083,26 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
         finally:
             db.close()
 
+    if action == "consolidate":
+        from ..prompts.manager import PromptManager
+        from .manager import BotState
+
+        async def _run_cons() -> dict[str, Any]:
+            db = KatBotDB(cfg.db_path)
+            llm = OpenAICompatibleLLMClient(cfg.llm)
+            try:
+                prompts = PromptManager(cfg.prompts)
+                state = BotState(cfg=cfg, db=db, llm=llm, prompts=prompts)
+                force = not bool(getattr(args, "no_force", False))
+                return await state.maybe_run_sleep_consolidation(force=force)
+            finally:
+                await llm.close()
+                db.close()
+
+        stats = asyncio.run(_run_cons())
+        print(f"夜晚级全局记忆整理结果: {json.dumps(stats, ensure_ascii=False)}")
+        return 0
+
     if action == "clear":
         db = KatBotDB(cfg.db_path)
         counts = db.get_table_counts()

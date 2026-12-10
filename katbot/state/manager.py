@@ -363,9 +363,13 @@ class BotState:
         chat_id: str | None = None,
         now: float | None = None,
     ) -> NoteMutationResult:
-        """执行 close_session / send_message 中携带的 notes 批量操作，并立即晋升被淘汰但已达标的旧条目。"""
+        """执行 close_session / send_message 中携带的 notes 批量操作（含 v1.14.0 主观人物印象 people），并立即晋升被淘汰但已达标的旧条目。"""
         ts = now if now is not None else time.time()
         res = self.plans.apply_batch_ops(notes_payload, chat_id=chat_id, now=ts)
+        if isinstance(notes_payload, dict) and notes_payload.get("people"):
+            updated_people = self.people.apply_subjective_notes(notes_payload.get("people"), now=ts)
+            if updated_people:
+                res.people_updated.extend(updated_people)
         for ev_item in res.promotable_evicted:
             try:
                 mem = await self.long_term.promote_midterm_item(ev_item, now=ts)
@@ -407,6 +411,29 @@ class BotState:
                 self.roi.add_memory_joy_bonus(event.focus_chat_id, mood_bonus=bonus)
             if event.trigger_user_id:
                 self.roi.add_memory_joy_bonus(f"user:{event.trigger_user_id}", mood_bonus=bonus)
+
+    async def maybe_run_sleep_consolidation(
+        self,
+        *,
+        force: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """v1.14.0 夜晚睡眠期全局记忆整理入口（先执行中期池晋升，再注入人格+中期池+今日新旧记忆+观察片段一次巩固，最后执行衰减归档）。"""
+        ts = now if now is not None else time.time()
+        if not force:
+            due, reason = self.long_term.should_run_sleep_consolidation(ts)
+            if not due:
+                return {"ran": False, "skipped_reason": reason, "applied": 0}
+        promoted = await self.promote_due_midterm_items(now=ts)
+        plans_text = self.plans.format_wake_section(now=ts)
+        stats = await self.long_term.run_sleep_consolidation(
+            plans_text=plans_text, force=force, now=ts
+        )
+        if stats.get("ran"):
+            archived = self.long_term.run_decay_maintenance()
+            stats["promoted_before_sleep"] = promoted
+            stats["archived_after_sleep"] = archived
+        return stats
 
     # ------------------------------------------------------------------
     # 面向调度器（CognitiveScheduler）的统一接口
@@ -1002,6 +1029,7 @@ class BotState:
                 else:
                     u_sum = f"{loc}聊了「{last_reply_snip}」"
                 self._db.update_user_last_interaction(uid, u_sum, ended_at)
+                self.people.maybe_auto_promote_familiarity(uid, now=ended_at)
 
         # 2. 轻量互动（贴表情 / 戳一戳）同样刷新群与目标人锚点
         for item in light_interactions:
@@ -1012,3 +1040,4 @@ class BotState:
                 self._db.update_chat_last_interaction(cid, summary, ended_at)
             if target_uid and summary:
                 self._db.update_user_last_interaction(target_uid, summary, ended_at)
+                self.people.maybe_auto_promote_familiarity(target_uid, now=ended_at)

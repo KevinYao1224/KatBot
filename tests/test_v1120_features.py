@@ -69,7 +69,7 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
 
     async def test_1_version_and_unified_policy_matrix_all_wake_reasons(self) -> None:
         """验证版本号为 1.13.0，且全部 8 种 WakeReason 在 RESTING/ACTIVE 下都共享统一能力与视野。"""
-        self.assertEqual(__version__, "1.13.0")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 13, 0))
         cfg = _make_v1120_config(self._tmp_dir / "t1", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
         try:

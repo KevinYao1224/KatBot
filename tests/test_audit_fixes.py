@@ -858,6 +858,7 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
 
+            cfg.memory.consolidation_schedule = "realtime"
             flaky = _FlakyLLM()
             ltm = LongTermMemoryState(db, flaky, cfg.memory, cfg.horizon)
             ev = SessionClosedEvent(

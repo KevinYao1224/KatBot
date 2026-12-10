@@ -502,6 +502,91 @@ class PeopleStateManager:
         prof.updated_at = time.time()
         return self._db.upsert_user_profile(prof)
 
+    def maybe_auto_promote_familiarity(
+        self,
+        user_id: str,
+        *,
+        now: float | None = None,
+    ) -> str | None:
+        """v1.14.0 0-Token 客观熟络度自动演进：按真实发言/互动次数平滑从「陌生 → 眼熟 → 熟络」，绝不降级。"""
+        uid = str(user_id or "").strip()
+        if not uid or uid in ("system", self._bot_cfg.self_id) or self._bot_cfg.is_admin(uid):
+            return None
+        prof = self._db.get_user_profile(uid)
+        if prof is None or prof.familiarity in ("开发者", "熟络"):
+            return None
+
+        msg_cnt = self._db.count_messages_by_sender(uid)
+        has_inter = bool(prof.last_interaction_at > 0 or prof.impression.strip())
+        target: str | None = None
+        if prof.familiarity == "陌生":
+            if msg_cnt >= 8 or has_inter:
+                target = "眼熟"
+        if (prof.familiarity == "眼熟" or target == "眼熟") and msg_cnt >= 35 and (
+            has_inter or prof.affinity >= 0.15
+        ):
+            target = "熟络"
+
+        if target and target != prof.familiarity:
+            prof.familiarity = target
+            prof.updated_at = now if now is not None else time.time()
+            self._db.upsert_user_profile(prof)
+            return target
+        return None
+
+    def apply_subjective_notes(
+        self,
+        people_ops: Any,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """v1.14.0 执行主模型在退场 notes.people 中顺手写下的主观人物印象与好感微调（0 额外步数）。"""
+        if not people_ops:
+            return []
+        items = [people_ops] if isinstance(people_ops, dict) else (
+            list(people_ops) if isinstance(people_ops, list) else []
+        )
+        updated_names: list[str] = []
+        ts = now if now is not None else time.time()
+        for entry in items[:6]:
+            if not isinstance(entry, dict):
+                continue
+            ref = str(
+                entry.get("name")
+                or entry.get("user")
+                or entry.get("user_id")
+                or entry.get("id")
+                or ""
+            ).lstrip("@").strip()
+            if not ref:
+                continue
+            raw_imp = entry.get("imp") if "imp" in entry else entry.get("impression")
+            imp = str(raw_imp).strip() if raw_imp is not None and str(raw_imp).strip() else None
+            raw_aff = entry.get("aff") if "aff" in entry else entry.get("affinity_delta")
+            aff_delta: float | None = None
+            if raw_aff is not None and raw_aff != "":
+                try:
+                    aff_delta = float(raw_aff)
+                except (TypeError, ValueError):
+                    aff_delta = None
+            raw_fam = entry.get("familiarity")
+            fam = str(raw_fam).strip() if raw_fam else None
+            if imp is None and aff_delta is None and fam is None:
+                continue
+            prof = self.update_impression(
+                ref,
+                impression=imp,
+                familiarity=fam,
+                affinity_delta=aff_delta,
+                fallback_nickname=ref,
+            )
+            if prof is not None:
+                self.maybe_auto_promote_familiarity(prof.user_id, now=ts)
+                cname = prof.canonical_name or prof.last_nickname or prof.user_id
+                if cname not in updated_names:
+                    updated_names.append(cname)
+        return updated_names
+
     def format_briefs_for_speakers(
         self,
         sender_ids: list[str],

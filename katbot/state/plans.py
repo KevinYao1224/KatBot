@@ -111,10 +111,18 @@ class NoteMutationResult:
     dropped: list[PlanItem] = field(default_factory=list)
     evicted: list[PlanItem] = field(default_factory=list)
     promotable_evicted: list[PlanItem] = field(default_factory=list)
+    people_updated: list[str] = field(default_factory=list)
 
     @property
     def has_changes(self) -> bool:
-        return bool(self.added or self.updated or self.boosted or self.dropped or self.evicted)
+        return bool(
+            self.added
+            or self.updated
+            or self.boosted
+            or self.dropped
+            or self.evicted
+            or self.people_updated
+        )
 
     def format_brief(self) -> str:
         parts: list[str] = []
@@ -128,6 +136,8 @@ class NoteMutationResult:
             parts.append(f"移除 {len(self.dropped)} 条")
         if self.evicted:
             parts.append(f"自动淘汰 {len(self.evicted)} 条最低优先级旧条目")
+        if self.people_updated:
+            parts.append(f"更新 {len(self.people_updated)} 位人物印象")
         return "、".join(parts)
 
 

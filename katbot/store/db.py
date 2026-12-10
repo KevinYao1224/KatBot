@@ -1597,6 +1597,24 @@ class KatBotDB:
         ).fetchall()
         return self._attach_person_tags([self._row_to_memory(r) for r in rows])
 
+    def list_memories_created_since(
+        self,
+        since_ts: float,
+        *,
+        limit: int = 40,
+    ) -> list[MemoryItem]:
+        """按创建时间倒序返回指定时刻之后新建的活跃长期记忆（供夜晚全局整理查重合并）。"""
+        now = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE status = 'active' AND created_at >= ? AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY created_at DESC LIMIT ?
+            """,
+            (float(since_ts), now, limit),
+        ).fetchall()
+        return self._attach_person_tags([self._row_to_memory(r) for r in rows])
+
     def list_oldest_active_memories(
         self,
         *,
@@ -2282,6 +2300,14 @@ class KatBotDB:
             WHERE sender_id = ? AND is_self = 0 AND is_at_bot = 0 AND created_at >= ?
             """,
             (str(user_id), since_ts),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def count_messages_by_sender(self, sender_id: str) -> int:
+        """统计指定发送者在本地消息流中的累计非自身发言条数（供 0-Token 熟络度演进）。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM messages WHERE is_self = 0 AND sender_id = ?",
+            (str(sender_id),),
         ).fetchone()
         return int(row["cnt"]) if row else 0
 

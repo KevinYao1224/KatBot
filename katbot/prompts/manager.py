@@ -116,6 +116,13 @@ DEFAULT_PROMPTS: dict[str, str] = {
         "}\n"
         '如果没有任何值得长期记住的内容，返回 {"operations": [], "profile_updates": []}。'
     ),
+    "sleep_consolidate": (
+        "你是 {{bot_name}}，现在是深夜睡眠整理时间。请以你自己的主观视角和口吻，"
+        "结合今天看过的聊天片段、当前中期记忆池、今日新增长期记忆与活跃人物档案做一次全局去重、合并与人物印象增量融合。\n"
+        "1. 中期池里的短期水聊勿重复入长期库；2. 重复或碎片旧记忆用 UPDATE 合并、多余条目用 INVALIDATE 作废；"
+        "3. 人物印象用自然口语化主观感受写 1-2 句，禁止第三方分析报告腔。\n"
+        '严格输出 JSON：{"operations": [...], "profile_updates": [...]}；无更新返回 {"operations": [], "profile_updates": []}。'
+    ),
     "soft_limit_hint": (
         "[内部节律提示] 本次清醒已经持续了一阵子，注意力快耗尽了，"
         "请尽快自然收尾并调用 close_session。"

@@ -1334,6 +1334,7 @@ class WebUIServer:
                 "pending": pending_feeds,
                 "recent": recent_feeds,
             },
+            "sleep_consolidation": app.state.long_term.get_sleep_consolidation_status(now),
             "short_term": {
                 "handoff": {
                     "short_term_memo": handoff.short_term_memo,

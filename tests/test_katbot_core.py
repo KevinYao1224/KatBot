@@ -495,6 +495,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
         cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "realtime"
         cfg.horizon.open_chat_latest_count = 3
         cfg.horizon.wake_preview_enabled = False
         transport = MockTransport()
@@ -1083,6 +1084,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         cfg.bot.admin_ids = ["10000"]
         cfg.bot.special_private_ids = ["88888"]
         cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "realtime"
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
         try:

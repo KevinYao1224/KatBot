@@ -392,6 +392,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
         cfg = _make_v1110_config(self._tmp_dir / "t4", self._repo_root)
         cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "realtime"
         probe_llm = _ConsolidationProbeLLM()
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=probe_llm, capabilities=[])

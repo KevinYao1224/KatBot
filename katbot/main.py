@@ -142,6 +142,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prof = mem_sub.add_parser("profiles", parents=[cfg_parent], help="查看群成员个人印象档案、好感与实时@响应概率")
     p_prof.add_argument("-n", "--limit", type=int, default=30, help="最多显示人数（默认 30）")
 
+    # memory consolidate
+    p_cons = mem_sub.add_parser("consolidate", parents=[cfg_parent], help="手动立即执行一次夜晚级全局记忆整理（带人格+中期池+新旧记忆查重）")
+    p_cons.add_argument("--no-force", action="store_true", help="遵守每日冷却限制（默认 --force 立即执行）")
+
     # memory clear
     p_clear = mem_sub.add_parser("clear", parents=[cfg_parent], help="按范围清空记忆数据（建议先停服，需加 --yes）")
     p_clear.add_argument(

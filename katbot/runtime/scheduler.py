@@ -209,6 +209,13 @@ class CognitiveScheduler:
                 except Exception:
                     logger.exception("休息期扩展维护钩子执行失败")
 
+        # v1.14.0 夜晚睡眠全局记忆整理（每晚最多 1 次，带人格/中期池/今日新增记忆与观察片段）
+        if self._state.is_sleeping() and not self._state.is_month_budget_exhausted(now):
+            try:
+                await self._state.maybe_run_sleep_consolidation(now=now)
+            except Exception:
+                logger.exception("夜晚睡眠全局记忆整理执行失败")
+
         # 财务耗尽仅跳过唤醒；上述本地维护照常，也不消耗到点提醒的重试次数。
         if self._state.is_sleeping() or self._state.is_month_budget_exhausted():
             return None
