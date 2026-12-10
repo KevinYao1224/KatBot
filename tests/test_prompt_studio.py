@@ -260,8 +260,8 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
             self.assertIn("佛系群友", res_live["compare"]["system_diff"])
             self.assertGreater(res_live["metrics"]["total_est_tokens"], 0)
 
-            # 多轮样板预览：Step 2 Compact、Step N soft_limit_hint、异常 no_tool_reminder（含草稿覆写）
-            res_compact = build_scenario_preview(
+            # 追加工具历史；查人物后仍可核对更早的群聊原文。
+            res_history = build_scenario_preview(
                 app,
                 {
                     "target": "main",
@@ -269,14 +269,16 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
                     "rhythm": "active",
                     "wake_reason": "at_bot",
                     "data_source": "mock",
-                    "turn_stage": "multi_turn_compact",
+                    "turn_stage": "multi_turn_history",
                 },
             )
-            self.assertEqual(len(res_compact["messages"]), 4)
-            self.assertEqual([m["role"] for m in res_compact["messages"]], ["system", "user", "assistant", "tool"])
-            self.assertIn("【滚动工作记忆】", res_compact["messages"][2]["content"])
-            self.assertTrue(bool(res_compact["messages"][2].get("tool_calls")))
-            self.assertGreater(res_compact["metrics"]["extra_turns_est_tokens"], 0)
+            turns = res_history["messages"][2:]
+            self.assertEqual([m["role"] for m in turns], ["assistant", "tool", "assistant", "tool"])
+            for request, result in zip(turns[::2], turns[1::2]):
+                self.assertEqual(request["tool_calls"][0]["id"], result["tool_call_id"])
+            self.assertIn("小林: 外卖", turns[1]["content"])
+            self.assertEqual(turns[2]["tool_calls"][0]["function"]["name"], "check_person")
+            self.assertGreater(res_history["metrics"]["extra_turns_est_tokens"], 0)
 
             res_soft = build_scenario_preview(
                 app,
@@ -287,8 +289,7 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
                     "draft_overrides": {"harness/soft_limit_hint.md": "[草稿收尾测试] 准备下线"},
                 },
             )
-            self.assertEqual(len(res_soft["messages"]), 4)
-            self.assertIn("[草稿收尾测试] 准备下线", res_soft["messages"][3]["content"])
+            self.assertIn("[草稿收尾测试] 准备下线", res_soft["messages"][-1]["content"])
 
             res_notool = build_scenario_preview(
                 app,

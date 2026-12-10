@@ -44,6 +44,9 @@ class _Socket:
     def push(self, **event: Any) -> None:
         self.incoming.put_nowait(json.dumps(event))
 
+    def identify(self, account: int = 999) -> None:
+        self.push(post_type="meta_event", meta_event_type="lifecycle", sub_type="connect", self_id=account)
+
     def message(self, ident: int, *, group: int = 900, text: str = "hi") -> None:
         self.push(
             post_type="message", message_type="group", group_id=group,
@@ -88,6 +91,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
 
         transport.set_on_group_event(on_group_event)
         socket = _Socket()
+        socket.identify()
         connection = asyncio.create_task(transport._handle_connection(socket))
         await socket.next_action("get_group_list")  # 故意不回复群列表。
         socket.message(1, group=901, text="[CQ:forward,id=blocked]")
@@ -136,6 +140,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
 
         transport.set_on_message(persist)
         first = _Socket()
+        first.identify()
         connection = asyncio.create_task(transport._handle_connection(first))
         try:
             await first.next_action("get_group_list")
@@ -151,6 +156,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first.close_code, 1013)
             await asyncio.wait_for(pending_failed.wait(), 2)
             second = _Socket()
+            second.identify()
             replacement = asyncio.create_task(transport._handle_connection(second))
             await second.next_action("get_group_list")
             second.message(6)
@@ -174,6 +180,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
         for result in cases:
             with self.subTest(result=result):
                 socket = _Socket()
+                socket.identify()
                 connection = asyncio.create_task(transport._handle_connection(socket))
                 request = await socket.next_action("get_group_list")
                 socket.echo(request, **result)
@@ -183,6 +190,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.db.get_chat("group:900").status, "active")
 
         socket = _Socket()
+        socket.identify()
         connection = asyncio.create_task(transport._handle_connection(socket))
         request = await socket.next_action("get_group_list")
         socket.echo(request, data=[])
@@ -192,6 +200,43 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(transport._ingress.join(), 2)
         self.assertEqual(app.db.get_chat("group:900").status, "left")
         self.assertEqual(app.db.get_chat("group:901").status, "active")
+
+    async def test_onebot_rejects_other_accounts_before_sync_or_outbound(self) -> None:
+        for configured in ("999", "0"):
+            with self.subTest(configured=configured):
+                self.cfg.bot.self_id = configured
+                app, transport = self._make_app()
+                app.db.upsert_chat("group:900", "group", "原来的群")
+                if configured == "0":
+                    first = _Socket()
+                    first.identify()
+                    connection = asyncio.create_task(transport._handle_connection(first))
+                    request = await first.next_action("get_group_list")
+                    first.echo(request, data=[{"group_id": 900}])
+                    first.disconnect()
+                    await asyncio.wait_for(connection, 2)
+                    self.assertEqual(self.cfg.bot.self_id, "999")
+
+                other = _Socket()
+                connection = asyncio.create_task(transport._handle_connection(other))
+                try:
+                    await asyncio.sleep(0)  # Let the authorized socket wait for an identity frame.
+                    self.assertTrue(other.actions.empty())
+                    with self.assertRaises(RuntimeError):
+                        await asyncio.wait_for(transport.send_message("group:900", "not yet"), 2)
+                    other.identify(123)
+                    other.push(
+                        post_type="notice", notice_type="group_decrease",
+                        self_id=123, user_id=123, group_id=900,
+                    )
+                    await asyncio.wait_for(connection, 2)
+                    await asyncio.wait_for(transport._ingress.join(), 2)
+                    self.assertEqual(other.close_code, 1008)
+                    self.assertTrue(other.actions.empty())
+                    self.assertEqual(app.db.get_chat("group:900").status, "active")
+                finally:
+                    connection.cancel()
+                    await asyncio.gather(connection, return_exceptions=True)
 
     async def test_slow_capability_cannot_delay_persistence_or_outlive_app_stop(self) -> None:
         started = asyncio.Event()
@@ -230,6 +275,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
     async def test_get_msg_returns_only_verifiable_source_and_time(self) -> None:
         transport = OneBotReverseWSTransport(self.cfg.transport, self.cfg.bot)
         socket = _Socket()
+        socket.identify()
         self.addAsyncCleanup(transport.stop)
         connection = asyncio.create_task(transport._handle_connection(socket))
         await socket.next_action("get_group_list")
@@ -283,6 +329,7 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
         # 2. OneBot WS 真实发送报文（带 reply_to + 混合文字与 face 段）
         transport = OneBotReverseWSTransport(self.cfg.transport, self.cfg.bot)
         socket = _Socket()
+        socket.identify()
         self.addAsyncCleanup(transport.stop)
         connection = asyncio.create_task(transport._handle_connection(socket))
         await socket.next_action("get_group_list")

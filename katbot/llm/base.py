@@ -28,8 +28,7 @@ class ToolCall:
 class LLMResponse:
     """标准化的单步推理响应。
 
-    注意：在 KatBot 的认知循环中，content 与 reasoning_content 默认只作为
-    内部思维链（CoT）用于日志记录与后续推理上下文，不会直接发到 QQ。
+    reasoning_content 不会发到 QQ；仅在供应商要求续传时放回同一会话的模型历史。
     """
 
     content: str = ""
@@ -37,6 +36,7 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = "stop"
     usage: dict[str, int] = field(default_factory=dict)
+    replay_reasoning_content: bool = False
 
 
 class BaseLLMClient(ABC):

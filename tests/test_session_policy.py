@@ -95,6 +95,10 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(pol.per_chat_max_messages, 1)
                     self.assertEqual(pol.total_max_messages, 2)
                     self.assertEqual(pol.max_steps, 4)
+                    with_catchup = resolve_session_policy(
+                        signal=sig, psyche=psyche_rest, cfg=cfg, extra_steps=4,
+                    )
+                    self.assertEqual(with_catchup.max_steps, 4)
                 else:
                     self.assertEqual(pol.per_chat_max_messages, 4)
                     self.assertEqual(pol.total_max_messages, 6)
@@ -305,6 +309,13 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             pending = app.state.console.list_pending_events()
             self.assertEqual(len(pending), 1)
             self.assertIn("ACTIVE", pending[0]["console_message"])
+
+            planner = app.state.psyche.energy_engine.planner
+            self.assertIsNotNone(planner.active_bout_status(active_since=0)[0])
+            cfg.energy.planner_enabled = False
+            app.state.console.adjust_rhythm(target_state="resting")
+            self.assertEqual(app.rhythm.state, RhythmState.RESTING)
+            self.assertIsNone(planner.active_bout_status(active_since=0)[0])
         finally:
             await app.stop()
 

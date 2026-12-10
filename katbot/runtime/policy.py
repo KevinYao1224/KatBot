@@ -205,7 +205,7 @@ def resolve_session_policy(
         else int(h_cfg.wake_preview_max_chars or 450)
     )
     max_chats = max(1, int(h_cfg.wake_preview_max_chats or 1))
-    total_chars = max(chars_per_chat, int(h_cfg.wake_preview_total_max_chars or 1600))
+    total_chars = int(h_cfg.wake_preview_total_max_chars or 1600)
 
     if signal.reason == WakeReason.PROACTIVE_TOPIC:
         serendipity_cnt = max(2, int(m_cfg.serendipity_count))
@@ -254,11 +254,10 @@ def resolve_session_policy(
     eff_extra_steps = 0 if blocked_low else max(0, int(extra_steps))
     eff_extra_dur = 0.0 if blocked_low else max(0.0, float(extra_duration_sec))
     base_dur = float(s_cfg.active_max_duration_sec if is_active else s_cfg.max_duration_sec)
-    raw_base_steps = int(e.effective_max_steps)
+    max_steps = int(e.effective_max_steps) + eff_extra_steps
     if is_rest_patrol:
         patrol_steps = max(2, int(getattr(e_cfg, "rest_patrol_max_steps", 4) or 4))
-        raw_base_steps = min(raw_base_steps, patrol_steps)
-    max_steps = raw_base_steps + eff_extra_steps
+        max_steps = min(max_steps, patrol_steps)
     max_duration = base_dur + eff_extra_dur
 
     active_tok_budget = max(0, int(s_cfg.active_window_token_budget or 0))
@@ -313,8 +312,8 @@ def resolve_session_policy(
         preview_enabled=bool(h_cfg.wake_preview_enabled),
         preview_max_chats=max_chats,
         preview_msgs_per_chat=max(0, msgs_per_chat),
-        preview_chars_per_chat=max(120, chars_per_chat),
-        preview_total_max_chars=max(120, total_chars),
+        preview_chars_per_chat=max(0, chars_per_chat),
+        preview_total_max_chars=max(0, total_chars),
         serendipity_count=serendipity_cnt,
         per_chat_max_messages=per_chat_cap,
         total_max_messages=total_cap,

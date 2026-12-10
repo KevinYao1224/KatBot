@@ -16,6 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from katbot import __version__
 from katbot.app import KatBotApp
@@ -31,7 +32,7 @@ from katbot.config_packs import apply_sanitized_payload_to_config, snapshot_conf
 from katbot.llm.base import LLMResponse, ToolCall
 from katbot.llm.mock_llm import MockLLMClient
 from katbot.store.db import pack_embedding
-from katbot.store.models import MemoryItem, Message, WakeReason
+from katbot.store.models import MemoryItem, Message, WakeReason, WakeSignal
 from katbot.tools.registry import ToolExecutionContext
 from katbot.transport.mock import MockTransport
 
@@ -143,7 +144,7 @@ class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 familiarity="熟络",
             )
 
-            # 灌入 6 条较长消息：验证普通 HEARTBEAT 受 180 字符软预算裁剪，但语义 RAG 仍命中“搓一顿 -> 火锅”
+            # 普通 HEARTBEAT 受 180 字符硬预算裁剪，但语义 RAG 仍命中“搓一顿 -> 火锅”
             for i in range(1, 6):
                 app.db.append_message(
                     Message(
@@ -169,10 +170,11 @@ class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
                 chat_name="饭搭子群",
             )
 
-            # 1) 普通心跳：受 180 字预算限制，只保留最新 2 条（不会塞满 5 条长文），且语义命中重庆火锅（字面无重合！）
+            # 普通心跳只展示预算内的近期原文，且语义命中重庆火锅。
             await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, chat_id="group:1001")
             wake_hb = llm.call_history[0]["messages"][1]["content"]
-            self.assertIn("最新 2 条", wake_hb)
+            self.assertIn("今晚下班去搓一顿吗", wake_hb)
+            self.assertNotIn("效果第1条", wake_hb)
             self.assertIn("重庆九宫格火锅", wake_hb)
             self.assertNotIn("旧笔记本主板", wake_hb)
 
@@ -208,6 +210,80 @@ class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_open_observation_requires_a_successful_carrying_request(self) -> None:
+        for case, max_steps in (
+            ("no-next-step", 1), ("failed-request", 3), ("filtered-request", 3), ("delivered", 3),
+        ):
+            with self.subTest(case=case):
+                cfg = _make_v182_config(self._tmp_dir / case, self._repo_root)
+                cfg.horizon.wake_preview_enabled = False
+                cfg.horizon.open_chat_latest_count = 1
+                cfg.memory.enable_background_consolidation = False
+                cid = "group:121"
+                app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+                try:
+                    def incoming(text: str) -> Message:
+                        return app.db.append_message(Message(
+                            chat_id=cid, chat_type="group", sender_id="u1",
+                            sender_name="甲", content=text,
+                        ), chat_name="群一")
+
+                    incoming("older, not displayed")
+                    shown = incoming("only delivered excerpt")
+
+                    begin = app.state.begin_session
+
+                    def limited_budget(*args, **kwargs):
+                        budget = begin(*args, **kwargs)
+                        budget.max_steps = max_steps
+                        return budget
+
+                    async def respond(messages, **_kwargs):
+                        results = [m["content"] for m in messages if m["role"] == "tool"]
+                        if not results:
+                            return LLMResponse(tool_calls=[
+                                ToolCall("read", "read_chat", {"action": "open", "chat_id": cid})
+                            ])
+                        self.assertIn(shown.content, results[-1])
+                        self.assertEqual(app.db.get_read_cursor(cid), 0)
+                        visit.assert_not_called()
+                        if case == "failed-request":
+                            raise RuntimeError("request failed")
+                        if case == "filtered-request":
+                            return LLMResponse(finish_reason="content_filter")
+                        incoming("not displayed: arrived after the excerpt")
+                        return LLMResponse(tool_calls=[
+                            ToolCall("send", "send_message", {
+                                "chat_id": cid, "text": "confirmed own reply", "and_close": True,
+                            })
+                        ])
+
+                    with (
+                        patch.object(app.state, "begin_session", side_effect=limited_budget),
+                        patch.object(app.llm, "chat_safe", side_effect=respond),
+                        patch.object(app.bus, "emit_session_closed") as emit,
+                        patch.object(app.state, "record_chat_visit", wraps=app.state.record_chat_visit) as visit,
+                    ):
+                        outcome = await app.session_runner.run(WakeSignal(reason=WakeReason.HEARTBEAT))
+                    self.assertEqual(outcome.close_reason, {
+                        "no-next-step": "max_steps_reached", "failed-request": "error",
+                        "filtered-request": "error", "delivered": "model_closed",
+                    }[case])
+                    event = emit.call_args.args[0]
+                    tail = [row["content"] for row in app.state.short_term.load_handoff().verbatim_tail]
+                    if case == "delivered":
+                        self.assertEqual(app.db.get_read_cursor(cid), shown.seq)
+                        visit.assert_called_once_with(cid)
+                        self.assertEqual(tail, [shown.content, "confirmed own reply"])
+                        self.assertIn(shown.seq, [span.start_seq for span in event.observed_spans])
+                    else:
+                        self.assertEqual(app.db.get_read_cursor(cid), 0)
+                        visit.assert_not_called()
+                        self.assertEqual(event.observed_spans, [])
+                        self.assertEqual(tail, [])
+                finally:
+                    await app.stop()
+
     async def test_2_per_chat_and_per_person_last_interaction_anchor_and_dedup(self) -> None:
         """验证每群/每人最近一次互动锚点：0 额外 LLM 更新、眼前消息自动去重、跨时段浮现、纯潜水不覆盖旧记录。"""
         cfg = _make_v182_config(self._tmp_dir / "t2", self._repo_root)
@@ -227,7 +303,7 @@ class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
                                 "chat_id": "group:2001",
                                 "text": "那家火锅确实香，周末可以冲",
                                 "and_close": True,
-                                "memo": "和小红聊了周末去吃火锅",
+                                "short_term_memo": "和小红聊了周末去吃火锅",
                                 "session_vibe": "good",
                             },
                         )

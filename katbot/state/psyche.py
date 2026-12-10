@@ -234,10 +234,14 @@ class RhythmEngine:
             self.state = RhythmState.RESTING
         return self.state
 
-    def next_tick_delay(self) -> float:
+    def consume_tick_override(self) -> None:
+        self._one_shot_override_sec = None
+
+    def next_tick_delay(self, *, consume_override: bool = True) -> float:
         if self._one_shot_override_sec is not None:
             delay = self._one_shot_override_sec
-            self._one_shot_override_sec = None
+            if consume_override:
+                self.consume_tick_override()
             return max(1.0, delay)
 
         if self.state == RhythmState.ACTIVE:
@@ -554,6 +558,7 @@ class PsycheStateManager:
         self._energy_cfg = energy_cfg
         self._full_cfg = full_cfg
         self.rhythm = RhythmEngine(rhythm_cfg)
+        self.session_running = False
         self.energy_engine = TokenEnergyEngine(
             db, energy_cfg, session_cfg, rhythm_cfg, full_cfg=full_cfg
         )
@@ -803,36 +808,26 @@ class PsycheStateManager:
         return "\n".join(lines)
 
     def maybe_decay(self, now: float | None = None) -> RhythmState:
+        if self.session_running:
+            return self.rhythm.state
+
         ts = now if now is not None else time.time()
         was_active = self.rhythm.state == RhythmState.ACTIVE
         planner = self.energy_engine.planner
-        planner_on = bool(getattr(self._energy_cfg, "planner_enabled", True) and planner is not None)
-        if not planner_on:
+        if planner is None:
             return self.rhythm.maybe_decay(ts)
 
-        off = self.energy_engine.get_console_month_offset()
-        had_stored_bout = bool(
-            planner._parse_bout(planner._load_runtime_state(ts)["bout"]).active
-        )
-        plan = planner.evaluate(ts, month_offset=off)
-        if was_active:
-            if had_stored_bout and not plan.current_bout.active:
-                # 规划器已因到点自动结束该波次，同步把节律状态收敛回 RESTING/SLEEPING
-                self.rhythm.exit_active(ts)
-                return self.rhythm.state
-            active_end_at = (
-                plan.current_bout.planned_end_at if plan.current_bout.active else None
-            )
-            new_st = self.rhythm.maybe_decay(ts, active_end_at=active_end_at)
-            if new_st != RhythmState.ACTIVE and plan.current_bout.active:
-                planner.end_active_bout(ts, month_offset=off)
-            return new_st
+        bout, already_ended = planner.active_bout_status(active_since=self.rhythm.active_since)
+        if was_active and already_ended:
+            self.rhythm.exit_active(ts)
+            return self.rhythm.state
 
-        new_st = self.rhythm.maybe_decay(ts)
-        if plan.current_bout.active:
-            # 防止重启或异常路径留下“rhythm=RESTING/SLEEPING 但 bout.active=True”的孤儿波次
-            planner.end_active_bout(ts, month_offset=off)
-        return new_st
+        new_state = self.rhythm.maybe_decay(
+            ts, active_end_at=bout.planned_end_at if bout is not None else None,
+        )
+        if bout is not None and new_state != RhythmState.ACTIVE:
+            planner.end_active_bout(ts, month_offset=self.energy_engine.get_console_month_offset(ts))
+        return new_state
 
     def is_sleeping(self) -> bool:
         return self.rhythm.state == RhythmState.SLEEPING
@@ -845,14 +840,11 @@ class PsycheStateManager:
         base = self._rhythm_cfg.at_wake_cooldown_sec
         return base * self.energy_engine.evaluate(now).at_cooldown_multiplier
 
-    def compute_next_tick_delay(self, now: float | None = None) -> float:
-        if self.rhythm.has_one_shot_override:
-            return self.rhythm.next_tick_delay()
-        if self.rhythm.state == RhythmState.ACTIVE:
-            return self.rhythm.next_tick_delay()
-        if self.rhythm.state == RhythmState.SLEEPING:
-            return self.rhythm.next_tick_delay()
-
+    def compute_next_tick_delay(
+        self, now: float | None = None, *, consume_override: bool = True
+    ) -> float:
+        if self.rhythm.has_one_shot_override or self.rhythm.state != RhythmState.RESTING:
+            return self.rhythm.next_tick_delay(consume_override=consume_override)
         ts = now if now is not None else time.time()
         planner = self.energy_engine.planner
         if (
@@ -860,7 +852,7 @@ class PsycheStateManager:
             and getattr(self._energy_cfg, "planner_enabled", True)
             and planner is not None
         ):
-            plan = planner.evaluate(ts)
+            plan = planner.evaluate(ts, month_offset=self.energy_engine.get_console_month_offset(ts))
             delay = plan.rest_tick_sec * random.uniform(0.85, 1.15)
             # 若距离下一活跃排期窗口比当前休息心跳更近，准点唤醒进入 ACTIVE_ARMED 检查
             if plan.next_active_window_at > ts:
@@ -887,7 +879,9 @@ class PsycheStateManager:
             and getattr(self._energy_cfg, "planner_enabled", True)
             and planner is not None
         ):
-            bout = planner.start_active_bout(ts, source=source)
+            bout = planner.start_active_bout(
+                ts, source=source, month_offset=self.energy_engine.get_console_month_offset(ts),
+            )
             if bout is None:
                 return False
         self.rhythm.enter_active(ts)

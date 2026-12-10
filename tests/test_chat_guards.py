@@ -95,6 +95,47 @@ class ChatGuards1111Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("没有跳过", await self.call("read_chat", action="skim"))
             self.assertEqual(provider.await_count, 4)
 
+    async def test_time_anchored_skim_excludes_rows_between_selected_sequences(self) -> None:
+        chat = "group:10"
+        self.cfg.horizon.mid_max_age_sec = 7200
+        first = self.add(chat, "first", text="第一句在时间窗内", age=1800)
+        hidden = self.add(chat, "hidden", text="绝不能速览的插入行", age=5000)
+        last = self.add(chat, "last", text="最后一句也在时间窗内", age=1790)
+        self.db.set_skim_cache(chat, first.seq, last.seq, "整个区间的缓存（含窗外消息）")
+        provider = AsyncMock(return_value=LLMResponse(content="两句窗口内的印象"))
+        with patch.object(self.llm, "chat_safe", provider):
+            result = await self.call("read_chat", action="skim", chat_id=chat, target="30分钟前")
+        self.assertIn("两句窗口内的印象", result)
+        transcript = provider.await_args.args[0][1]["content"]
+        self.assertIn(first.content, transcript)
+        self.assertIn(last.content, transcript)
+        self.assertNotIn(hidden.content, transcript)
+        self.assertEqual(
+            [(s.start_seq, s.end_seq, s.mode) for s in self.ctx.observed_spans],
+            [(first.seq, first.seq, "skim"), (last.seq, last.seq, "skim")],
+        )
+
+    async def test_listen_does_not_observe_interleaved_own_messages(self) -> None:
+        chat = "group:10"
+        first = self.add(chat, "first", text="第一条新消息")
+        self.db.append_message(Message(
+            chat_id=chat, chat_type="group", sender_id="bot", sender_name="Kat",
+            is_self=True, content="自己的旧发言",
+        ))
+        last = self.add(chat, "last", text="第二条新消息")
+        self.ctx.defer_observations = True
+        result = await self.call("listen_chat", chat_id=chat)
+        self.assertIn(first.content, result)
+        self.assertIn(last.content, result)
+        self.assertNotIn("自己的旧发言", result)
+        self.assertEqual(self.db.get_read_cursor(chat), 0)
+        self.ctx.commit_observations()
+        self.assertEqual(self.db.get_read_cursor(chat), last.seq)
+        self.assertEqual(
+            [(s.start_seq, s.end_seq) for s in self.ctx.observed_spans],
+            [(first.seq, first.seq), (last.seq, last.seq)],
+        )
+
     async def test_send_rejects_ambiguous_fuzzy_and_wrong_handle_targets(self) -> None:
         self.add("group:10", "p1", chat_name="同名聊天室", forward=True)
         self.add("group:20", "p2", chat_name="同名聊天室")

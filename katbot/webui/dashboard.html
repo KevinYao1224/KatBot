@@ -843,7 +843,7 @@
 
       <div class="card" style="margin-bottom:14px">
         <div class="card-title">
-          <span>开销归因与思考统计（Thinking 开启率 · 角色/唤醒耗额 · 滚动 Compact 账单）</span>
+          <span>开销归因与思考统计（Thinking 开启率 · 角色/唤醒耗额 · 上下文用量）</span>
           <div class="row" style="gap:6px">
             <span id="ov-analytics-badge" class="badge b-blue">近 24h</span>
             <button class="btn" style="padding:3px 9px;font-size:12px" id="btn-an-24h">24h</button>
@@ -995,7 +995,7 @@
         <div class="card">
           <div class="card-title">
             <span>已知模型定价目录（每百万 1M Tokens）</span>
-            <span class="badge b-green">用于实时成本与投喂折算</span>
+            <span class="badge b-green">按当前渠道单价估算，不是供应商账单</span>
           </div>
           <div id="cfg-pricing-table"></div>
         </div>
@@ -1259,7 +1259,7 @@
     <section class="panel" id="panel-ps-preview">
       <div class="card" style="margin-bottom:14px">
         <div class="card-title">
-          <span>全量场景提示词模拟器（严格只读 · 零副作用 · 与线上拼装 100% 同源）</span>
+          <span>场景提示词模拟器（只读预览 · 工具轮次为示例，不调用模型）</span>
           <span id="ps-prev-model-badge" class="badge b-blue">-</span>
         </div>
         <div class="form-grid-3" style="margin-bottom:10px">
@@ -1337,10 +1337,10 @@
               </select>
             </div>
             <div class="field">
-              <label>Session 轮次样板（首轮 / 多轮 Compact / 收尾）</label>
+              <label>Session 轮次样板（首轮 / 多步历史 / 收尾）</label>
               <select id="ps-prev-turn-stage">
                 <option value="step1">Step 1 · 醒来首轮（完整初始请求）</option>
-                <option value="multi_turn_compact">Step 2 · 多轮工具返回（滚动 Compact 样板）</option>
+                <option value="multi_turn_history">Step 3 · 上翻聊天并查人物后的完整历史</option>
                 <option value="multi_turn_soft_limit">Step N · 临近上限收尾提醒（soft_limit_hint）</option>
                 <option value="no_tool_reminder">异常纠偏 · 纯内心未调工具（no_tool_reminder）</option>
               </select>
@@ -2037,7 +2037,7 @@
           <div class="kpi-sub" style="margin-top:4px">最近反馈: <span class="mono">${esc(mood.last_vibe)}</span> · 单波次规划 <span class="mono">${Math.round(plan.effective_bout_minutes || 0)}m / ${Math.round(plan.per_bout_token_budget || 0).toLocaleString()} eff</span></div>
         </div>
         <div class="card">
-          <div class="kpi-label">今日等效 Token${tc.has_pricing && tc.total_formatted ? '与实时成本' : '与 KV Cache'}</div>
+          <div class="kpi-label">今日等效 Token${tc.has_pricing && tc.total_formatted ? '与估算费用' : '与 KV Cache'}</div>
           <div class="kpi-value">${Math.round(tok.effective_tokens).toLocaleString()} <span style="font-size:13px;color:var(--muted)">eff</span>${tc.has_pricing && tc.total_formatted ? ` <span class="badge b-green" style="font-size:13px;vertical-align:middle">${esc(tc.total_formatted)}</span>` : ''}</div>
           <div class="kpi-sub">调用 <span class="mono">${tok.calls}</span> 次 · Cache 命中率 <span class="mono" style="color:var(--green)">${(tok.cache_hit_rate * 100).toFixed(1)}%</span>${tc.unpriced_calls > 0 ? ` · 含 ${tc.unpriced_calls} 次未定价` : ''}</div>
           <div class="kpi-sub" style="margin-top:4px">入 <span class="mono">${tok.prompt_tokens.toLocaleString()}</span> (缓存 ${tok.cached_tokens.toLocaleString()}) · 出 <span class="mono">${tok.completion_tokens.toLocaleString()}</span></div>
@@ -2120,7 +2120,7 @@
       const costBadge = $('ov-cost-badge');
       if (tc.has_pricing && tc.total_formatted) {
         costBadge.style.display = 'inline-flex';
-        costBadge.textContent = `今日成本 ${tc.total_formatted}`;
+        costBadge.textContent = `今日估算 ${tc.total_formatted}`;
       } else {
         costBadge.style.display = 'none';
       }
@@ -2136,14 +2136,14 @@
       const showCostCol = Boolean(tc.has_pricing);
       let roleTable = '';
       if (modelRows.length) {
-        roleTable = `<table style="margin-top:10px"><thead><tr><th>角色 / 模型</th><th>调用</th><th>输入 (缓存)</th><th>输出</th><th>等效 Token</th>${showCostCol ? '<th>实时成本</th>' : ''}</tr></thead><tbody>${
+        roleTable = `<table style="margin-top:10px"><thead><tr><th>角色 / 模型</th><th>调用</th><th>输入 (缓存)</th><th>输出</th><th>等效 Token</th>${showCostCol ? '<th>估算费用</th>' : ''}</tr></thead><tbody>${
           modelRows.map((rv) => `<tr><td class="mono">${esc(rv.role)} <span class="muted">(${esc(rv.model)})</span></td><td class="mono">${rv.calls}</td><td class="mono">${rv.prompt_tokens.toLocaleString()} (${rv.cached_tokens.toLocaleString()})</td><td class="mono">${rv.completion_tokens.toLocaleString()}</td><td class="mono"><strong>${Math.round(rv.effective_tokens).toLocaleString()}</strong></td>${showCostCol ? `<td class="mono" style="color:var(--green)">${rv.cost_formatted ? esc(rv.cost_formatted) : '<span class="muted">未定价</span>'}</td>` : ''}</tr>`).join('')
         }</tbody></table>`;
       } else {
         roleTable = '<div class="empty" style="padding:10px">今日暂无 LLM 调用记录</div>';
       }
       $('ov-token-ledger').innerHTML = `
-        <div class="kpi-label" style="margin-bottom:5px">近 24 小时逐小时等效 Token 消耗${showCostCol ? '（悬停可查看该小时成本）' : ''}</div>
+        <div class="kpi-label" style="margin-bottom:5px">近 24 小时逐小时等效 Token 消耗${showCostCol ? '（悬停可查看该小时费用估算）' : ''}</div>
         <div class="chart-bars">${barsHtml}</div>
         ${roleTable}
       `;
@@ -2878,7 +2878,7 @@
       { k: 'active_max_messages_sent', label: 'ACTIVE 单轮最大发言数', type: 'int', step: 1 },
       { k: 'active_max_steps', label: 'ACTIVE 单轮最大思考步数', type: 'int', step: 1 },
       { k: 'stale_check_threshold', label: '思考期刷屏过时提醒条数 (0=关闭)', type: 'int', step: 1 },
-      { k: 'rolling_compact_enabled', label: '启用滚动 Compact 定长循环 (O(N))', type: 'bool' },
+      { k: 'rolling_compact_enabled', label: '超过上下文阈值才压缩旧轮次', type: 'bool' },
     ];
     const SESSION_ADV_FIELDS = [
       { k: 'max_duration_sec', label: '非活跃单轮最长时长(s)', type: 'float', step: 10 },
@@ -2888,8 +2888,8 @@
       { k: 'max_listen_calls_group', label: '群聊单轮 listen_chat 上限', type: 'int', step: 1 },
       { k: 'max_listen_calls_private', label: '私聊/管理员单轮 listen_chat 上限', type: 'int', step: 1 },
       { k: 'soft_limit_ratio', label: '软收尾提醒触发比例', type: 'float', step: 0.05 },
-      { k: 'compact_max_chars', label: '滚动工作记忆字数上限', type: 'int', step: 50 },
-      { k: 'compact_breadcrumb_steps', label: '近期动作流水保留步数', type: 'int', step: 1 },
+      { k: 'compact_context_max_chars', label: '消息历史压缩阈值（字符）', type: 'int', step: 1000 },
+      { k: 'compact_max_chars', label: '旧轮次摘要上限（字符）', type: 'int', step: 50 },
       { k: 'active_window_token_budget', label: '单次 ACTIVE 兜底预算 (eff Token)', type: 'int', step: 5000 },
     ];
     const SESSION_FIELDS = [...SESSION_PRIMARY_FIELDS, ...SESSION_ADV_FIELDS];
@@ -3690,9 +3690,9 @@
           : '';
 
         const roleBadgeMap = {
-          system: { cls: 'b-purple', hint: '静态 KV Cache' },
+          system: { cls: 'b-purple', hint: '稳定的系统提示' },
           user: { cls: 'b-amber', hint: '动态输入' },
-          assistant: { cls: 'b-blue', hint: '上轮思考/Compact + tool_calls' },
+          assistant: { cls: 'b-blue', hint: '模型回复与工具调用' },
           tool: { cls: 'b-green', hint: '工具返回结果' },
         };
         const msgCards = msgs.map((msg, idx) => {
@@ -4500,8 +4500,8 @@
             <div class="v">${Math.round(th.on_avg_eff || 0).toLocaleString()} vs ${Math.round(th.off_avg_eff || 0).toLocaleString()} eff <span class="muted" style="font-size:12px">(均思考 ${Math.round(th.on_avg_reasoning || 0)} tok)</span></div>
           </div>
           <div class="kv">
-            <div class="k">滚动 Compact 健康度（${a.rolling_compact_enabled ? '已启用 ≤' + a.compact_max_chars + '字' : '未启用'}）</div>
-            <div class="v">均输入 ${Math.round(cmp.avg_step_prompt_tokens || 0).toLocaleString()} tok · Cache ${(cmp.cache_hit_rate * 100).toFixed(1)}% · 备忘均 ${Math.round(cmp.avg_compact_chars || 0)} 字</div>
+            <div class="k">多步上下文（${a.rolling_compact_enabled ? '超过 ' + a.compact_context_max_chars + ' 字符压缩' : '不压缩旧轮次'}）</div>
+            <div class="v">均输入 ${Math.round(cmp.avg_step_prompt_tokens || 0).toLocaleString()} tok · Cache ${(cmp.cache_hit_rate * 100).toFixed(1)}% · 非空摘要均 ${Math.round(cmp.avg_compact_chars || 0)} 字</div>
           </div>
           <div class="kv">
             <div class="k">窗口累计总量（${tot.calls || 0} 次调用）</div>
@@ -5310,7 +5310,7 @@
     };
     if ($('btn-mem-purge-person')) {
       $('btn-mem-purge-person').onclick = async () => {
-        if (!confirm('确定要清空所有与人物相关的长期记忆、人物标签及人物档案吗？（纯群梗与自身记忆会保留，此操作不可撤销）')) return;
+        if (!confirm('确定要清空所有与人物相关的长期记忆、人物标签及人物档案吗？待整理的睡眠记忆队列也会清空，避免重新从旧聊天生成已删除的印象。纯群梗与自身记忆会保留。此操作不可撤销。')) return;
         try {
           const res = await postJson('/api/memories/purge_person', { include_profiles: true });
           showToast('mem-action-toast', true, `清理完成：已删人物记忆 ${res.memories_deleted} 条、人物档案 ${res.profiles_deleted} 份、标签 ${res.tags_deleted} 个`);
@@ -5333,7 +5333,7 @@
       }
       const items = [];
       if (incMem) items.push('全部 RAG 长期记忆（含 user/group/self 及已归档/失效条目与索引）');
-      if (incProf) items.push('全部人物印象档案（user_profiles）');
+      if (incProf) items.push('全部人物印象档案及中期笔记的人物标签（笔记正文保留）');
       if (clrSleep) items.push('待整理的睡眠记忆队列（sleep_consolidation_queue）');
       const ok = confirm(
         `确定要彻底清空以下数据吗？\n\n• ${items.join('\n• ')}\n\n原始聊天记录、会话游标、Token 账本与配置将保留。\n此操作不可撤销（建议先在「配置台 → 记忆与状态备份」下载 v3 状态包）。`
@@ -5344,7 +5344,7 @@
         const res = await postJson('/api/memories/purge_all', {
           include_memories: incMem,
           include_profiles: incProf,
-          clear_midterm_person_tags: incMem || incProf,
+          clear_midterm_person_tags: incProf,
           clear_sleep_queue: clrSleep,
         });
         const parts = [];

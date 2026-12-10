@@ -5,12 +5,41 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..config import LLMConfig, LLMRouteConfig, ThinkingConfig
 from .base import BaseLLMClient, LLMBudgetExhausted, LLMResponse, ToolCall
 from .thinking import normalize_thinking_level, thinking_budget_for_level
 
 logger = logging.getLogger(__name__)
+
+_OFFICIAL_DEEPSEEK_MODELS = frozenset(
+    {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro"}
+)
+
+
+def _messages_for_request(
+    messages: list[dict[str, Any]], *, replay_reasoning: bool
+) -> list[dict[str, Any]]:
+    # Don't mutate the session history: a later turn can re-enable thinking.
+    wire_messages: list[dict[str, Any]] | None = None
+    for index, message in enumerate(messages):
+        if replay_reasoning and message.get("role") == "assistant":
+            if message.get("reasoning_content") is None:
+                # Earlier non-thinking turns have no reasoning, but the field is required.
+                wire_message = {**message, "reasoning_content": ""}
+            else:
+                wire_message = message
+        elif "reasoning_content" in message:
+            wire_message = message.copy()
+            del wire_message["reasoning_content"]
+        else:
+            wire_message = message
+        if wire_messages is None and wire_message is not message:
+            wire_messages = messages[:index]
+        if wire_messages is not None:
+            wire_messages.append(wire_message)
+    return messages if wire_messages is None else wire_messages
 
 
 class OpenAICompatibleLLMClient(BaseLLMClient):
@@ -114,6 +143,17 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         usage_meta: dict[str, Any] | None = None,
     ) -> LLMResponse:
         route = self._cfg.route(role)
+        endpoint = urlsplit(route.api_base)
+        official_deepseek = (
+            endpoint.scheme == "https"
+            and endpoint.netloc.lower() in ("api.deepseek.com", "api.deepseek.com:443")
+            and route.model.lower() in _OFFICIAL_DEEPSEEK_MODELS
+        )
+        trusted_zen = (
+            endpoint.scheme == "https"
+            and endpoint.netloc.lower() in ("opencode.ai", "opencode.ai:443")
+            and endpoint.path.rstrip("/") in ("/inference/openai/v1", "/inference/go/openai/v1")
+        )
         url = route.api_base.rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json", **route.extra_headers}
         if route.api_key:
@@ -132,14 +172,31 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         resolved_level, resolved_budget = self._resolve_thinking_spec(
             role, route, thinking_level, enable_thinking
         )
-        think_mode = self._resolve_thinking_mode(route.model, route.thinking_param_mode)
-        if resolved_level is not None and think_mode == "qwen":
+        replay_reasoning = False
+        if official_deepseek:
+            # Official DeepSeek defaults to thinking at high effort; "none" is not its off switch.
+            resolved_level = resolved_level or "high"
             think_on = resolved_level != "off"
-            payload["enable_thinking"] = think_on
-            if think_on and resolved_budget and int(resolved_budget) > 0:
-                payload["thinking_budget"] = int(resolved_budget)
-        elif resolved_level is not None and think_mode == "openai":
-            payload["reasoning_effort"] = "none" if resolved_level == "off" else resolved_level
+            payload["thinking"] = {"type": "enabled" if think_on else "disabled"}
+            if think_on:
+                payload["reasoning_effort"] = (
+                    "low" if resolved_level in ("minimal", "low") else "high"
+                )
+                del payload["temperature"]  # Ignored in thinking mode.
+                replay_reasoning = True
+        elif resolved_level is not None:
+            think_mode = self._resolve_thinking_mode(route.model, route.thinking_param_mode)
+            if think_mode == "qwen":
+                think_on = resolved_level != "off"
+                payload["enable_thinking"] = think_on
+                if think_on and resolved_budget and int(resolved_budget) > 0:
+                    payload["thinking_budget"] = int(resolved_budget)
+            elif think_mode == "openai":
+                payload["reasoning_effort"] = "none" if resolved_level == "off" else resolved_level
+
+        payload["messages"] = _messages_for_request(
+            messages, replay_reasoning=replay_reasoning and bool(tools)
+        )
 
         self._check_request_guard()
         client = self._ensure_client()
@@ -152,14 +209,36 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         usage_raw = data.get("usage") or {}
         prompt_details = usage_raw.get("prompt_tokens_details") or {}
         completion_details = usage_raw.get("completion_tokens_details") or {}
-        prompt_tokens = int(usage_raw.get("prompt_tokens") or 0)
-        cached_tokens = int(
-            prompt_details.get("cached_tokens")
-            or usage_raw.get("prompt_cache_hit_tokens")
-            or 0
-        )
-        completion_tokens = int(usage_raw.get("completion_tokens") or 0)
-        reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
+        zen_tokens = ((usage_raw.get("opencode") or {}).get("tokens") or {}) if trusted_zen else {}
+        top_level_hit = usage_raw.get("prompt_cache_hit_tokens")
+        cached_hit = top_level_hit if official_deepseek else zen_tokens.get("cache_read")
+        if cached_hit is None:
+            cached_hit = prompt_details.get("cached_tokens")
+        if cached_hit is None:
+            cached_hit = top_level_hit
+        cached_tokens = int(cached_hit or 0)
+        zen_input = zen_tokens.get("input")
+        prompt_total = usage_raw.get("prompt_tokens")
+        if zen_input is not None:
+            # Console's billed input excludes cache reads and writes.
+            prompt_tokens = (
+                int(zen_input)
+                + cached_tokens
+                + int(zen_tokens.get("cache_write_5m") or 0)
+                + int(zen_tokens.get("cache_write_1h") or 0)
+            )
+        elif prompt_total is not None:
+            prompt_tokens = int(prompt_total)
+        else:
+            prompt_tokens = cached_tokens + int(usage_raw.get("prompt_cache_miss_tokens") or 0)
+        completion_total = usage_raw.get("completion_tokens")
+        if completion_total is None:
+            completion_total = zen_tokens.get("output")
+        completion_tokens = int(completion_total or 0)
+        reasoning_total = completion_details.get("reasoning_tokens")
+        if reasoning_total is None:
+            reasoning_total = zen_tokens.get("reasoning")
+        reasoning_tokens = int(reasoning_total or 0)
 
         meta_out = dict(usage_meta or {})
         if resolved_level is not None:
@@ -189,7 +268,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
                 try:
                     args = json.loads(raw_args)
                 except json.JSONDecodeError:
-                    logger.warning("模型工具参数 JSON 解析失败，降级为空字典: %s", raw_args[:200])
+                    logger.warning("模型工具参数 JSON 解析失败，降级为空字典")
                     args = {}
             elif isinstance(raw_args, dict):
                 args = raw_args
@@ -208,6 +287,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         return LLMResponse(
             content=str(msg.get("content") or ""),
             reasoning_content=str(msg.get("reasoning_content") or ""),
+            replay_reasoning_content=replay_reasoning,
             tool_calls=parsed_calls,
             finish_reason=str(choice.get("finish_reason") or "stop"),
             usage={

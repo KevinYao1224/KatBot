@@ -267,6 +267,11 @@ max_listen_calls_group = 1
 max_listen_calls_private = 3
 # 思考期间群里突然新刷超过该条数时触发过时提醒（宽松兜底；0 表示关闭，带 reply_to 引用回复豁免）
 stale_check_threshold = 35
+# 本轮对话默认保留真实工具调用和返回；达到消息文本大小阈值才压缩较早的完整回合。
+# 阈值含系统/唤醒前缀及回放的思考，不含工具定义；固定前缀和最新一轮始终保留。
+rolling_compact_enabled = true
+compact_context_max_chars = 24000
+compact_max_chars = 400
 
 [thinking]
 # 基于场景的思考档位策略（全量以 low 为基准点；可选值："off" | "minimal" | "low" | "medium" | "high"）

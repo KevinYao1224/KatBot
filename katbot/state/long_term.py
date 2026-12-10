@@ -18,8 +18,11 @@ import math
 import random
 import re
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from ..config import BotIdentityConfig, HorizonConfig, MemoryConfig, ThinkingConfig
 from ..llm.base import BaseLLMClient
@@ -27,6 +30,7 @@ from ..llm.thinking import resolve_subtask_thinking
 from ..store.db import KatBotDB, tokenize_for_fts, unpack_embedding
 from ..store.models import HandoffState, MemoryItem, ObservedSpan, PlanItem, SessionClosedEvent
 from ..utils import format_relative_time
+from .planner import sleep_consolidation_calendar_status
 from .short_term import ShortTermStateManager
 
 if TYPE_CHECKING:
@@ -89,11 +93,18 @@ _CONSOLIDATION_STAGE2_PROMPT = """你是一个负责精炼去重长期记忆的�
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
-def _extract_json(raw_text: str) -> dict[str, Any] | None:
-    """健壮提取 LLM 输出中的 JSON 对象（优先解析 fenced 代码块，再以 raw_decode 扫描首个合法字典）。"""
+def _extract_json(raw_text: str, *, strict: bool = False) -> dict[str, Any] | None:
+    """提取纯 JSON 或 fenced JSON；实时兼容旧提示词时才从混合文本中扫描。"""
     text = (raw_text or "").strip()
     if not text:
         return None
+    if strict:
+        fence = _FENCED_JSON_RE.fullmatch(text)
+        try:
+            parsed = json.loads(fence.group(1) if fence else text)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
     decoder = json.JSONDecoder()
 
     def _scan_text(src: str) -> dict[str, Any] | None:
@@ -161,11 +172,16 @@ class RecallResult:
     embedding_used: bool
     hits: list[RecallHit] = field(default_factory=list)
 
+@dataclass(slots=True)
+class _PreparedConsolidation:
+    operations: list[tuple[int | None, dict[str, Any]]] = field(default_factory=list)
+    profiles: list[tuple[str, dict[str, Any], str]] = field(default_factory=list)
+
+
 
 class LongTermMemoryState:
     """长期记忆库状态管理器（隶属 katbot.state）。"""
 
-    _SLEEP_QUEUE_KEY = "sleep_consolidation_queue"
     _SLEEP_STATE_KEY = "sleep_consolidation_state"
 
     def __init__(
@@ -196,6 +212,7 @@ class LongTermMemoryState:
         # 精力处于 normal/tired 蓄水延迟模式时暂存的待巩固观察区间
         self._deferred_spans: list[ObservedSpan] = []
         self._deferred_memos: list[str] = []
+        self._deferred_generation: int | None = None
         self._consolidate_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -537,6 +554,15 @@ class LongTermMemoryState:
         """v1.9.0 PacedOutbox 真实送达后补记观察区间，确保后台 Mem0 巩固能看到机器人批量说出的内容。"""
         if span.start_seq <= 0 or span.end_seq < span.start_seq:
             return
+        if not self._cfg.enable_background_consolidation:
+            return
+        schedule = self._cfg.consolidation_schedule.strip().lower()
+        if schedule == "sleep_nightly":
+            self.enqueue_sleep_observations([span])
+            return
+        if schedule == "off":
+            return
+        self._update_deferred_generation(self._db.memory_work_generation())
         self._deferred_spans.append(span)
         if len(self._deferred_spans) > 96:
             self._deferred_spans = self._deferred_spans[-64:]
@@ -545,15 +571,13 @@ class LongTermMemoryState:
         """将记忆关联的底层 user_id 标签渲染为最新全局唯一称呼前缀（改名自动同步）。"""
         if not person_ids:
             return ""
-        names: list[str] = []
-        for uid in person_ids[:4]:
-            if self._people is not None:
-                cname = self._people.get_canonical_name(uid, uid)
-            else:
-                prof = self._db.get_user_profile(uid)
-                cname = (prof.canonical_name or prof.last_nickname or uid) if prof else uid
-            if cname and cname not in names:
-                names.append(cname)
+        if self._people is not None:
+            names = self._people.resolve_ids_to_canonical_names(person_ids[:4])
+        else:
+            names = list(dict.fromkeys(
+                (prof.canonical_name or prof.last_nickname or uid) if (prof := self._db.get_user_profile(uid)) else uid
+                for uid in person_ids[:4]
+            ))
         return ("[" + " ".join(f"@{n}" for n in names) + "] ") if names else ""
 
     @staticmethod
@@ -584,8 +608,19 @@ class LongTermMemoryState:
         item: PlanItem,
         *,
         now: float | None = None,
+        expected_generation: int | None = None,
     ) -> MemoryItem | None:
         """将达标的中期记忆池条目自动晋升进长期记忆库（保留全部人物标签 + 混合检索查重合并）。"""
+        generation = self._db.memory_work_generation()
+        if expected_generation is not None and generation != expected_generation:
+            return None
+
+        def still_current() -> bool:
+            return (
+                self._db.memory_work_generation() == generation
+                and self._db.get_plan(item.id) == item
+            )
+
         text = " ".join((item.content or "").strip().split())
         if not text:
             return None
@@ -603,15 +638,17 @@ class LongTermMemoryState:
             sim = hit.vec_sim or 0.0
             jacc = self._text_jaccard(hit.item.content, text)
             if sim >= 0.86 or jacc >= 0.72:
-                merged_pids = list(dict.fromkeys([*hit.item.person_ids, *pids]))
-                new_imp = min(0.95, max(hit.item.importance, 0.65) + 0.05)
-                self._db.update_memory(
-                    hit.item.id,
-                    importance=new_imp,
-                    person_ids=merged_pids,
-                )
-                self._db.touch_memories([hit.item.id])
-                return self._db.get_memory(hit.item.id)
+                with self._db.atomic(immediate=True):
+                    if not still_current():
+                        return None
+                    current = self._db.get_memory(hit.item.id)
+                    if current is None:
+                        return None
+                    merged_pids = list(dict.fromkeys([*current.person_ids, *pids]))
+                    new_imp = min(0.95, max(current.importance, 0.65) + 0.05)
+                    self._db.update_memory(current.id, importance=new_imp, person_ids=merged_pids)
+                    self._db.touch_memories([current.id])
+                    return self._db.get_memory(current.id)
 
         if len(pids) == 1:
             scope_type, scope_id = "user", pids[0]
@@ -628,16 +665,21 @@ class LongTermMemoryState:
             0.88,
             max(0.62, 0.56 + 0.07 * max(0, item.boost_count) + 0.16 * float(item.base_priority)),
         )
-        mem = await self.anote_impression(
-            content=text,
-            scope_type=scope_type,
-            scope_id=scope_id,
-            category="episode",
-            keywords=kw,
-            importance=round(imp, 3),
-            confidence=0.85,
-            person_ids=pids,
-        )
+        embedding = await self._safe_embed_one(f"{text} {kw}".strip())
+        with self._db.atomic(immediate=True):
+            if not still_current():
+                return None
+            mem = self.note_impression(
+                content=text,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                category="episode",
+                keywords=kw,
+                importance=round(imp, 3),
+                confidence=0.85,
+                embedding=embedding,
+                person_ids=pids,
+            )
         logger.info("中期记忆池条目 #%d 自动晋升至长期记忆 #%d (people=%s)", item.id, mem.id, pids)
         return mem
 
@@ -831,51 +873,74 @@ class LongTermMemoryState:
     def _local_day_key(ts: float) -> str:
         return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
 
-    def _load_sleep_queue(self) -> tuple[list[ObservedSpan], list[str]]:
-        raw = self._db.get_state(self._SLEEP_QUEUE_KEY)
-        if not isinstance(raw, dict):
-            return [], []
-        spans: list[ObservedSpan] = []
-        for item in raw.get("spans") or []:
+    def _load_sleep_queue(self) -> tuple[dict[str, ObservedSpan], dict[str, str]]:
+        raw = self._db.get_state(KatBotDB.SLEEP_QUEUE_KEY) or {}
+        spans: dict[str, ObservedSpan] = {}
+        for idx, item in enumerate(raw.get("spans") or []):
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("chat_id") or "").strip()
-            if not cid:
-                continue
             try:
-                spans.append(
-                    ObservedSpan(
-                        chat_id=cid,
-                        chat_type=str(item.get("chat_type") or "group"),
-                        start_seq=int(item.get("start_seq") or 0),
-                        end_seq=int(item.get("end_seq") or 0),
-                        mode=str(item.get("mode") or "verbatim"),
-                    )
-                )
+                start = int(item.get("start_seq") or 0)
+                end = int(item.get("end_seq") or 0)
             except (TypeError, ValueError):
                 continue
-        memos = [str(m).strip() for m in (raw.get("memos") or []) if str(m or "").strip()]
+            if cid and 0 < start <= end:
+                spans[item.get("id") or f"legacy:{idx}"] = ObservedSpan(
+                    chat_id=cid, chat_type=str(item.get("chat_type") or "group"),
+                    start_seq=start, end_seq=end, mode=str(item.get("mode") or "verbatim"),
+                )
+        memos: dict[str, str] = {}
+        for idx, item in enumerate(raw.get("memos") or []):
+            if isinstance(item, dict):
+                memos[item["id"]] = item["text"]
+            elif isinstance(item, str) and item.strip():
+                memos[f"legacy:{idx}"] = item.strip()
         return spans, memos
 
     def _save_sleep_queue(
-        self, spans: list[ObservedSpan], memos: list[str], now: float
+        self, spans: dict[str, ObservedSpan], memos: dict[str, str], now: float,
     ) -> None:
-        merged = self._merge_spans(spans)[-80:]
-        payload = {
+        if not spans and not memos:
+            self._db.delete_state(KatBotDB.SLEEP_QUEUE_KEY)
+            return
+        self._db.set_state(KatBotDB.SLEEP_QUEUE_KEY, {
             "spans": [
                 {
-                    "chat_id": sp.chat_id,
-                    "chat_type": sp.chat_type,
-                    "start_seq": sp.start_seq,
-                    "end_seq": sp.end_seq,
-                    "mode": sp.mode,
+                    "id": key, "chat_id": sp.chat_id, "chat_type": sp.chat_type,
+                    "start_seq": sp.start_seq, "end_seq": sp.end_seq, "mode": sp.mode,
                 }
-                for sp in merged
+                for key, sp in spans.items()
             ],
-            "memos": [m[:160] for m in memos if m][-20:],
+            "memos": [{"id": key, "text": memo} for key, memo in memos.items()],
             "updated_at": float(now),
-        }
-        self._db.set_state(self._SLEEP_QUEUE_KEY, payload)
+        })
+
+    def _ack_sleep_queue(
+        self, span_ids: set[str], memo_ids: set[str],
+        consumed_ranges: dict[str, list[tuple[int, int]]], now: float,
+    ) -> None:
+        if not span_ids and not memo_ids:
+            return
+        spans, memos = self._load_sleep_queue()
+        for key in span_ids:
+            span = spans.get(key)
+            if span is None:
+                continue
+            # Merged spans are disjoint and ordered within each chat. A later
+            # rendered span cannot acknowledge the truncated tail of an earlier one.
+            ranges = consumed_ranges.get(span.chat_id, ())
+            pos = bisect_right(ranges, span.start_seq, key=itemgetter(0))
+            if not pos:
+                continue
+            through = ranges[pos - 1][1]
+            if through >= span.end_seq:
+                del spans[key]
+            elif through >= span.start_seq:
+                span.start_seq = through + 1
+        for key in memo_ids:
+            memos.pop(key, None)
+        self._save_sleep_queue(spans, memos, now)
 
     def _load_sleep_state(self) -> dict[str, Any]:
         raw = self._db.get_state(self._SLEEP_STATE_KEY)
@@ -884,15 +949,17 @@ class LongTermMemoryState:
         return {
             "last_run_at": float(raw.get("last_run_at") or 0.0),
             "last_run_day": str(raw.get("last_run_day") or ""),
+            "last_run_id": str(raw.get("last_run_id") or ""),
             "last_stats": raw.get("last_stats") if isinstance(raw.get("last_stats"), dict) else {},
         }
 
-    def _save_sleep_state(self, *, run_at: float, day_key: str, stats: dict[str, Any]) -> None:
+    def _save_sleep_state(self, *, run_at: float, day_key: str, run_id: str, stats: dict[str, Any]) -> None:
         self._db.set_state(
             self._SLEEP_STATE_KEY,
             {
                 "last_run_at": float(run_at),
                 "last_run_day": str(day_key),
+                "last_run_id": run_id,
                 "last_stats": dict(stats),
             },
         )
@@ -903,33 +970,33 @@ class LongTermMemoryState:
         memo: str = "",
         *,
         now: float | None = None,
+        expected_generation: int | None = None,
     ) -> int:
         """白天 Session 结束时 0-Token 持久化待整理观察区间（重启不丢，严守所见即所记），并顺手演进在场人熟络度。"""
         ts = now if now is not None else time.time()
-        prev_spans, prev_memos = self._load_sleep_queue()
-        combined_spans = [*prev_spans, *(spans or [])]
-        combined_memos = list(prev_memos)
-        clean_memo = (memo or "").strip()
-        if clean_memo and (not combined_memos or combined_memos[-1] != clean_memo):
-            combined_memos.append(clean_memo)
-        self._save_sleep_queue(combined_spans, combined_memos, ts)
+        with self._db.atomic(immediate=True):
+            if expected_generation is not None and self._db.memory_work_generation() != expected_generation:
+                return 0
+            pending_spans, pending_memos = self._load_sleep_queue()
+            # Independent IDs distinguish fresh enqueues even when they repeat captured evidence.
+            pending_spans.update((uuid4().hex, span) for span in spans if 0 < span.start_seq <= span.end_seq)
+            clean_memo = (memo or "").strip()[:160]
+            if clean_memo:
+                pending_memos[uuid4().hex] = clean_memo
+            self._save_sleep_queue(pending_spans, pending_memos, ts)
 
-        # 顺手为本轮亲眼看过的发言人执行 0-Token 熟络度自动演进（最多 12 人防长会话放大查询）
-        if self._people is not None and spans:
-            seen_uids: set[str] = set()
-            for sp in spans:
-                for m in self._db.get_messages_range(sp.chat_id, sp.start_seq, sp.end_seq, limit=40):
-                    if m.is_self or not m.sender_id or m.sender_id == "system":
-                        continue
-                    if m.sender_id in seen_uids:
-                        continue
-                    seen_uids.add(m.sender_id)
-                    self._people.maybe_auto_promote_familiarity(m.sender_id, now=ts)
-                    if len(seen_uids) >= 12:
-                        break
-                if len(seen_uids) >= 12:
-                    break
-        return len(self._merge_spans(combined_spans))
+            # 顺手推进本轮发言人熟络度，最多处理 12 位。
+            if self._people is not None and spans:
+                seen_uids: set[str] = set()
+                for sp in spans:
+                    for m in self._db.get_messages_range(sp.chat_id, sp.start_seq, sp.end_seq, limit=40):
+                        if m.is_self or not m.sender_id or m.sender_id == "system" or m.sender_id in seen_uids:
+                            continue
+                        seen_uids.add(m.sender_id)
+                        self._people.maybe_auto_promote_familiarity(m.sender_id, now=ts)
+                        if len(seen_uids) >= 12:
+                            return len(pending_spans)
+        return len(pending_spans)
 
     def get_sleep_consolidation_status(self, now: float | None = None) -> dict[str, Any]:
         ts = now if now is not None else time.time()
@@ -956,16 +1023,16 @@ class LongTermMemoryState:
         if schedule != "sleep_nightly":
             return False, f"schedule={schedule}"
         st = self._load_sleep_state()
-        today_key = self._local_day_key(ts)
-        if st["last_run_day"] == today_key:
-            return False, "already_ran_today"
-        min_iv = max(1.0, float(getattr(self._cfg, "sleep_consolidation_min_interval_hours", 18.0))) * 3600.0
-        if st["last_run_at"] > 0 and (ts - st["last_run_at"]) < min_iv:
-            return False, "cooldown"
-        spans, _memos = self._load_sleep_queue()
+        reason = sleep_consolidation_calendar_status(
+            ts, last_run_at=st["last_run_at"], last_run_day=st["last_run_day"],
+            min_interval_hours=self._cfg.sleep_consolidation_min_interval_hours,
+        )
+        if reason != "due":
+            return False, reason
+        spans, memos = self._load_sleep_queue()
         since_ts = st["last_run_at"] if st["last_run_at"] > 0 else (ts - 86400.0)
         new_mems = self._db.list_memories_created_since(since_ts, limit=1)
-        if not spans and not new_mems:
+        if not spans and not memos and not new_mems:
             return False, "nothing_new"
         return True, "due"
 
@@ -980,7 +1047,9 @@ class LongTermMemoryState:
         st = self._load_sleep_state()
         since_ts = st["last_run_at"] if st["last_run_at"] > 0 else (ts - 86400.0)
         queued_spans, queued_memos = self._load_sleep_queue()
-        merged_spans = self._merge_spans(queued_spans)
+        merged_spans = self._merge_spans(list(queued_spans.values()))
+        consumed_ranges: dict[str, list[tuple[int, int]]] = {}
+        spans_consumed = 0
 
         max_mems = max(4, int(getattr(self._cfg, "sleep_consolidation_max_recent_memories", 24)))
         max_chars = max(600, int(getattr(self._cfg, "sleep_consolidation_max_transcript_chars", 3600)))
@@ -996,20 +1065,22 @@ class LongTermMemoryState:
         for span in merged_spans:
             msgs = self._db.get_messages_range(span.chat_id, span.start_seq, span.end_seq, limit=60)
             if not msgs:
+                consumed_ranges.setdefault(span.chat_id, []).append((span.start_seq, span.end_seq))
                 continue
             chat_info = self._db.get_chat(span.chat_id)
             chat_label = chat_info.name if chat_info else span.chat_id
             header = f"=== 会话: {chat_label} ({span.chat_id}, 类型={span.chat_type}) ==="
             lines = [header]
             span_chars = len(header)
+            last_seq = 0
+            block_speakers: list[str] = []
+            block_seeds: list[str] = []
             for m in msgs:
                 if m.is_self:
                     speaker = f"我({self._bot_cfg.name if self._bot_cfg else 'Kat'})"
                 else:
-                    if m.sender_id and m.sender_id != "system" and m.sender_id not in seen_speaker_ids:
-                        seen_speaker_ids.append(m.sender_id)
                     if self._people is not None:
-                        label = self._people.format_speaker_label(m.sender_id, m.sender_name)
+                        label = self._people.format_speaker_label(m.sender_id, m.sender_name, create_profile=False)
                         speaker = f"{label}(id={m.sender_id})"
                     elif self._bot_cfg is not None:
                         label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
@@ -1021,13 +1092,21 @@ class LongTermMemoryState:
                     lines.append("...（同段较长已截断）")
                     break
                 lines.append(line)
+                if not m.is_self and m.sender_id and m.sender_id != "system":
+                    block_speakers.append(m.sender_id)
                 span_chars += len(line) + 1
-                query_seed_parts.append(m.content[:30])
+                last_seq = m.seq
+                block_seeds.append(m.content[:30])
             block = "\n".join(lines)
             if used_chars + len(block) > max_chars and transcript_blocks:
                 break
             transcript_blocks.append(block)
             used_chars += len(block)
+            seen_speaker_ids.extend(uid for uid in block_speakers if uid not in seen_speaker_ids)
+            query_seed_parts.extend(block_seeds)
+            through = span.end_seq if len(msgs) < 60 and last_seq == msgs[-1].seq else last_seq
+            consumed_ranges.setdefault(span.chat_id, []).append((span.start_seq, through))
+            spans_consumed += 1
 
         # 2. 收集今日新增长期记忆 + 关联旧记忆
         new_mems = self._db.list_memories_created_since(since_ts, limit=max_mems)
@@ -1082,6 +1161,7 @@ class LongTermMemoryState:
 
         # 3. 收集今日活跃人物档案
         profile_lines: list[str] = []
+        profile_ids = set(seen_speaker_ids)
         if self._people is not None:
             ordered_uids: list[str] = list(seen_speaker_ids)
             for p in self._db.list_user_profiles(limit=max_profs * 2):
@@ -1091,6 +1171,7 @@ class LongTermMemoryState:
                 prof = self._people.get(uid)
                 if prof is None:
                     continue
+                profile_ids.add(uid)
                 cname = prof.canonical_name or prof.last_nickname or uid
                 imp_txt = prof.impression or "(暂无主观印象)"
                 profile_lines.append(
@@ -1106,7 +1187,8 @@ class LongTermMemoryState:
             if (plans_text or "").strip()
             else "【中期记忆池】\n(空)"
         )
-        memos_line = " | ".join(queued_memos[-10:]) if queued_memos else "(无)"
+        selected_memos = dict(list(queued_memos.items())[:10])
+        memos_line = " | ".join(selected_memos.values()) or "(无)"
         transcript_section = (
             "【今日亲眼看过的聊天片段精选】\n" + "\n\n".join(transcript_blocks)
             if transcript_blocks
@@ -1122,11 +1204,15 @@ class LongTermMemoryState:
         )
         return {
             "user_prompt": user_prompt,
-            "merged_spans": merged_spans,
+            "spans_consumed": spans_consumed,
+            "span_ids": set(queued_spans),
+            "memo_ids": set(selected_memos),
+            "consumed_ranges": consumed_ranges,
+            "profile_ids": profile_ids,
             "transcript_blocks": transcript_blocks,
             "new_mems": new_mems,
             "selected_mems": selected_mems,
-            "has_new": bool(transcript_blocks or new_mems),
+            "has_new": bool(transcript_blocks or new_mems or selected_memos),
         }
 
     async def run_sleep_consolidation(
@@ -1135,23 +1221,26 @@ class LongTermMemoryState:
         plans_text: str = "",
         force: bool = False,
         now: float | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         """v1.14.0 夜晚睡眠全局单次记忆巩固（Sleep Replay）：
         一次性注入：人格底色 + 当前中期记忆池 + 今日新增与相关旧记忆 + 活跃群友档案 + 今日已观察片段精选。
         """
         ts = now if now is not None else time.time()
         async with self._consolidate_lock:
-            if not force:
-                due, reason = self.should_run_sleep_consolidation(ts)
-                if not due:
-                    return {"ran": False, "skipped_reason": reason, "applied": 0}
-            elif not self._cfg.enable_background_consolidation:
-                return {"ran": False, "skipped_reason": "disabled", "applied": 0}
-
-            payload = self.build_sleep_consolidation_payload(plans_text=plans_text, now=ts)
-            merged_spans = payload["merged_spans"]
-            new_mems = payload["new_mems"]
-            selected_mems = payload["selected_mems"]
+            # Read evidence and its generation from one WAL snapshot. Never hold it across an await.
+            with self._db.atomic():
+                generation = self._db.memory_work_generation()
+                if expected_generation is not None and generation != expected_generation:
+                    return {"ran": False, "skipped_reason": "memory_reset", "applied": 0}
+                if not force:
+                    due, reason = self.should_run_sleep_consolidation(ts)
+                    if not due:
+                        return {"ran": False, "skipped_reason": reason, "applied": 0}
+                elif not self._cfg.enable_background_consolidation:
+                    return {"ran": False, "skipped_reason": "disabled", "applied": 0}
+                last_run_id = self._load_sleep_state().get("last_run_id", "")
+                payload = self.build_sleep_consolidation_payload(plans_text=plans_text, now=ts)
             if not force and not payload["has_new"]:
                 return {"ran": False, "skipped_reason": "nothing_new", "applied": 0}
 
@@ -1172,6 +1261,7 @@ class LongTermMemoryState:
                 system_prompt = _CONSOLIDATION_SYSTEM_PROMPT
 
             day_key = self._local_day_key(ts)
+            run_id = f"sleep_{day_key}_{uuid4().hex}"
             sleep_level, sleep_scene = resolve_subtask_thinking(
                 self._thinking_cfg, "sleep_consolidate"
             )
@@ -1186,7 +1276,7 @@ class LongTermMemoryState:
                     max_tokens=1200,
                     thinking_level=sleep_level,
                     usage_meta={
-                        "session_id": f"sleep_{day_key}",
+                        "session_id": run_id,
                         "thinking_level": sleep_level,
                         "thinking_scene": sleep_scene,
                         "thinking_enabled": sleep_level != "off",
@@ -1200,33 +1290,42 @@ class LongTermMemoryState:
                     "applied": 0,
                 }
 
-            # LLM 成功后立即清空待整理队列并应用结果
-            self._save_sleep_queue([], [], ts)
             try:
-                data = _extract_json(resp.content)
-                if isinstance(data, dict) and "candidates" in data and "operations" not in data:
-                    res = await self._process_consolidation_response(
-                        resp.content, two_stage=False, session_id=f"sleep_{day_key}"
+                if self._db.memory_work_generation() != generation:
+                    return {"ran": False, "skipped_reason": "memory_reset", "applied": 0}
+                data = _extract_json(resp.content, strict=True)
+                if resp.finish_reason != "stop" or data is None:
+                    raise ValueError("incomplete consolidation response")
+                prepared = await self._prepare_consolidation(
+                    data,
+                    targets={m.id: m for m in payload["selected_mems"]},
+                    profile_ids=payload["profile_ids"],
+                )
+                with self._db.atomic(immediate=True):
+                    if self._db.memory_work_generation() != generation:
+                        return {"ran": False, "skipped_reason": "memory_reset", "applied": 0}
+                    if self._load_sleep_state().get("last_run_id", "") != last_run_id:
+                        return {"ran": False, "skipped_reason": "superseded", "applied": 0}
+                    res = self._commit_consolidation(prepared)
+                    self._ack_sleep_queue(
+                        payload["span_ids"], payload["memo_ids"], payload["consumed_ranges"], ts,
                     )
-                elif isinstance(data, dict):
-                    res = await self._apply_consolidation_data(data)
-                else:
-                    res = {"applied": 0, "interesting_memories": 0, "profiles_updated": 0}
-            except Exception as exc:
-                logger.exception("夜晚睡眠全局记忆整理结果应用异常（已忽略）")
-                res = {"applied": 0, "interesting_memories": 0, "profiles_updated": 0, "error": str(exc)}
-
-            stats = {
-                "ran": True,
-                "day_key": day_key,
-                "applied": int(res.get("applied") or 0),
-                "profiles_updated": int(res.get("profiles_updated") or 0),
-                "interesting_memories": int(res.get("interesting_memories") or 0),
-                "spans_consumed": len(merged_spans),
-                "new_memories_reviewed": len(new_mems),
-                "total_memories_reviewed": len(selected_mems),
-            }
-            self._save_sleep_state(run_at=ts, day_key=day_key, stats=stats)
+                    stats = {
+                        "ran": True,
+                        "day_key": day_key,
+                        **res,
+                        "spans_consumed": payload["spans_consumed"],
+                        "new_memories_reviewed": len(payload["new_mems"]),
+                        "total_memories_reviewed": len(payload["selected_mems"]),
+                        "effective_tokens": self._db.sum_session_effective_tokens(run_id, role="memory"),
+                    }
+                    self._save_sleep_state(run_at=ts, day_key=day_key, run_id=run_id, stats=stats)
+            except ValueError as exc:
+                logger.warning("夜晚睡眠整理结果无效（已保留待整理队列）: %s", exc)
+                return {"ran": False, "skipped_reason": "invalid_response", "applied": 0}
+            except Exception:
+                logger.exception("夜晚睡眠整理应用失败（已保留待整理队列）")
+                return {"ran": False, "skipped_reason": "apply_error", "applied": 0}
             logger.info(
                 "夜晚睡眠全局记忆整理完成: day=%s, applied=%d, profiles=%d, spans=%d, new_mems=%d",
                 day_key,
@@ -1236,6 +1335,12 @@ class LongTermMemoryState:
                 stats["new_memories_reviewed"],
             )
             return stats
+
+    def _update_deferred_generation(self, generation: int) -> None:
+        if self._deferred_generation != generation:
+            self._deferred_spans.clear()
+            self._deferred_memos.clear()
+            self._deferred_generation = generation
 
     async def handle_session_closed(
         self,
@@ -1257,17 +1362,21 @@ class LongTermMemoryState:
             return {"applied": 0, "interesting_memories": 0}
 
         if schedule == "sleep_nightly":
-            async with self._consolidate_lock:
-                if not event.observed_spans:
-                    return {"applied": 0, "interesting_memories": 0}
-                buffered = self.enqueue_sleep_observations(
-                    event.observed_spans,
-                    memo=event.short_term_memo or "",
-                    now=event.ended_at or time.time(),
-                )
-                return {"applied": 0, "interesting_memories": 0, "buffered_for_sleep": buffered}
+            if not event.observed_spans:
+                return {"applied": 0, "interesting_memories": 0}
+            buffered = self.enqueue_sleep_observations(
+                event.observed_spans,
+                memo=event.short_term_memo or "",
+                now=event.ended_at or time.time(),
+                expected_generation=event.memory_generation,
+            )
+            return {"applied": 0, "interesting_memories": 0, "buffered_for_sleep": buffered}
 
         async with self._consolidate_lock:
+            generation = self._db.memory_work_generation()
+            self._update_deferred_generation(generation)
+            if event.memory_generation is not None and event.memory_generation != generation:
+                return {"applied": 0, "interesting_memories": 0}
             if not event.observed_spans and not self._deferred_spans:
                 return {"applied": 0, "interesting_memories": 0}
 
@@ -1321,7 +1430,7 @@ class LongTermMemoryState:
                         if m.sender_id and m.sender_id != "system" and m.sender_id not in seen_speaker_ids:
                             seen_speaker_ids.append(m.sender_id)
                         if self._people is not None:
-                            label = self._people.format_speaker_label(m.sender_id, m.sender_name)
+                            label = self._people.format_speaker_label(m.sender_id, m.sender_name, create_profile=False)
                             speaker = f"{label}(id={m.sender_id})"
                         elif self._bot_cfg is not None:
                             label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
@@ -1364,6 +1473,7 @@ class LongTermMemoryState:
             )
 
             memo_text = " | ".join(m for m in merged_memos if m) or "(无)"
+            targets: dict[int, MemoryItem] = {}
             two_stage = bool(self._cfg.consolidation_two_stage)
             if two_stage:
                 user_prompt = (
@@ -1374,6 +1484,7 @@ class LongTermMemoryState:
             else:
                 seed_query = " ".join(query_seed_parts)[:400]
                 existing = self._db.search_memories_fts(seed_query, limit=12)
+                targets = {m.id: m for m, _ in existing}
                 existing_block = (
                     "\n".join(
                         f"- id={m.id} [{m.scope_type}:{m.scope_id}/{m.category}] {m.content}"
@@ -1398,6 +1509,9 @@ class LongTermMemoryState:
             mem_level, mem_scene = resolve_subtask_thinking(
                 self._thinking_cfg, "memory_consolidate"
             )
+            self._deferred_spans = []
+            self._deferred_memos = []
+            succeeded = False
             try:
                 resp = await self._llm.chat_safe(
                     [
@@ -1415,63 +1529,63 @@ class LongTermMemoryState:
                         "thinking_enabled": mem_level != "off",
                     },
                 )
-            except Exception:
-                # 仅在 llm.chat 成功后清空蓄水池；失败时保留待巩固区间（上限 50 段）供下次重试
-                self._deferred_spans = combined_spans[-50:]
-                self._deferred_memos = merged_memos[-12:]
-                logger.exception("后台记忆巩固调用失败（已保留待巩固区间，不影响主运行）")
-                return {"applied": 0, "interesting_memories": 0}
-
-            self._deferred_spans = []
-            self._deferred_memos = []
-            try:
-                return await self._process_consolidation_response(
-                    resp.content, two_stage=two_stage, session_id=event.session_id
+                if resp.finish_reason != "stop":
+                    raise ValueError("incomplete consolidation response")
+                result = await self._process_consolidation_response(
+                    resp.content, two_stage=two_stage, session_id=event.session_id,
+                    generation=generation, targets=targets, profile_ids=set(seen_speaker_ids),
                 )
+                succeeded = True
+                return result
             except Exception:
-                logger.exception("后台记忆巩固应用结果异常（已忽略，不影响主运行）")
+                logger.exception("后台记忆巩固失败（已保留待巩固区间）")
                 return {"applied": 0, "interesting_memories": 0}
+            finally:
+                current_generation = self._db.memory_work_generation()
+                self._update_deferred_generation(current_generation)
+                if not succeeded and current_generation == generation:
+                    self._deferred_spans = [*combined_spans, *self._deferred_spans][-50:]
+                    self._deferred_memos = [*merged_memos, *self._deferred_memos][-12:]
 
     async def _process_consolidation_response(
-        self, raw_text: str, *, two_stage: bool = True, session_id: str = ""
+        self, raw_text: str, *, two_stage: bool = True, session_id: str = "",
+        generation: int | None = None, targets: dict[int, MemoryItem] | None = None,
+        profile_ids: set[str] | None = None,
     ) -> dict[str, int]:
-        """解析阶段一输出：支持新版两阶段 Mem0 (`candidates`) 及旧版单阶段 (`operations`) 兼容格式。"""
-        data = _extract_json(raw_text)
-        if not isinstance(data, dict):
+        """运行实时 Mem0；等所有模型与向量化完成后再写入。"""
+        current_generation = self._db.memory_work_generation()
+        if generation is None:
+            generation = current_generation
+        if generation != current_generation:
             return {"applied": 0, "interesting_memories": 0}
+        data = _extract_json(raw_text)
+        if data is None:
+            raise ValueError("invalid consolidation response")
+        if "operations" in data or not two_stage or ("candidates" not in data and "profile_updates" in data):
+            return await self._apply_consolidation_data(data, generation, targets or {}, profile_ids)
 
-        # 若返回的是传统单阶段 operations（兼容自定义旧 Prompt 包与已有 Mock），直接执行
-        if "operations" in data and "candidates" not in data:
-            return await self._apply_consolidation_data(data)
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list):
+            raise ValueError("invalid candidates")
+        candidates = candidates[:12]
+        usable_candidates = [
+            row for row in candidates
+            if isinstance(row, dict) and isinstance(row.get("content"), str) and row["content"].strip()
+        ]
+        if not usable_candidates:
+            return await self._apply_consolidation_data(dict(data, candidates=candidates), generation, {}, profile_ids)
 
-        # 两阶段 Mem0：先落盘人物档案更新，再对每条候选原子事实逐条混合检索 Top-3 旧记忆
-        prof_applied = self._apply_profile_updates(data.get("profile_updates"))
-        raw_cands = data.get("candidates") or []
-        if not isinstance(raw_cands, list):
-            raw_cands = []
-        candidates = [c for c in raw_cands if isinstance(c, dict) and str(c.get("content") or "").strip()]
-        if not candidates:
-            return {"applied": prof_applied, "interesting_memories": 0}
-
-        # 逐条混合检索（FTS5 + Embedding RRF，不污染访问计数）
         matched_pairs: list[tuple[dict[str, Any], list[MemoryItem]]] = []
-        any_existing_hit = False
-        for cand in candidates[:12]:
+        selected: dict[int, MemoryItem] = {}
+        for cand in usable_candidates:
             q = f"{str(cand.get('content') or '').strip()} {str(cand.get('keywords') or '').strip()}".strip()
             recall_res = await self.recall_detailed(q, top_k=3, touch=False)
             hits = [h.item for h in recall_res.hits]
-            if hits:
-                any_existing_hit = True
+            selected.update((m.id, m) for m in hits)
             matched_pairs.append((cand, hits))
 
-        # 零碰撞快速路径：所有候选事实在记忆库里都无旧记忆碰撞 -> 直接转 ADD，省掉阶段二 LLM 调用
-        if not two_stage or not any_existing_hit:
-            direct_ops = [{"action": "ADD", **cand} for cand, _ in matched_pairs]
-            res = await self._apply_consolidation_data({"operations": direct_ops})
-            return {
-                "applied": res["applied"] + prof_applied,
-                "interesting_memories": res["interesting_memories"],
-            }
+        if not selected:
+            return await self._apply_consolidation_data(dict(data, candidates=candidates), generation, {}, profile_ids)
 
         # 存在旧记忆碰撞：执行阶段二精确比对（ADD / UPDATE / INVALIDATE / SKIP）
         stage2_blocks: list[str] = []
@@ -1513,13 +1627,10 @@ class LongTermMemoryState:
             },
         )
         data2 = _extract_json(resp2.content)
-        if not isinstance(data2, dict):
-            return {"applied": prof_applied, "interesting_memories": 0}
-        res2 = await self._apply_consolidation_data(data2)
-        return {
-            "applied": res2["applied"] + prof_applied,
-            "interesting_memories": res2["interesting_memories"],
-        }
+        if resp2.finish_reason != "stop" or data2 is None or "operations" not in data2:
+            raise ValueError("invalid dedup response")
+        data2["profile_updates"] = data.get("profile_updates", [])
+        return await self._apply_consolidation_data(data2, generation, selected, profile_ids)
 
     def _merge_spans(self, spans: list[ObservedSpan]) -> list[ObservedSpan]:
         by_chat: dict[str, list[ObservedSpan]] = {}
@@ -1550,132 +1661,194 @@ class LongTermMemoryState:
             merged.append(cur)
         return merged
 
-    async def _apply_consolidation_ops(self, raw_text: str) -> dict[str, int]:
-        data = _extract_json(raw_text)
-        if not isinstance(data, dict):
-            return {"applied": 0, "interesting_memories": 0}
-        return await self._apply_consolidation_data(data)
+    async def _apply_consolidation_data(
+        self, data: dict[str, Any], generation: int, targets: dict[int, MemoryItem],
+        profile_ids: set[str] | None,
+    ) -> dict[str, int]:
+        prepared = await self._prepare_consolidation(data, targets=targets, profile_ids=profile_ids, strict=False)
+        with self._db.atomic(immediate=True):
+            if self._db.memory_work_generation() != generation:
+                return {"applied": 0, "interesting_memories": 0}
+            return self._commit_consolidation(prepared)
 
-    def _apply_profile_updates(self, prof_updates: Any) -> int:
-        prof_applied = 0
-        if self._people is not None and isinstance(prof_updates, list):
-            for pu in prof_updates:
-                if not isinstance(pu, dict):
-                    continue
-                try:
-                    uid = str(pu.get("user_id") or "").strip()
-                    if not uid:
-                        continue
-                    updated = self._people.update_impression(
-                        uid,
-                        impression=str(pu["impression"]).strip() if pu.get("impression") else None,
-                        familiarity=str(pu["familiarity"]).strip() if pu.get("familiarity") else None,
-                        affinity_delta=(
-                            float(pu["affinity_delta"])
-                            if pu.get("affinity_delta") is not None
-                            else None
-                        ),
-                        fallback_nickname=str(pu.get("nickname") or uid),
-                    )
-                    if updated is not None:
-                        prof_applied += 1
-                    last_inter = str(pu.get("last_interaction") or "").strip()
-                    if last_inter:
-                        self._db.update_user_last_interaction(uid, last_inter)
-                except Exception as exc:
-                    logger.warning("跳过格式异常的人物档案更新 %r: %s", pu, exc)
-        if prof_applied:
-            logger.info("后台巩固顺带更新了 %d 位群成员印象档案", prof_applied)
-        return prof_applied
+    async def _prepare_consolidation(
+        self, data: dict[str, Any], *, targets: dict[int, MemoryItem], profile_ids: set[str] | None,
+        strict: bool = True,
+    ) -> _PreparedConsolidation:
+        def text(row: dict[str, Any], key: str) -> str | None:
+            value = row.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            return value.strip() if value is not None else None
 
-    async def _apply_consolidation_data(self, data: dict[str, Any]) -> dict[str, int]:
-        ops = data.get("operations") or []
+        def number(row: dict[str, Any], key: str, default: float | None = None) -> float | None:
+            value = row.get(key)
+            if value is None:
+                return default
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{key} must be a finite number")
+            return float(value)
+
+        invalid = False
+
+        def reject(exc: ValueError | OverflowError) -> None:
+            nonlocal invalid
+            if strict:
+                raise exc
+            invalid = True
+            logger.warning("跳过格式异常的实时记忆巩固输出: %s", exc)
+
+        ops = data.get("operations")
+        if "operations" not in data:
+            candidates = data.get("candidates", [])
+            if isinstance(candidates, list):
+                ops = [{**row, "action": "ADD"} if isinstance(row, dict) else row for row in candidates]
+            if "candidates" not in data and (strict or "profile_updates" not in data):
+                raise ValueError("operations must be a list")
         if not isinstance(ops, list):
+            reject(ValueError("operations must be a list"))
             ops = []
-        applied = 0
-        interesting = 0
-        for op in ops:
+        profiles = data.get("profile_updates", [])
+        if not isinstance(profiles, list):
+            reject(ValueError("profile_updates must be a list"))
+            profiles = []
+
+        prepared = _PreparedConsolidation()
+        embed_texts: list[str] = []
+        embed_operations: list[dict[str, Any]] = []
+        staged_text: dict[int, tuple[str, str]] = {}
+        accepted_skip = False
+
+        def prepare_operation(op: Any) -> None:
+            nonlocal accepted_skip
             if not isinstance(op, dict):
-                continue
+                raise ValueError("operation must be an object")
+            action = (text(op, "action") or "").upper()
+            if action == "SKIP":
+                accepted_skip = True
+                return
+            target_id = None
+            if action in ("UPDATE", "INVALIDATE"):
+                target_id = op.get("target_id")
+                if target_id is None:
+                    target_id = op.get("id")
+                if type(target_id) is not int or target_id not in targets:
+                    raise ValueError("operation targets a memory not supplied for review")
+                if action == "INVALIDATE":
+                    prepared.operations.append((target_id, {"status": "invalidated"}))
+                    return
+            elif action != "ADD":
+                raise ValueError(f"unknown memory operation: {action}")
+            content = text(op, "content")
+            if content == "" or (action == "ADD" and content is None):
+                raise ValueError("memory content must not be empty")
+            keywords = text(op, "keywords")
+            raw_people = op.get("people")
+            if raw_people is None:
+                raw_people = op.get("person_ids")
+            if raw_people is not None and not (
+                isinstance(raw_people, str)
+                or isinstance(raw_people, list) and all(isinstance(uid, str) for uid in raw_people)
+            ):
+                raise ValueError("people must contain names or IDs")
+            pids = (
+                self._people.resolve_person_names_to_ids(raw_people)
+                if self._people is not None
+                else [uid.strip() for uid in raw_people if uid.strip()] if isinstance(raw_people, list) else []
+            )
+            if target_id is None:
+                scope_type = text(op, "scope_type") or "self"
+                scope_id = text(op, "scope_id") or ("global" if scope_type == "self" else "")
+                if scope_type not in ("user", "group", "self") or not scope_id:
+                    raise ValueError("invalid memory scope")
+                fields = {
+                    "content": content, "keywords": keywords or "", "scope_type": scope_type,
+                    "scope_id": scope_id, "category": text(op, "category") or "fact",
+                    "importance": number(op, "importance", 0.55), "confidence": number(op, "confidence", 0.75),
+                    "ttl_days": number(op, "ttl_days"), "person_ids": pids,
+                }
+                embedding_text = f"{content} {keywords or ''}".strip()
+            else:
+                fields = {
+                    "content": content, "keywords": keywords,
+                    "importance": number(op, "importance"), "confidence": number(op, "confidence"),
+                    "person_ids": pids or None,
+                }
+                embedding_text = ""
+                if content is not None or keywords is not None:
+                    item = targets[target_id]
+                    prev_content, prev_keywords = staged_text.get(target_id, (item.content, item.keywords))
+                    final_content = content if content is not None else prev_content
+                    final_keywords = keywords if keywords is not None else prev_keywords
+                    staged_text[target_id] = final_content, final_keywords
+                    embedding_text = f"{final_content} {final_keywords}".strip()
+            prepared.operations.append((target_id, fields))
+            if embedding_text:
+                embed_texts.append(embedding_text)
+                embed_operations.append(fields)
+
+        def prepare_profile(row: Any) -> None:
+            if not isinstance(row, dict):
+                raise ValueError("profile update must be an object")
+            uid = text(row, "user_id")
+            if not uid or (profile_ids is not None and uid not in profile_ids):
+                raise ValueError("profile update targets a person not supplied for review")
+            fields = {
+                "impression": text(row, "impression"), "familiarity": text(row, "familiarity"),
+                "affinity_delta": number(row, "affinity_delta"), "fallback_nickname": text(row, "nickname") or uid,
+            }
+            prepared.profiles.append((uid, fields, text(row, "last_interaction") or ""))
+
+        for op in ops:
             try:
-                action = str(op.get("action") or "").upper()
-                if action == "SKIP":
-                    continue
-                if action == "ADD":
-                    content = str(op.get("content") or "").strip()
-                    if not content:
-                        continue
-                    cat = str(op.get("category") or "fact")
-                    imp = float(op.get("importance") or 0.55)
-                    raw_people = op.get("people") if op.get("people") is not None else op.get("person_ids")
-                    pids = (
-                        self._people.resolve_person_names_to_ids(raw_people)
-                        if self._people is not None and raw_people
-                        else (
-                            [str(x).strip() for x in raw_people if str(x).strip()]
-                            if isinstance(raw_people, list)
-                            else []
-                        )
-                    )
-                    await self.anote_impression(
-                        content=content,
-                        scope_type=str(op.get("scope_type") or "self"),
-                        scope_id=str(op.get("scope_id") or "global"),
-                        category=cat,
-                        keywords=str(op.get("keywords") or ""),
-                        importance=imp,
-                        confidence=float(op.get("confidence") or 0.75),
-                        ttl_days=float(op["ttl_days"]) if op.get("ttl_days") else None,
-                        person_ids=pids,
-                    )
-                    applied += 1
-                    if imp >= 0.7 or cat in ("meme", "preference", "relation"):
-                        interesting += 1
-                elif action == "UPDATE" and (op.get("target_id") is not None or op.get("id") is not None):
-                    target_id = int(op["target_id"] if op.get("target_id") is not None else op["id"])
-                    new_content = str(op.get("content") or "").strip() or None
-                    new_keywords = str(op.get("keywords") or "") or None
-                    new_vec = None
-                    if new_content or new_keywords:
-                        new_vec = await self._safe_embed_one(
-                            f"{new_content or ''} {new_keywords or ''}".strip()
-                        )
-                    raw_people = op.get("people") if op.get("people") is not None else op.get("person_ids")
-                    merged_pids: list[str] | None = None
-                    if raw_people:
-                        new_pids = (
-                            self._people.resolve_person_names_to_ids(raw_people)
-                            if self._people is not None
-                            else ([str(x).strip() for x in raw_people if str(x).strip()] if isinstance(raw_people, list) else [])
-                        )
-                        existing_mem = self._db.get_memory(target_id)
-                        prev_pids = existing_mem.person_ids if existing_mem else []
-                        merged_pids = list(dict.fromkeys([*prev_pids, *new_pids]))
-                    self._db.update_memory(
-                        target_id,
-                        content=new_content,
-                        keywords=new_keywords,
-                        importance=float(op["importance"]) if op.get("importance") is not None else None,
-                        confidence=float(op["confidence"]) if op.get("confidence") is not None else None,
-                        embedding=new_vec,
-                        person_ids=merged_pids,
-                    )
-                    applied += 1
-                elif action == "INVALIDATE" and (op.get("target_id") is not None or op.get("id") is not None):
-                    inv_id = int(op["target_id"] if op.get("target_id") is not None else op["id"])
-                    self._db.update_memory(inv_id, status="invalidated")
-                    applied += 1
-            except Exception as exc:
-                logger.warning("跳过格式异常的后台记忆操作 %r: %s", op, exc)
+                prepare_operation(op)
+            except (ValueError, OverflowError) as exc:
+                reject(exc)
+        for row in profiles:
+            try:
+                prepare_profile(row)
+            except (ValueError, OverflowError) as exc:
+                reject(exc)
+        if invalid and not (prepared.operations or prepared.profiles or accepted_skip):
+            raise ValueError("no valid operations or profile updates")
 
-        if applied:
-            logger.info("后台记忆巩固完成，已应用 %d 条记忆更新", applied)
+        if embed_texts:
+            vectors = await self._llm.embed(embed_texts)
+            if vectors is not None and (
+                len(vectors) != len(embed_texts)
+                or any(not v or len(v) != len(vectors[0]) or not all(math.isfinite(x) for x in v) for v in vectors)
+            ):
+                raise ValueError("incomplete or invalid memory embeddings")
+            for idx, fields in enumerate(embed_operations):
+                # An optional missed embedding must not leave a vector for the old text.
+                fields["embedding"] = vectors[idx] if vectors is not None else []
+        return prepared
 
-        prof_applied = self._apply_profile_updates(data.get("profile_updates"))
+    def _commit_consolidation(self, prepared: _PreparedConsolidation) -> dict[str, int]:
+        applied = interesting = profiles_updated = 0
+        for target_id, fields in prepared.operations:
+            if target_id is None:
+                self.note_impression(**fields)
+                if fields["importance"] >= 0.7 or fields["category"] in ("meme", "preference", "relation"):
+                    interesting += 1
+            else:
+                current = self._db.get_memory(target_id)
+                if current is None:
+                    raise ValueError("reviewed memory disappeared before consolidation committed")
+                if pids := fields.get("person_ids"):
+                    fields["person_ids"] = list(dict.fromkeys([*current.person_ids, *pids]))
+                self._db.update_memory(target_id, **fields)
+            applied += 1
+        if self._people is not None:
+            for uid, fields, last_interaction in prepared.profiles:
+                if self._people.update_impression(uid, exact_id=True, **fields) is not None:
+                    profiles_updated += 1
+                if last_interaction:
+                    self._db.update_user_last_interaction(uid, last_interaction)
         return {
-            "applied": applied + prof_applied,
+            "applied": applied + profiles_updated,
             "interesting_memories": interesting,
-            "profiles_updated": prof_applied,
+            "profiles_updated": profiles_updated,
         }
 
     def run_decay_maintenance(self) -> int:

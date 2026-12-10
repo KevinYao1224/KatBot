@@ -11,11 +11,11 @@ from unittest.mock import patch
 import httpx
 
 from katbot.config import KatBotConfig
-from katbot.state.cli import export_state_bundle_dict, import_state_bundle_dict
+from katbot.state.cli import clear_memory_data, export_state_bundle_dict, import_state_bundle_dict
 from katbot.state.energy import local_day_key, local_month_bounds
 from katbot.state.psyche import PsycheStateManager
 from katbot.store.db import KatBotDB
-from katbot.store.models import HandoffState, MemoryItem
+from katbot.store.models import HandoffState, MemoryItem, Message
 from katbot.webui.server import WebUIServer
 
 
@@ -90,6 +90,55 @@ class StateRestoreTests(unittest.IsolatedAsyncioTestCase):
         await import_state_bundle_dict(self.cfg, {"memories": [{"content": "legacy"}]}, db=self.db)
         self.assertEqual({row.content for row in self.db.list_active_memories()}, {"keep me", "legacy"})
 
+    async def test_original_v3_psyche_shape_merges_and_replaces(self) -> None:
+        # Pre-v1.16.0 v3 manifests did not contain planner or cost calibration state.
+        bundle = {
+            "format_version": 3, "bundle_type": "katbot_state_bundle",
+            "scope": {
+                "include_inactive": True, "include_usage": False,
+                "counts": {
+                    "memories": 0, "plans": 0, "user_profiles": 0,
+                    "roi_stats": 0, "token_feeds": 0, "chat_interactions": 0,
+                },
+            },
+            "memories": [], "plans": [], "user_profiles": [], "roi_stats": [],
+            "token_feeds": [], "chat_interactions": [], "handoff": None, "last_wake": None,
+            "psyche": {
+                "mood": {"score": 78, "updated_at": time.time()},
+                "social_battery": None, "energy_calibration": None, "energy_reservoirs": None,
+                "energy_adaptive": None, "energy_recharging": None, "chatter_brake": None,
+                "proactive_state": None,
+            },
+        }
+        self.db.set_state("cost_variants", {"updated_at": 1})
+        self.db.set_state("rhythm_planner", {"planned_at": 1})
+        await import_state_bundle_dict(self.cfg, bundle, db=self.db)
+        self.assertEqual(self.db.get_state("mood")["score"], 78)
+        self.assertEqual(self.db.get_state("cost_variants"), {"updated_at": 1})
+        self.assertEqual(self.db.get_state("rhythm_planner"), {"planned_at": 1})
+
+        self.db.add_memory(MemoryItem(content="local memory"))
+        await import_state_bundle_dict(self.cfg, bundle, db=self.db, replace=True, include_psyche=False)
+        self.assertFalse(self.db.list_active_memories())
+        self.assertEqual(self.db.get_state("cost_variants"), {"updated_at": 1})
+
+        await import_state_bundle_dict(self.cfg, bundle, db=self.db, replace=True)
+        self.assertEqual(self.db.get_state("mood")["score"], 78)
+        self.assertIsNone(self.db.get_state("cost_variants"))
+        self.assertIsNone(self.db.get_state("rhythm_planner"))
+
+    def test_memory_clear_discards_pending_replay_but_keeps_raw_chat(self) -> None:
+        msg = self.db.append_message(Message("group:1", "group", "123", "Alice", "raw chat"))
+        self.db.add_memory(MemoryItem(content="memory to clear"))
+        self.db.set_state(KatBotDB.SLEEP_QUEUE_KEY, {
+            "spans": [{"chat_id": "group:1", "start_seq": msg.seq, "end_seq": msg.seq}],
+            "memos": ["do not replay"],
+        })
+        clear_memory_data(self.cfg, scope="memory_all")
+        self.assertFalse(self.db.list_active_memories())
+        self.assertIsNone(self.db.get_state(KatBotDB.SLEEP_QUEUE_KEY))
+        self.assertEqual(self.db.get_messages_range("group:1", msg.seq, msg.seq)[0].content, "raw chat")
+
     async def test_scoped_restore_preserves_omitted_history_and_initializes_live_state(self) -> None:
         source = self._open_db(self.cfg.data_dir / "source.db")
         now = time.time()
@@ -106,6 +155,9 @@ class StateRestoreTests(unittest.IsolatedAsyncioTestCase):
         self._record_usage(self.db, now - 45 * 86400, "retained ledger")
         self.db.upsert_chat("group:1", "group", "current group", now)
         self.db.set_state("homeostasis", {"sent_ts": [now]})
+        pending = {"memos": ["destination-local memo"]}
+        self.db.set_state(KatBotDB.SLEEP_QUEUE_KEY, pending)
+        generation = self.db.memory_work_generation()
         live = PsycheStateManager(self.db, self.cfg.rhythm, self.cfg.energy, self.cfg.session, full_cfg=self.cfg)
         self.assertEqual(live.evaluate(now).energy.msgs_15m, 1)
         app_state = SimpleNamespace(psyche=live)
@@ -116,8 +168,12 @@ class StateRestoreTests(unittest.IsolatedAsyncioTestCase):
             await import_state_bundle_dict(self.cfg, invalid, replace=True, db=self.db, app_state=app_state)
         self.assertEqual([row.content for row in self.db.list_active_memories()], ["remove"])
         self.assertEqual(live.evaluate(now).energy.msgs_15m, 1)
+        self.assertEqual(self.db.get_state(KatBotDB.SLEEP_QUEUE_KEY), pending)
+        self.assertEqual(self.db.memory_work_generation(), generation)
 
         await import_state_bundle_dict(self.cfg, bundle, replace=True, db=self.db, app_state=app_state)
+        self.assertIsNone(self.db.get_state(KatBotDB.SLEEP_QUEUE_KEY))
+        self.assertNotEqual(self.db.memory_work_generation(), generation)
         self.assertEqual([row.content for row, _ in self.db.list_memories_with_embeddings(status="all")], ["archive"])
         self.assertEqual([row.content for row in self.db.list_all_plans()], ["keep completed"])
         self.assertEqual(self.db.load_handoff().last_focus_chat_id, "group:1")

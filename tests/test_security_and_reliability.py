@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -68,14 +68,7 @@ def _make_cfg(tmp_dir: Path, *, prompts_dir: Path | None = None) -> KatBotConfig
 
 class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self._tmp_root = Path(__file__).resolve().parent / "_tmp_audit_fixes"
-        if self._tmp_root.exists():
-            shutil.rmtree(self._tmp_root, ignore_errors=True)
-        self._tmp_root.mkdir(parents=True, exist_ok=True)
-
-    def tearDown(self) -> None:
-        if self._tmp_root.exists():
-            shutil.rmtree(self._tmp_root, ignore_errors=True)
+        self._tmp_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     # ------------------------------------------------------------------
     # P0-1: WebUI CSRF Guard & RFC 5987 Content-Disposition
@@ -284,6 +277,7 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                         "post_type": "message",
                         "message_type": "group",
                         "group_id": None,
+                        "self_id": cfg.bot.self_id,
                         "user_id": 111,
                         "message": "bad group",
                     }
@@ -793,16 +787,16 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             )
 
             await app.trigger_manual_wake()
-            tool_outputs = [
-                m["content"]
+            tool_outputs = {
+                m["tool_call_id"]: m["content"]
                 for c in llm.call_history
                 if c["role"] == "main"
                 for m in c["messages"]
                 if m["role"] == "tool"
-            ]
-            self.assertIn("秘密暗号123", tool_outputs[0])
+            }
+            self.assertIn("秘密暗号123", tool_outputs["g1"])
             # And in busy group (520 msgs, latest 5 shown, 515 skipped), earlier_unread_cnt capped at newest 500
-            self.assertIn("约 500 条更早的未读消息", tool_outputs[1])
+            self.assertIn("约 500 条更早的未读消息", tool_outputs["o1"])
         finally:
             await app.stop()
 

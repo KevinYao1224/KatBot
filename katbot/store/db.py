@@ -263,31 +263,32 @@ class KatBotDB:
             self._conn.commit()
 
     @contextmanager
-    def atomic(self) -> Iterator[None]:
-        """将多次写操作包装在单一原子事务中；内层 helper 延迟提交，异常时自动完整回滚。"""
+    def atomic(self, *, immediate: bool = False) -> Iterator[None]:
+        """包裹原子事务；读后写的调用者可提前取得 SQLite 写锁。"""
+        if immediate and self._tx_depth == 0:
+            self._conn.execute("BEGIN IMMEDIATE")
         sp_name = f"katbot_sp_{self._tx_depth}"
         self._conn.execute(f"SAVEPOINT {sp_name}")
         self._tx_depth += 1
         try:
             yield
+            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            if self._tx_depth == 1:
+                self._conn.commit()
         except BaseException:
-            self._tx_depth -= 1
             try:
                 self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                 self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
             except sqlite3.Error:
                 pass
-            if self._tx_depth == 0:
+            if self._tx_depth == 1:
                 try:
                     self._conn.rollback()
                 except sqlite3.Error:
                     pass
             raise
-        else:
+        finally:
             self._tx_depth -= 1
-            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-            if self._tx_depth == 0:
-                self._conn.commit()
 
     def _ensure_migrations(self) -> None:
         """轻量向前迁移：为旧版数据库自动补齐新增列（如 memories.embedding、chats.status）。"""
@@ -1508,23 +1509,13 @@ class KatBotDB:
         clear_midterm_person_tags: bool = True,
     ) -> dict[str, int]:
         """一键彻底清理所有与人物相关的长期记忆、标签与可选人物档案（保留纯群梗/自身记忆）。"""
-        with self.atomic():
-            target_rows = self._conn.execute(
-                """
-                SELECT DISTINCT id FROM memories
-                WHERE scope_type = 'user'
-                   OR id IN (SELECT memory_id FROM memory_person_tags)
-                """
-            ).fetchall()
-            target_ids = [int(r["id"]) for r in target_rows]
-            tags_cnt = int(
-                self._conn.execute("SELECT COUNT(*) AS cnt FROM memory_person_tags").fetchone()["cnt"]
-            )
-            self._conn.execute("DELETE FROM memory_person_tags")
-            if target_ids:
-                placeholders = ",".join("?" for _ in target_ids)
-                self._conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", target_ids)
-                self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+        with self.atomic(immediate=True):
+            self.reset_memory_work(clear_sleep_queue=True)
+            memories_deleted = self._conn.execute(
+                """DELETE FROM memories WHERE scope_type = 'user'
+                   OR id IN (SELECT memory_id FROM memory_person_tags)"""
+            ).rowcount
+            tags_cnt = self._conn.execute("DELETE FROM memory_person_tags").rowcount
 
             profiles_deleted = 0
             if include_profiles:
@@ -1541,7 +1532,7 @@ class KatBotDB:
                 plans_updated = int(cur.rowcount or 0)
 
         return {
-            "memories_deleted": len(target_ids),
+            "memories_deleted": memories_deleted,
             "tags_deleted": tags_cnt,
             "profiles_deleted": profiles_deleted,
             "plans_untagged": plans_updated,
@@ -1556,40 +1547,24 @@ class KatBotDB:
         clear_sleep_queue: bool = True,
     ) -> dict[str, int]:
         """一键原子清理全部 RAG 长期记忆（含 user/group/self 全部状态与 FTS5 索引）、人物印象档案及待整理睡眠队列。"""
-        with self.atomic():
+        with self.atomic(immediate=True):
+            sleep_queue_cleared = self.reset_memory_work(clear_sleep_queue=clear_sleep_queue)
             memories_deleted = 0
             tags_deleted = 0
             if include_memories:
-                tags_deleted = int(
-                    self._conn.execute("SELECT COUNT(*) AS cnt FROM memory_person_tags").fetchone()["cnt"]
-                )
-                memories_deleted = int(
-                    self._conn.execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()["cnt"]
-                )
-                self._conn.execute("DELETE FROM memory_person_tags")
-                self._conn.execute("DELETE FROM memories")
-                self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+                tags_deleted = self._conn.execute("DELETE FROM memory_person_tags").rowcount
+                memories_deleted = self._conn.execute("DELETE FROM memories").rowcount
 
             profiles_deleted = 0
             if include_profiles:
-                profiles_deleted = int(
-                    self._conn.execute("SELECT COUNT(*) AS cnt FROM user_profiles").fetchone()["cnt"]
-                )
-                self._conn.execute("DELETE FROM user_profiles")
+                profiles_deleted = self._conn.execute("DELETE FROM user_profiles").rowcount
 
             plans_untagged = 0
-            if clear_midterm_person_tags and (include_memories or include_profiles):
+            if clear_midterm_person_tags and include_profiles:
                 cur = self._conn.execute(
                     "UPDATE plans SET person_ids_json = '[]' WHERE person_ids_json != '[]'"
                 )
                 plans_untagged = int(cur.rowcount or 0)
-
-            sleep_queue_cleared = 0
-            if clear_sleep_queue:
-                cur = self._conn.execute(
-                    "DELETE FROM runtime_state WHERE key = 'sleep_consolidation_queue'"
-                )
-                sleep_queue_cleared = int(cur.rowcount or 0)
 
         return {
             "memories_deleted": memories_deleted,
@@ -2059,6 +2034,21 @@ class KatBotDB:
     # ------------------------------------------------------------------
     # 运行时状态（Handoff 交接、节律状态持久化）
     # ------------------------------------------------------------------
+
+    SLEEP_QUEUE_KEY = "sleep_consolidation_queue"
+    _MEMORY_WORK_GENERATION_KEY = "memory_work_generation"
+
+    def memory_work_generation(self) -> int:
+        raw = self.get_state(self._MEMORY_WORK_GENERATION_KEY)
+        return int(raw["generation"]) if raw else 0
+
+    def reset_memory_work(self, *, clear_sleep_queue: bool) -> int:
+        """使其他进程已捕获的巩固结果失效，可同时丢弃本地观察队列。"""
+        with self.atomic(immediate=True):
+            self.set_state(self._MEMORY_WORK_GENERATION_KEY, {"generation": self.memory_work_generation() + 1})
+            if not clear_sleep_queue:
+                return 0
+            return self._conn.execute("DELETE FROM runtime_state WHERE key = ?", (self.SLEEP_QUEUE_KEY,)).rowcount
 
     def get_state(self, key: str) -> dict[str, Any] | None:
         row = self._conn.execute(
@@ -2837,6 +2827,13 @@ class KatBotDB:
             row = self._conn.execute(sql + " AND ts < ?", (since_ts, until_ts)).fetchone()
         return float(row["total"]) if row else 0.0
 
+    def sum_session_effective_tokens(self, session_id: str, *, role: str) -> float:
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(effective_tokens), 0.0) FROM token_usage WHERE session_id = ? AND role = ?",
+            (session_id, role),
+        ).fetchone()
+        return float(row[0])
+
     def get_last_token_usage_ts(self) -> float | None:
         """返回最近一次真实 Token 消耗记录的时间戳（用于四池 ODE 冷启动精准锚定回充起点）。"""
         row = self._conn.execute("SELECT MAX(ts) AS max_ts FROM token_usage").fetchone()
@@ -3036,12 +3033,18 @@ class KatBotDB:
         ).fetchone()
         return int(row["total"]) if row else 0
 
-    def sum_token_feeds_since(self, since_ts: float) -> int:
-        """汇总指定时间戳以来投喂的等效 Token 总量（供 5h 弹性窗口核算）。"""
-        row = self._conn.execute(
-            "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE created_at >= ?",
-            (since_ts,),
-        ).fetchone()
+    def sum_token_feeds_since(self, since_ts: float, *, until_ts: float | None = None) -> int:
+        """汇总指定区间内投喂的等效 Token 总量（截止时间不包含在内）。"""
+        if until_ts is None:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE created_at >= ?",
+                (since_ts,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE created_at >= ? AND created_at < ?",
+                (since_ts, until_ts),
+            ).fetchone()
         return int(row["total"]) if row else 0
 
     def list_unconsumed_feeds(self, limit: int = 20) -> list[dict[str, Any]]:

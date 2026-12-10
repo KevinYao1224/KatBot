@@ -233,16 +233,22 @@ class PeopleStateManager:
         return out
 
     def resolve_ids_to_canonical_names(self, user_ids: list[str]) -> list[str]:
-        """将 user_id 列表实时映射为当前全局唯一称呼列表（改名后即时同步）。"""
+        """只读映射当前称呼；无档案时显示 ID，不因展示创建档案。"""
         out: list[str] = []
         for uid in user_ids or []:
             u = str(uid or "").strip()
             if not u:
                 continue
-            name = self.get_canonical_name(u, u)
+            name = self._display_name(u)
             if name and name not in out:
                 out.append(name)
         return out
+
+    def _display_name(self, user_id: str, fallback: str = "") -> str:
+        prof = self._db.get_user_profile(user_id)
+        if prof is not None:
+            fallback = prof.canonical_name or prof.last_nickname or fallback
+        return fallback or user_id
 
     def get_canonical_name(self, user_id: str, fallback_name: str = "") -> str:
         """获取某 QQ 号的全局唯一固定称呼；若尚未建档则立即按硬编码规则分配并落盘。"""
@@ -263,13 +269,14 @@ class PeopleStateManager:
         current_name: str = "",
         *,
         show_current_alias: bool = True,
+        create_profile: bool = True,
     ) -> str:
         """格式化消息发送者展示名：始终以全局唯一固定称呼为主标识，若近期改名则附注现名。"""
         uid = str(user_id or "")
         cur = (current_name or "").strip()
         if not uid or uid == "system":
             return cur or "系统动态"
-        canonical = self.get_canonical_name(uid, cur)
+        canonical = self.get_canonical_name(uid, cur) if create_profile else self._display_name(uid, cur)
         if self._bot_cfg.is_admin(uid):
             labeled = self._bot_cfg.format_sender_label(uid, canonical)
             if (
@@ -499,12 +506,13 @@ class PeopleStateManager:
         familiarity: str | None = None,
         affinity_delta: float | None = None,
         fallback_nickname: str = "",
+        exact_id: bool = False,
     ) -> UserProfile | None:
         """更新某位群成员的个人印象、熟络度或好感修正值（单次调幅限幅防情绪剧烈抖动）。"""
         ref = str(name_or_id or "").strip()
         if not ref:
             return None
-        prof = self._db.find_user_profile(ref)
+        prof = self._db.get_user_profile(ref) if exact_id else self._db.find_user_profile(ref)
         if prof is None:
             if ref.isdigit():
                 prof = self._get_or_create(ref, fallback_nickname or ref, allocate_name=True)

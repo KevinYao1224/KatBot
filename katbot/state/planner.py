@@ -242,6 +242,17 @@ def resolve_awake_day_window(
     return anchor.strftime("%Y-%m-%d"), anchor, w_start.timestamp(), w_end.timestamp(), awake_h
 
 
+def sleep_consolidation_calendar_status(
+    now: float, *, last_run_at: float, last_run_day: str, min_interval_hours: float
+) -> str:
+    """Return the nightly worker's local-day and elapsed-time eligibility."""
+    if datetime.datetime.fromtimestamp(now).date().isoformat() == last_run_day:
+        return "already_ran_today"
+    if last_run_at > 0 and now - last_run_at < max(1.0, min_interval_hours) * 3600.0:
+        return "cooldown"
+    return "due"
+
+
 def resolve_weekday_weights(energy_cfg: EnergyConfig | None) -> list[float]:
     """返回周一(0)至周日(6)的 7 天日预算权重列表。"""
     if energy_cfg is not None:
@@ -775,7 +786,7 @@ class VariantCostEstimator:
             eff_cache_ratio = max(0.0, min(0.95, cache_ratio))
 
         step1_in = float(static_tok) + wake_dyn_tok
-        # Step 2+ 得益于 4 消息滚动 Compact，增量仅 ~650 tok，前缀大量命中缓存
+        # 后续步骤带上有界的对话历史；稳定前缀仍可命中缓存。
         steps = max(1.0, float(avg_steps))
         extra_steps = max(0.0, steps - 1.0)
         loop_in = step1_in + 680.0
@@ -927,16 +938,19 @@ class VariantCostEstimator:
             st["model"] = self._cfg.llm.route("main").model
         self._db.set_state(self._STATE_KEY, st)
 
-    def record_rest_tick_check(self, *, woke_llm: bool, sent_reply: bool = False) -> None:
-        """记录休息期心跳是否命中足够未读触发唤醒，以及唤醒后是否开口回复。"""
+    def record_rest_tick_check(
+        self, *, woke_llm: bool | None = None, sent_reply: bool | None = None
+    ) -> None:
+        """分别记录巡检是否唤醒及已唤醒巡检的实际回复结果。"""
         if self._db is None:
             return
         st = self._load_state()
-        st["rest_wake_prob"] = round(
-            max(0.12, min(0.92, st["rest_wake_prob"] * 0.92 + (1.0 if woke_llm else 0.0) * 0.08)),
-            3,
-        )
-        if woke_llm:
+        if woke_llm is not None:
+            st["rest_wake_prob"] = round(
+                max(0.12, min(0.92, st["rest_wake_prob"] * 0.92 + float(woke_llm) * 0.08)),
+                3,
+            )
+        if sent_reply is not None:
             st["rest_reply_prob"] = round(
                 max(0.05, min(0.85, st["rest_reply_prob"] * 0.90 + (1.0 if sent_reply else 0.0) * 0.10)),
                 3,
@@ -1363,24 +1377,17 @@ class RhythmPlanner:
     def _load_runtime_state(self, now: float) -> dict[str, Any]:
         awake_key, _, _, _, _ = resolve_awake_day_window(now, self._cfg.rhythm)
         raw = self._db.get_state(self._STATE_KEY)
-        if not isinstance(raw, dict) or raw.get("awake_day_key") != awake_key:
-            st = {
-                "awake_day_key": awake_key,
-                "completed_bouts": 0,
-                "last_bout_ended_at": 0.0,
-                "next_active_window_at": 0.0,
-                "bout_seq": int(raw.get("bout_seq", 0)) if isinstance(raw, dict) else 0,
-                "bout": {},
-                "updated_at": now,
-            }
-            return st
+        if not isinstance(raw, dict):
+            raw = {}
+        same_day = raw.get("awake_day_key") == awake_key
         return {
             "awake_day_key": awake_key,
-            "completed_bouts": max(0, int(raw.get("completed_bouts", 0))),
+            "completed_bouts": max(0, int(raw.get("completed_bouts", 0))) if same_day else 0,
             "last_bout_ended_at": float(raw.get("last_bout_ended_at", 0.0)),
-            "next_active_window_at": float(raw.get("next_active_window_at", 0.0)),
+            "last_bout_started_at": float(raw.get("last_bout_started_at", 0.0)),
+            "next_active_window_at": float(raw.get("next_active_window_at", 0.0)) if same_day else 0.0,
             "bout_seq": max(0, int(raw.get("bout_seq", 0))),
-            "bout": raw.get("bout") if isinstance(raw.get("bout"), dict) else {},
+            "bout": raw["bout"] if isinstance(raw.get("bout"), dict) else {},
             "updated_at": float(raw.get("updated_at", now)),
         }
 
@@ -1421,32 +1428,71 @@ class RhythmPlanner:
             "source": b.source,
         }
 
+    def active_bout_status(
+        self, *, active_since: float
+    ) -> tuple[ActiveBoutEnvelope | None, bool]:
+        """Read the current envelope and whether the in-memory ACTIVE period already ended."""
+        raw = self._db.get_state(self._STATE_KEY)
+        if not isinstance(raw, dict):
+            return None, False
+        incumbent = raw.get("bout")
+        if isinstance(incumbent, dict) and incumbent.get("active"):
+            return self._parse_bout(incumbent), False
+        ended = 0 < active_since and (
+            float(raw.get("last_bout_started_at", 0.0)) <= active_since <= float(raw.get("last_bout_ended_at", 0.0))
+        )
+        return None, ended
+
     def _sleep_consolidation_needed(self, now: float) -> bool:
         m_cfg = self._cfg.memory
         if not m_cfg.enable_background_consolidation or m_cfg.consolidation_schedule != "sleep_nightly":
             return False
-        meta = (
-            self._db.get_state("sleep_consolidation_state")
-            or self._db.get_state("sleep_consolidation_meta")
-        )
-        if isinstance(meta, dict):
-            last_run = float(meta.get("last_run_at") or 0.0)
-            if last_run > 0 and (now - last_run) < 14.0 * 3600.0:
-                return False
-        return True
+        rcfg = self._cfg.rhythm
+        sleep_hours = (rcfg.sleep_end_hour - rcfg.sleep_start_hour) % 24
+        if sleep_hours == 0:
+            return False
 
-    def _query_ledger(self, now: float, month_offset: float = 0.0) -> tuple[float, int, float, int]:
-        from .energy import local_day_key, local_month_bounds
+        from .energy import is_sleep_hour_at
+
+        _, _, awake_start, awake_end, _ = resolve_awake_day_window(now, rcfg)
+        sleep_delta = datetime.timedelta(hours=sleep_hours)
+        if is_sleep_hour_at(now, rcfg):
+            sleep_start, sleep_end = now, awake_start
+        else:
+            sleep_start = awake_end
+            sleep_end = (datetime.datetime.fromtimestamp(awake_end) + sleep_delta).timestamp()
+
+        meta = self._db.get_state("sleep_consolidation_state") or {}
+        last_run_at = float(meta.get("last_run_at") or 0.0)
+        last_run_day = str(meta.get("last_run_day") or "")
+        interval_hours = m_cfg.sleep_consolidation_min_interval_hours
+        candidate = sleep_start
+        if last_run_at > 0:
+            candidate = max(candidate, last_run_at + max(1.0, interval_hours) * 3600.0)
+        status = sleep_consolidation_calendar_status(
+            candidate, last_run_at=last_run_at, last_run_day=last_run_day,
+            min_interval_hours=interval_hours,
+        )
+        if status == "already_ran_today":
+            local = datetime.datetime.fromtimestamp(candidate)
+            next_date = local.date() + datetime.timedelta(days=1)
+            candidate = datetime.datetime.combine(next_date, datetime.time()).timestamp()
+        return candidate < sleep_end
+
+    def _query_ledger(self, now: float) -> tuple[float, int, float, int]:
+        from .energy import local_month_bounds
 
         m_key, m_start, m_end, _ = local_month_bounds(now)
-        _, _, w_start, w_end, _ = resolve_awake_day_window(now, self._cfg.rhythm)
+        _, _, _, awake_end, _ = resolve_awake_day_window(now, self._cfg.rhythm)
         used_m = self._db.sum_effective_tokens_since(m_start, until_ts=m_end)
         fed_m = self._db.sum_month_token_feeds(m_key)
 
-        day_start_clamped = max(m_start, min(now, w_start))
-        used_d = self._db.sum_effective_tokens_since(day_start_clamped, until_ts=max(now + 1.0, w_end))
-        fed_d = self._db.sum_token_feeds_since(day_start_clamped)
-        _ = (month_offset, local_day_key)
+        # The accounting day starts at the preceding bedtime, not at wake-up.
+        start = datetime.datetime.fromtimestamp(awake_end) - datetime.timedelta(days=1)
+        day_start = max(m_start, start.timestamp())
+        day_end = min(m_end, awake_end)
+        used_d = self._db.sum_effective_tokens_since(day_start, until_ts=day_end)
+        fed_d = self._db.sum_token_feeds_since(day_start, until_ts=day_end)
         return used_m, fed_m, used_d, fed_d
 
     def evaluate(
@@ -1462,14 +1508,7 @@ class RhythmPlanner:
         st = self._load_runtime_state(ts)
         bout = self._parse_bout(st["bout"])
 
-        # 自动检查已过期的波次信封
-        if bout.active and ts >= bout.planned_end_at:
-            st = self._finalize_bout_in_state(st, bout, ts)
-            bout = ActiveBoutEnvelope()
-            recompute_window = True
-            persist_window = True
-
-        used_m, fed_m, used_d, fed_d = self._query_ledger(ts, month_offset=month_offset)
+        used_m, fed_m, used_d, fed_d = self._query_ledger(ts)
         static_tok, variants, rates = self.costs.snapshot_entries()
         w_in, w_cache, w_out, w_src = self.costs.resolve_role_weights("main")
         eff_weights = {
@@ -1499,7 +1538,9 @@ class RhythmPlanner:
             recompute_next_window=recompute_window or (st["next_active_window_at"] <= 0.0),
             effective_weights=eff_weights,
         )
-        if persist_window or st["next_active_window_at"] <= 0.0:
+        if (persist_window or st["next_active_window_at"] <= 0.0) and (
+            st["next_active_window_at"] != plan.next_active_window_at
+        ):
             st["next_active_window_at"] = plan.next_active_window_at
             st["updated_at"] = ts
             self._save_runtime_state(st)
@@ -1521,16 +1562,26 @@ class RhythmPlanner:
         bout: ActiveBoutEnvelope,
         ts: float,
     ) -> dict[str, Any]:
-        if bout.active:
-            dur_min = max(0.0, (ts - bout.started_at) / 60.0)
-            self.costs.record_active_bout_rate(duration_min=dur_min, turns_count=bout.turns_count)
-            if bout.is_meaningful(ts):
-                st["completed_bouts"] = int(st.get("completed_bouts", 0)) + 1
-            st["last_bout_ended_at"] = ts
+        dur_min = max(0.0, (ts - bout.started_at) / 60.0)
+        self.costs.record_active_bout_rate(duration_min=dur_min, turns_count=bout.turns_count)
+        bout_day, _, _, _, _ = resolve_awake_day_window(bout.started_at, self._cfg.rhythm)
+        if bout_day == st["awake_day_key"] and bout.is_meaningful(ts):
+            st["completed_bouts"] += 1
+        st["last_bout_ended_at"] = ts
+        st["last_bout_started_at"] = bout.started_at
         st["bout"] = {"active": False}
         st["next_active_window_at"] = 0.0
         st["updated_at"] = ts
         return st
+
+    @staticmethod
+    def _hard_bout_block(st: dict[str, Any], ts: float) -> str:
+        if st["completed_bouts"] >= HARD_MAX_BOUTS_PER_DAY:
+            return "no_remaining_bouts_today"
+        last_ended = st["last_bout_ended_at"]
+        if last_ended > 0 and ts - last_ended < HARD_MIN_BOUT_GAP_MIN * 60.0:
+            return "bout_gap_cooldown"
+        return ""
 
     def start_active_bout(
         self,
@@ -1540,16 +1591,22 @@ class RhythmPlanner:
         month_offset: float = 0.0,
         force: bool = False,
     ) -> ActiveBoutEnvelope | None:
-        """开启一个新的 ACTIVE 活跃波次信封（返回 None 表示预算已耗尽或不允许）。"""
+        """Open a bout; an explicit force bypasses cadence limits, never the monthly budget."""
         ts = now if now is not None else time.time()
         st = self._load_runtime_state(ts)
         cur = self._parse_bout(st["bout"])
-        if cur.active:
-            return cur
-
+        if not force and not cur.active and self._hard_bout_block(st, ts):
+            return None
         plan = self.evaluate(ts, month_offset=month_offset)
         if plan.remaining_month <= 0.0:
             return None
+        if cur.active:
+            if ts < cur.planned_end_at:
+                return cur
+            if not force:
+                return None
+            plan = self.end_active_bout(ts, month_offset=month_offset)
+            st = self._load_runtime_state(ts)
         if not force and plan.remaining_bouts_today <= 0 and plan.controllable_budget_tokens < plan.expected_bout_cost_tokens * 0.6:
             return None
 
@@ -1576,7 +1633,6 @@ class RhythmPlanner:
         st["next_active_window_at"] = 0.0
         st["updated_at"] = ts
         self._save_runtime_state(st)
-        self.evaluate(ts, month_offset=month_offset)
         return new_bout
 
     def end_active_bout(self, now: float | None = None, *, month_offset: float = 0.0) -> RhythmPlanSnapshot:
@@ -1584,8 +1640,9 @@ class RhythmPlanner:
         ts = now if now is not None else time.time()
         st = self._load_runtime_state(ts)
         cur = self._parse_bout(st["bout"])
-        st = self._finalize_bout_in_state(st, cur, ts)
-        self._save_runtime_state(st)
+        if cur.active:
+            self._finalize_bout_in_state(st, cur, min(ts, cur.planned_end_at))
+            self._save_runtime_state(st)
         return self.replan(ts, month_offset=month_offset)
 
     def record_bout_turn(
@@ -1635,10 +1692,9 @@ class RhythmPlanner:
         if plan.remaining_bouts_today <= 0:
             return False, "no_remaining_bouts_today", None
 
-        st = self._load_runtime_state(ts)
-        last_ended = float(st.get("last_bout_ended_at", 0.0))
-        if last_ended > 0 and (ts - last_ended) < HARD_MIN_BOUT_GAP_MIN * 60.0:
-            return False, "bout_gap_cooldown", None
+        blocked = self._hard_bout_block(self._load_runtime_state(ts), ts)
+        if blocked:
+            return False, blocked, None
 
         total_unread = sum(u.unread_count for u in unreads)
         top_u = unreads[0]

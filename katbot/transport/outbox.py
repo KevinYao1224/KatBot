@@ -56,6 +56,7 @@ class OutboxItem:
     session_id: str = ""
     batch_id: str = ""  # 入队批次标识，确保已开头的连发气泡不被中途腰斩
     gen: int = 0  # 入队时绑定的 per-chat 代际令牌
+    on_message_delivered: Callable[[Message], None] | None = None
 
 
 class PacedOutbox:
@@ -128,7 +129,10 @@ class PacedOutbox:
             self._cancel_events[chat_id] = ev
         return ev
 
-    def enqueue_batch(self, items: list[OutboxItem]) -> int:
+    def enqueue_batch(
+        self, items: list[OutboxItem], *,
+        on_message_delivered: Callable[[Message], None] | None = None,
+    ) -> int:
         """将一个动作包按群拆分并排入异步发射队列，返回成功入队条数。"""
         if self._stopped or not items:
             return 0
@@ -156,6 +160,7 @@ class PacedOutbox:
                     item.delay_sec = self._compute_same_chat_delay(item.text)
 
             item.gen = self._chat_gen.get(cid, 0)
+            item.on_message_delivered = on_message_delivered
             if not item.batch_id:
                 item.batch_id = batch_id
             q.append(item)
@@ -183,21 +188,34 @@ class PacedOutbox:
         else:
             self.cancelled_superseded += count
 
-    def cancel_chat(self, chat_id: str, *, reason: str = "superseded") -> int:
-        """取消某群全部未发草稿（含队列中与正在 sleep 的在途项），绝不中断正在网络发送的请求，且不影响他群。"""
+    def cancel_chat(
+        self, chat_id: str, *, reason: str = "superseded", keep_session_id: str | None = None,
+    ) -> int:
+        """取消未发草稿，不打断网络发射，也可保留正在读屏的同一轮会话的草稿。"""
         q = self._queues.get(chat_id)
-        queued_n = len(q) if q else 0
-        sleeping_item = self._sleeping.pop(chat_id, None)
-        in_sleep_n = 1 if sleeping_item is not None else 0
-        dropped = queued_n + in_sleep_n
-
-        # 始终递增代际令牌并触发唤醒事件，确保正在 sleep 的协程立刻感知并放弃旧项
-        self._chat_gen[chat_id] = self._chat_gen.get(chat_id, 0) + 1
+        sleeping = self._sleeping.get(chat_id)
+        next_gen = self._chat_gen.get(chat_id, 0) + 1
+        self._chat_gen[chat_id] = next_gen
+        dropped = 0
         if q:
-            q.clear()
-        ev = self._cancel_events.get(chat_id)
-        if ev is not None:
-            ev.set()
+            if keep_session_id is None:
+                dropped = len(q)
+                q.clear()
+            else:
+                for _ in range(len(q)):
+                    item = q.popleft()
+                    if item.session_id == keep_session_id:
+                        item.gen = next_gen
+                        q.append(item)
+                    else:
+                        dropped += 1
+        if sleeping is not None:
+            if keep_session_id is not None and sleeping.session_id == keep_session_id:
+                sleeping.gen = next_gen
+            else:
+                self._sleeping.pop(chat_id)
+                dropped += 1
+                self._cancel_events[chat_id].set()
 
         if dropped > 0:
             self._bump_cancel_metric(reason, dropped)
@@ -356,21 +374,19 @@ class PacedOutbox:
                 is_self=True,
                 created_at=now,
             )
-            self._db.append_message(out_msg, chat_name=item.chat_name)
+            with self._db.atomic(immediate=True):
+                self._db.append_message(out_msg, chat_name=item.chat_name)
+                if self._state is not None:
+                    self._state.long_term.record_outbox_span(
+                        ObservedSpan(item.chat_id, item.chat_type, out_msg.seq, out_msg.seq)
+                    )
+            if item.on_message_delivered is not None:
+                item.on_message_delivered(out_msg)
             self.sent_total += 1
 
             # 真实送达后：记入 15m 防刷屏、补记后台 Mem0 观察区间、更新群/人互动锚点
             if self._state is not None:
                 self._state.psyche.energy_engine.record_sent_messages([now], now=now)
-                self._state.long_term.record_outbox_span(
-                    ObservedSpan(
-                        chat_id=item.chat_id,
-                        chat_type=item.chat_type,
-                        start_seq=out_msg.seq,
-                        end_seq=out_msg.seq,
-                        mode="verbatim",
-                    )
-                )
             reply_snip = " ".join((item.text or "").split())
             if len(reply_snip) > 24:
                 reply_snip = reply_snip[:24] + "…"

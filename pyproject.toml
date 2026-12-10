@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "katbot"
-version = "1.16.2"
+version = "1.16.3"
 description = "轻量、节律与注意力驱动的拟人化 QQ 机器人独立运行时"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,5 +16,12 @@ dependencies = [
 [project.scripts]
 katbot = "katbot.main:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 include = ["katbot*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"katbot.webui" = ["dashboard.html"]

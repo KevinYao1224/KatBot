@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import shutil
@@ -15,16 +16,22 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+
+import httpx
 
 from katbot import __version__
 from katbot.app import KatBotApp
 from katbot.config import KatBotConfig
 from katbot.llm.base import BaseLLMClient, LLMResponse, ToolCall
-from katbot.state.psyche import RhythmState
-from katbot.store.models import ObservedSpan, SessionClosedEvent, WakeReason, WakeSignal
+from katbot.state.long_term import LongTermMemoryState
+from katbot.store.db import KatBotDB
+from katbot.store.models import Message, ObservedSpan, SessionClosedEvent, WakeReason, WakeSignal
 from katbot.tools.registry import ToolExecutionContext
 from katbot.transport.mock import MockTransport
+from katbot.transport.outbox import OutboxItem
 from katbot.webui.console_routes import handle_console_action
+from katbot.webui.server import WebUIServer
 
 
 def _make_v1140_config(tmp_dir: Path, repo_root: Path) -> KatBotConfig:
@@ -73,6 +80,10 @@ class _SleepProbeLLM(BaseLLMClient):
                     "user": messages[-1]["content"] if messages else "",
                 }
             )
+            self._emit_usage(
+                role=role, model="probe", prompt_tokens=500, cached_tokens=100,
+                completion_tokens=60, meta=usage_meta,
+            )
             return LLMResponse(content=json.dumps(self._reply, ensure_ascii=False))
         idx = min(self.main_calls, len(self._main_steps) - 1)
         self.main_calls += 1
@@ -83,9 +94,7 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_v1140_"))
         self._repo_root = Path(__file__).resolve().parent.parent
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self._tmp_dir, ignore_errors=True)
 
     async def test_1_version_budget_subjective_notes_people_and_auto_familiarity(self) -> None:
         """验证 v1.14.0 版本、字符红线、退场 notes.people 主观人物印象直写与 0-Token 熟络度自动演进。"""
@@ -224,9 +233,10 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
         try:
-            t_day = datetime.datetime(2026, 12, 10, 14, 0, 0).timestamp()
-            t_night = datetime.datetime(2026, 12, 11, 2, 15, 0).timestamp()
-            t_next_night = datetime.datetime(2026, 12, 12, 2, 30, 0).timestamp()
+            tomorrow = datetime.date.today() + datetime.timedelta(days=1)
+            t_night = datetime.datetime.combine(tomorrow, datetime.time(2, 15)).timestamp()
+            t_day = t_night - 12 * 3600
+            t_next_night = t_night + 24 * 3600 + 900
 
             # 构造 1 条旧记忆 + 1 条今天新增的近似重复记忆
             old_mem = app.state.long_term.note_impression(
@@ -313,12 +323,21 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
                 }
             ]
 
+            engine = app.state.psyche.energy_engine
+            engine.record_usage(
+                role="memory", model="probe", prompt_tokens=10000,
+                meta={"session_id": f"sleep_{tomorrow.isoformat()}"},
+            )
             # 1. 夜晚进入 SLEEPING 自动触发全局整理
             stats1 = await app.state.maybe_run_sleep_consolidation(now=t_night)
             self.assertTrue(stats1["ran"])
             self.assertEqual(len(llm.memory_calls), 1)
             self.assertEqual(stats1["spans_consumed"], 1)
             self.assertEqual(stats1["new_memories_reviewed"], 1)
+            self.assertEqual(stats1["effective_tokens"], engine.compute_effective_tokens(
+                role="memory", model="probe", prompt_tokens=500, cached_tokens=100, completion_tokens=60,
+            ))
+            self.assertEqual(app.db.get_state("cost_variants")["variants"]["sleep_consolidate"]["samples"], 1)
 
             # 核查喂给整理 Agent 的 System & User Prompt 内容完整且严守 Observed-Only
             call = llm.memory_calls[0]
@@ -374,6 +393,341 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["event"]["action"], "sleep_consolidate")
         finally:
             await app.stop()
+
+    async def test_invalid_nightly_results_leave_all_evidence_available_for_retry(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "invalid-night", self._repo_root)
+        llm = _SleepProbeLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        memory = app.state.long_term
+        now = time.time()
+        outside = memory.note_impression(content="unrelated unreviewed entry")
+        app.db.update_memory(outside.id, status="archived")
+        msg = app.db.append_message(Message("group:1", "group", "102", "Alice", "captured evidence"))
+        memory.enqueue_sleep_observations([ObservedSpan(msg.chat_id, msg.chat_type, msg.seq, msg.seq)])
+        invalid_target = {"operations": [
+            {"action": "ADD", "content": "must not be partially saved"},
+            {"action": "INVALIDATE", "id": outside.id},
+        ]}
+        for response in (
+            LLMResponse(content='{"operations": ['),
+            LLMResponse(content='[{"operations": []}]'),
+            LLMResponse(content='{"operations": []}', finish_reason="content_filter"),
+            LLMResponse(content='{"operations": null}'),
+            LLMResponse(content=json.dumps(invalid_target)),
+        ):
+            with self.subTest(response=response), patch.object(llm, "chat_safe", return_value=response):
+                stats = await memory.run_sleep_consolidation(now=now)
+                self.assertFalse(stats["ran"])
+                self.assertFalse(app.db.list_active_memories())
+                self.assertEqual(app.db.get_memory(outside.id).status, "archived")
+                status = memory.get_sleep_consolidation_status(now)
+                self.assertEqual(status["pending_spans"], 1)
+                self.assertEqual(status["last_run_day"], "")
+
+        self.assertTrue((await memory.run_sleep_consolidation(now=now))["ran"])
+        self.assertIn("captured evidence", llm.memory_calls[-1]["user"])
+        self.assertEqual(memory.get_sleep_consolidation_status(now)["pending_spans"], 0)
+
+    async def test_realtime_batch_with_only_malformed_operations_retries_captured_evidence(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "realtime-retry", self._repo_root)
+        cfg.memory.consolidation_schedule = "realtime"
+        reply = {"operations": [{"action": "ADD", "content": "invalid", "importance": "invalid"}]}
+        llm = _SleepProbeLLM(reply)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        memory = app.state.long_term
+        msg = app.db.append_message(Message("group:1", "group", "102", "Alice", "evidence from earlier session"))
+        now = time.time()
+        event = SessionClosedEvent(
+            "first", now, now, "model_closed",
+            observed_spans=[ObservedSpan(msg.chat_id, msg.chat_type, msg.seq, msg.seq)],
+        )
+        self.assertEqual((await memory.handle_session_closed(event))["applied"], 0)
+
+        reply["operations"] = [
+            {"action": "INVALIDATE", "id": "invalid"},
+            {"action": "ADD", "content": "recovered from the prior observation"},
+        ]
+        retry = SessionClosedEvent("second", now, now, "model_closed")
+        self.assertEqual((await memory.handle_session_closed(retry))["applied"], 1)
+        self.assertIn("evidence from earlier session", llm.memory_calls[-1]["user"])
+        self.assertEqual([m.content for m in app.db.list_active_memories()], ["recovered from the prior observation"])
+
+    async def test_cancelled_preparation_and_failed_commit_keep_entire_nightly_batch(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "night-atomic", self._repo_root)
+        llm = _SleepProbeLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        memory = app.state.long_term
+        now = time.time()
+        existing = memory.note_impression(content="unchanged original")
+        msg = app.db.append_message(Message("group:1", "group", "102", "Alice", "captured evidence"))
+        memory.enqueue_sleep_observations(
+            [ObservedSpan(msg.chat_id, msg.chat_type, msg.seq, msg.seq)], memo="retry my memo"
+        )
+        llm._reply = {
+            "operations": [
+                {"action": "INVALIDATE", "id": existing.id},
+                {"action": "ADD", "content": "prepared new entry"},
+            ],
+            "profile_updates": [{"user_id": "102", "nickname": "Alice", "impression": "observant"}],
+        }
+        preparing = asyncio.Event()
+
+        async def blocked_embed(_texts):
+            preparing.set()
+            await asyncio.Future()
+
+        def assert_pending() -> None:
+            self.assertEqual([m.content for m in app.db.list_active_memories()], [existing.content])
+            self.assertIsNone(app.state.people.get("102"))
+            status = memory.get_sleep_consolidation_status(now)
+            self.assertEqual((status["pending_spans"], status["pending_memos"]), (1, 1))
+            self.assertEqual(status["last_run_day"], "")
+
+        with patch.object(llm, "embed", side_effect=blocked_embed):
+            task = asyncio.create_task(memory.run_sleep_consolidation(now=now))
+            try:
+                await asyncio.wait_for(preparing.wait(), timeout=2)
+                assert_pending()
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        assert_pending()
+
+        app.db._conn.execute("""
+            CREATE TRIGGER reject_run_marker BEFORE INSERT ON runtime_state
+            WHEN NEW.key = 'sleep_consolidation_state'
+            BEGIN SELECT RAISE(ABORT, 'failed run marker'); END
+        """)
+        try:
+            self.assertFalse((await memory.run_sleep_consolidation(now=now))["ran"])
+            assert_pending()
+        finally:
+            app.db._conn.execute("DROP TRIGGER reject_run_marker")
+        self.assertTrue((await memory.run_sleep_consolidation(now=now))["ran"])
+        self.assertEqual(app.db.get_memory(existing.id).status, "invalidated")
+        self.assertEqual(app.state.people.get("102").impression, "observant")
+
+    async def test_nightly_acknowledges_only_rendered_and_captured_evidence(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "night-ack", self._repo_root)
+        cfg.memory.sleep_consolidation_max_transcript_chars = 600
+        llm = _SleepProbeLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        peer = KatBotDB(cfg.db_path)
+        self.addCleanup(peer.close)
+        memory = app.state.long_term
+        peer_memory = LongTermMemoryState(peer, llm, cfg.memory, cfg.horizon)
+        msgs = [
+            app.db.append_message(Message("group:1", "group", "102", "Alice", f"known-{i} " + "x" * 130))
+            for i in range(8)
+        ]
+        memory.enqueue_sleep_observations(
+            [ObservedSpan("group:1", "group", msgs[0].seq, msgs[-1].seq)], memo="repeated memo"
+        )
+        arrived = asyncio.Event()
+        unblock = asyncio.Event()
+        original_chat = llm.chat_safe
+
+        async def wait_for_writer(*args, **kwargs):
+            arrived.set()
+            await unblock.wait()
+            return await original_chat(*args, **kwargs)
+
+        with patch.object(llm, "chat_safe", side_effect=wait_for_writer):
+            task = asyncio.create_task(memory.run_sleep_consolidation())
+            try:
+                await asyncio.wait_for(arrived.wait(), timeout=2)
+                later = peer.append_message(Message("group:1", "group", "102", "Alice", "arrived during request"))
+                peer_memory.enqueue_sleep_observations(
+                    [ObservedSpan(later.chat_id, later.chat_type, later.seq, later.seq)], memo="repeated memo"
+                )
+            finally:
+                unblock.set()
+                stats = await asyncio.wait_for(task, timeout=2)
+        self.assertTrue(stats["ran"])
+        first = llm.memory_calls[-1]["user"]
+        self.assertIn("known-0", first)
+        self.assertNotIn("known-7", first)
+        self.assertNotIn("arrived during request", first)
+        pending = peer_memory.build_sleep_consolidation_payload()["user_prompt"]
+        self.assertNotIn("known-0", pending)
+        self.assertIn("repeated memo", pending)
+        self.assertEqual(peer_memory.get_sleep_consolidation_status()["pending_spans"], 2)
+        # The early unrendered tail may still fill the next request; drain it before checking the new enqueue.
+        for _ in range(3):
+            if "arrived during request" in pending:
+                break
+            self.assertTrue((await memory.run_sleep_consolidation(force=True))["ran"])
+            pending = peer_memory.build_sleep_consolidation_payload()["user_prompt"]
+        self.assertIn("arrived during request", pending)
+
+    async def test_rendering_a_later_span_does_not_ack_an_earlier_truncated_tail(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "night-disjoint", self._repo_root)
+        cfg.memory.sleep_consolidation_max_transcript_chars = 600
+        llm = _SleepProbeLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        memory = app.state.long_term
+        messages = [
+            app.db.append_message(Message("group:1", "group", "102", "Alice", text))
+            for text in ("first " + "x"*130, "second " + "y"*130, "tail " + "z"*130,
+                         "not observed", "separate later observation")
+        ]
+        memory.enqueue_sleep_observations([
+            ObservedSpan("group:1", "group", messages[0].seq, messages[2].seq),
+            ObservedSpan("group:1", "group", messages[4].seq, messages[4].seq),
+        ])
+        self.assertTrue((await memory.run_sleep_consolidation(force=True))["ran"])
+        first = llm.memory_calls[-1]["user"]
+        self.assertIn(messages[0].content, first)
+        self.assertIn(messages[4].content, first)
+        self.assertNotIn(messages[2].content, first)
+        self.assertTrue((await memory.run_sleep_consolidation(force=True))["ran"])
+        second = llm.memory_calls[-1]["user"]
+        self.assertIn(messages[2].content, second)
+        self.assertNotIn(messages[4].content, second)
+        self.assertNotIn(messages[3].content, first + second)
+
+    async def test_other_connection_reset_invalidates_prepared_work_and_pre_reset_session(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "night-reset", self._repo_root)
+        llm = _SleepProbeLLM({"operations": [{"action": "ADD", "content": "deleted evidence resurrected"}]})
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        peer = KatBotDB(cfg.db_path)
+        self.addCleanup(peer.close)
+        memory = app.state.long_term
+        old = app.db.append_message(Message("group:1", "group", "102", "Alice", "old observed chat"))
+        old_span = ObservedSpan(old.chat_id, old.chat_type, old.seq, old.seq)
+        memory.enqueue_sleep_observations([old_span])
+        event = SessionClosedEvent(
+            "pre-reset", time.time(), time.time(), "model_closed",
+            observed_spans=[old_span], memory_generation=app.db.memory_work_generation(),
+        )
+        preparing = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def wait_for_purge(_texts):
+            preparing.set()
+            await unblock.wait()
+            return [[1.0, 2.0]]
+
+        with patch.object(llm, "embed", side_effect=wait_for_purge):
+            task = asyncio.create_task(memory.run_sleep_consolidation())
+            try:
+                await asyncio.wait_for(preparing.wait(), timeout=2)
+                peer.purge_all_memories_and_profiles()
+                await memory.handle_session_closed(event)
+                later = peer.append_message(Message("group:1", "group", "103", "Bob", "new observed chat"))
+                memory.enqueue_sleep_observations([ObservedSpan(later.chat_id, later.chat_type, later.seq, later.seq)])
+            finally:
+                unblock.set()
+                stats = await asyncio.wait_for(task, timeout=2)
+        self.assertFalse(stats["ran"])
+        self.assertFalse(app.db.list_active_memories())
+        self.assertEqual(memory.get_sleep_consolidation_status()["last_run_day"], "")
+        pending = memory.build_sleep_consolidation_payload()["user_prompt"]
+        self.assertIn("new observed chat", pending)
+        self.assertNotIn("old observed chat", pending)
+
+    async def test_reset_aborts_the_entire_in_flight_midterm_promotion_batch(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "promotion-reset", self._repo_root)
+        cfg.memory.board_promote_min_age_hours = 0.5
+        cfg.memory.board_promote_min_eff_priority = 0.05
+        llm = _SleepProbeLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        peer = KatBotDB(cfg.db_path)
+        self.addCleanup(peer.close)
+        now = time.time()
+        plans = [
+            app.db.add_plan(content, created_at=now - 3600, base_priority=1.0)
+            for content in ("first promotable note", "second promotable note")
+        ]
+        preparing = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def wait_for_purge(_texts):
+            preparing.set()
+            await unblock.wait()
+            return None
+
+        with patch.object(llm, "embed", side_effect=wait_for_purge):
+            task = asyncio.create_task(app.state.promote_due_midterm_items(now))
+            try:
+                await asyncio.wait_for(preparing.wait(), timeout=2)
+                peer.purge_all_memories_and_profiles(include_profiles=False, clear_sleep_queue=False)
+            finally:
+                unblock.set()
+                promoted = await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(promoted, 0)
+        self.assertFalse(app.db.list_active_memories())
+        self.assertEqual([app.db.get_plan(plan.id) for plan in plans], plans)
+
+    async def test_confirmed_outbox_text_is_replayed_after_restart(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "outbox-night", self._repo_root)
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=_SleepProbeLLM(), capabilities=[])
+        try:
+            app.db.upsert_chat("group:1", "group", "test group")
+            app.outbox.enqueue_batch([OutboxItem("group:1", "group", "test group", text="confirmed outbox text")])
+            self.assertTrue(await app.outbox.wait_idle(timeout=2))
+            self.assertEqual([x["text"] for x in transport.sent_log], ["confirmed outbox text"])
+        finally:
+            await app.stop()
+
+        llm = _SleepProbeLLM()
+        restarted = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(restarted.stop)
+        self.assertTrue((await restarted.state.long_term.run_sleep_consolidation())["ran"])
+        self.assertIn("confirmed outbox text", llm.memory_calls[-1]["user"])
+
+    async def test_purge_rejects_non_booleans_and_leaves_unselected_data_intact(self) -> None:
+        cfg = _make_v1140_config(self._tmp_dir / "purge-selection", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=_SleepProbeLLM(), capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        server = WebUIServer(app, port=0)
+        await server.start()
+        self.addAsyncCleanup(server.stop)
+        app.state.people.observe_sender("102", "Alice")
+        app.state.long_term.note_impression(content="tagged lifetime memory", person_ids=["102"])
+        plan = app.db.add_plan("midterm note", person_ids=["102"])
+        app.state.long_term.enqueue_sleep_observations([], memo="queued memo")
+
+        async with httpx.AsyncClient(base_url=server.url, timeout=2, trust_env=False) as client:
+            for endpoint, flags in (
+                ("purge_person", ("include_profiles", "clear_midterm_person_tags")),
+                ("purge_all", ("include_memories", "include_profiles", "clear_midterm_person_tags", "clear_sleep_queue")),
+            ):
+                for flag in flags:
+                    response = await client.post(f"/api/memories/{endpoint}", json={flag: "false"})
+                    self.assertEqual(response.status_code, 400)
+            self.assertEqual(app.db.get_plan(plan.id).person_ids, ["102"])
+            self.assertEqual(len(app.db.list_active_memories()), 1)
+            self.assertIsNotNone(app.state.people.get("102"))
+
+            response = await client.post("/api/memories/purge_all", json={
+                "include_memories": False, "include_profiles": True,
+                "clear_midterm_person_tags": False, "clear_sleep_queue": False,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            displayed = (await client.get("/api/memories")).json()["items"]
+            self.assertEqual(displayed[0]["person_names"], ["102"])
+            self.assertIsNone(app.state.people.get("102"))
+            app.state.people.observe_sender("102", "new display name")
+            self.assertEqual(app.state.people.get("102").canonical_name, "new display name")
+
+            response = await client.post("/api/memories/purge_all", json={
+                "include_memories": True, "include_profiles": False, "clear_sleep_queue": False,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertFalse(app.db.list_active_memories())
+            self.assertEqual(app.db.get_plan(plan.id).person_ids, ["102"])
+            self.assertIsNotNone(app.state.people.get("102"))
+            self.assertEqual(app.state.long_term.get_sleep_consolidation_status()["pending_memos"], 1)
 
 
 if __name__ == "__main__":

@@ -619,8 +619,12 @@ class WebUIServer:
                 return
 
             if path == "/api/memories/purge_person":
-                include_profiles = bool(payload.get("include_profiles", True))
-                clear_midterm_tags = bool(payload.get("clear_midterm_person_tags", True))
+                include_profiles = payload.get("include_profiles", True)
+                clear_midterm_tags = payload.get("clear_midterm_person_tags", True)
+                for key, value in (("include_profiles", include_profiles), ("clear_midterm_person_tags", clear_midterm_tags)):
+                    if type(value) is not bool:
+                        await self._write_json(writer, 400, {"error": f"{key} 必须是布尔开关"})
+                        return
                 counts = self._app.db.purge_person_memories_and_profiles(
                     include_profiles=include_profiles,
                     clear_midterm_person_tags=clear_midterm_tags,
@@ -629,10 +633,17 @@ class WebUIServer:
                 return
 
             if path == "/api/memories/purge_all":
-                include_memories = bool(payload.get("include_memories", True))
-                include_profiles = bool(payload.get("include_profiles", True))
-                clear_midterm_tags = bool(payload.get("clear_midterm_person_tags", True))
-                clear_sleep_queue = bool(payload.get("clear_sleep_queue", True))
+                include_memories = payload.get("include_memories", True)
+                include_profiles = payload.get("include_profiles", True)
+                clear_midterm_tags = payload.get("clear_midterm_person_tags", include_profiles)
+                clear_sleep_queue = payload.get("clear_sleep_queue", True)
+                for key, value in (
+                    ("include_memories", include_memories), ("include_profiles", include_profiles),
+                    ("clear_midterm_person_tags", clear_midterm_tags), ("clear_sleep_queue", clear_sleep_queue),
+                ):
+                    if type(value) is not bool:
+                        await self._write_json(writer, 400, {"error": f"{key} 必须是布尔开关"})
+                        return
                 if not (include_memories or include_profiles or clear_sleep_queue):
                     await self._write_json(
                         writer,
@@ -937,7 +948,7 @@ class WebUIServer:
         raw_hourly_buckets: list[dict[str, Any]],
         e_cur: Any,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """汇总当前模型定价表、今日真实开销、24h 逐小时开销以及预算/投喂折算金额。"""
+        """按当前配置单价估算用量金额；等效 Token 硬限独立于供应商账单。"""
         app = self._app
         llm_cfg = app.cfg.llm
         energy_cfg = app.cfg.energy
@@ -1607,6 +1618,7 @@ class WebUIServer:
             "now": now,
             "hours": int(hours),
             "rolling_compact_enabled": bool(self._app.cfg.session.rolling_compact_enabled),
+            "compact_context_max_chars": self._app.cfg.session.compact_context_max_chars,
             "compact_max_chars": int(self._app.cfg.session.compact_max_chars),
             "dynamic_thinking_enabled": False,
             "thinking_policy": {
@@ -1854,7 +1866,7 @@ class WebUIServer:
         eng = app.state.psyche.energy_engine
         planner = eng.planner
         off = eng.get_console_month_offset()
-        used_m, fed_m, used_d, fed_d = planner._query_ledger(now, month_offset=off)
+        used_m, fed_m, used_d, fed_d = planner._query_ledger(now)
         sim_est = VariantCostEstimator(
             app.db,
             full_cfg=sim_cfg,

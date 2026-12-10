@@ -25,6 +25,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from .._resources import seed_builtin_dir
 from ..config import PromptsConfig
 from .catalog import (
     ENTRY_MAP,
@@ -218,6 +219,7 @@ class PromptManager:
         max_include_depth: int = 8,
     ) -> None:
         self._cfg = cfg
+        seed_builtin_dir(cfg.base_dir, "prompts")
         self._defaults = dict(DEFAULT_PROMPTS)
         if defaults:
             self._defaults.update(defaults)

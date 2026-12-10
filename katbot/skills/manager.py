@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .._resources import seed_builtin_dir
 from ..prompts.catalog import estimate_tokens
 
 _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,48}$")
@@ -65,11 +66,11 @@ class SkillManager:
     """技能注册、检索与磁盘热重载管理器（隶属 Plane 1）。"""
 
     def __init__(self, skills_dir: Path | None = None) -> None:
-        self._skills_dir: Path | None = Path(skills_dir).resolve() if skills_dir is not None else None
+        self._skills_dir: Path | None = None
         self._skills: dict[str, Skill] = {}
         self._code_skills: dict[str, Skill] = {}
-        if self._skills_dir is not None:
-            self.load_from_dir(self._skills_dir)
+        if skills_dir is not None:
+            self.load_from_dir(skills_dir)
 
     @property
     def skills_dir(self) -> Path | None:
@@ -81,6 +82,7 @@ class SkillManager:
             self._code_skills[skill.name] = skill
 
     def load_from_dir(self, skills_dir: Path) -> int:
+        seed_builtin_dir(skills_dir, "skills")
         resolved = Path(skills_dir).resolve()
         self._skills_dir = resolved
         if not resolved.is_dir():

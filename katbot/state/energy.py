@@ -1135,8 +1135,6 @@ class TokenEnergyEngine:
             role=role,
             model=model,
         )
-        if eff <= 0:
-            return 0.0
 
         m = meta or {}
         self._db.record_token_usage(
@@ -1158,6 +1156,8 @@ class TokenEnergyEngine:
             thinking_scene=str(m.get("thinking_scene") or ""),
             compact_chars=int(m.get("compact_chars") or 0),
         )
+        if eff <= 0:
+            return 0.0
         self.calibrator.add_pending_tokens(eff, now=ts)
 
         st = self._load_battery(ts)

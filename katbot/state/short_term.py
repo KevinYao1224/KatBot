@@ -10,11 +10,12 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..config import BotIdentityConfig, HorizonConfig
 from ..store.db import KatBotDB
-from ..store.models import HandoffState, LastWakeRecord, WakeReason
+from ..store.models import HandoffState, LastWakeRecord, Message, ObservedSpan, WakeReason
 from ..utils import format_clock_time, format_relative_time
 
 if TYPE_CHECKING:
@@ -70,18 +71,34 @@ class ShortTermStateManager:
         short_term_memo: str,
         mood: str,
         last_focus_chat_id: str | None,
+        observed_spans: Sequence[ObservedSpan] = (),
+        sent_messages: Sequence[Message] = (),
+        confirmed_outbox_messages: Sequence[Message] = (),
+        previous: HandoffState | None = None,
     ) -> HandoffState:
-        """Session 关闭时同步构建交接包：自动附带最后聚焦会话的 5-10 句原话。"""
+        """Build a handoff tail from delivered verbatim observations and confirmed sends."""
         tail_records: list[dict[str, Any]] = []
         focus_name = ""
 
         if last_focus_chat_id:
             chat_info = self._db.get_chat(last_focus_chat_id)
             focus_name = chat_info.name if chat_info else last_focus_chat_id
-            latest_msgs = self._db.get_latest_messages(
-                last_focus_chat_id, self._horizon.handoff_tail_count
-            )
-            for m in latest_msgs:
+            tail_count = self._horizon.handoff_tail_count
+            candidates: dict[int, Message] = {}
+            if tail_count > 0:
+                for span in observed_spans:
+                    if span.chat_id == last_focus_chat_id and span.mode == "verbatim":
+                        for message in self._db.get_messages_range(
+                            last_focus_chat_id, span.start_seq, span.end_seq,
+                            limit=tail_count, newest=True,
+                        ):
+                            candidates[message.seq] = message
+                for sends in (sent_messages, confirmed_outbox_messages):
+                    for message in sends:
+                        if message.chat_id == last_focus_chat_id:
+                            candidates[message.seq] = message
+            for seq in sorted(candidates)[-tail_count:]:
+                m = candidates[seq]
                 if m.is_self:
                     sender = "你"
                 elif self._people is not None:
@@ -98,6 +115,11 @@ class ShortTermStateManager:
                         "created_at": m.created_at,
                     }
                 )
+            if (
+                tail_count > 0 and not tail_records and previous is not None
+                and previous.last_focus_chat_id == last_focus_chat_id
+            ):
+                tail_records = previous.verbatim_tail[-tail_count:]
 
         handoff = HandoffState(
             short_term_memo=short_term_memo.strip(),

@@ -14,6 +14,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ToolHandler = Callable[[dict[str, Any], "ToolExecutionContext"], Awaitable[str]]
+_tool_observations: ContextVar[tuple[ToolExecutionContext, list[Callable[[], None]]] | None]
+_tool_observations = ContextVar("tool_observations", default=None)
 
 
 @dataclass(slots=True)
@@ -56,6 +59,8 @@ class ToolExecutionContext:
     visited_chat_ids: list[str] = field(default_factory=list)
     viewports: dict[str, ChatViewport] = field(default_factory=dict)
     observed_spans: list[ObservedSpan] = field(default_factory=list)
+    defer_observations: bool = False
+    _pending_observations: list[Callable[[], None]] = field(default_factory=list)
     active_dynamic_tools: set[str] = field(default_factory=set)
     messages_sent_count: int = 0
     sent_count_by_chat: dict[str, int] = field(default_factory=dict)  # v1.9.0 按群统计本轮发言条数（含已入 Outbox）
@@ -70,10 +75,10 @@ class ToolExecutionContext:
     is_admin_wake: bool = False  # 本次唤醒是否来自开发者消息
     policy: SessionPolicy | None = None  # v1.12.0 统一 Session 策略快照（单一事实来源）
     sent_messages: list[Message] = field(default_factory=list)
+    confirmed_outbox_messages: list[Message] = field(default_factory=list)
     last_send_ts: float = 0.0
     should_close: bool = False
     close_payload: dict[str, Any] = field(default_factory=dict)
-    rolling_memo: str = ""  # 当前最新滚动工作记忆（供 send_message(and_close=True) 自动复用）
     light_interactions: list[dict[str, Any]] = field(default_factory=list)  # v1.8.2 本轮贴表情/戳一戳轻互动记录
     ref_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
     _ref_lookup: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -91,6 +96,11 @@ class ToolExecutionContext:
         self._ref_lookup[key] = handle
         return handle
 
+    def discard_refs_after(self, count: int) -> None:
+        while len(self.ref_handles) > count:
+            self.ref_handles.popitem()
+            self._ref_lookup.popitem()
+
     def record_observed(
         self, chat_id: str, chat_type: str, start_seq: int, end_seq: int, mode: str = "verbatim"
     ) -> None:
@@ -105,6 +115,48 @@ class ToolExecutionContext:
                 mode=mode,
             )
         )
+
+    def stage_observation(
+        self,
+        messages: list[Message],
+        *,
+        mode: str = "verbatim",
+        contiguous: bool = True,
+        on_delivered: Callable[[], None] | None = None,
+    ) -> None:
+        """Associate only the supplied messages and effects with a delivered result."""
+        def commit() -> None:
+            if messages:
+                first = messages[0]
+                if contiguous:
+                    self.record_observed(first.chat_id, first.chat_type, first.seq, messages[-1].seq, mode)
+                else:
+                    start = end = first.seq
+                    for idx in range(1, len(messages)):
+                        seq = messages[idx].seq
+                        if seq != end + 1:
+                            self.record_observed(first.chat_id, first.chat_type, start, end, mode)
+                            start = seq
+                        end = seq
+                    self.record_observed(first.chat_id, first.chat_type, start, end, mode)
+            if on_delivered is not None:
+                on_delivered()
+
+        batch = _tool_observations.get()
+        if batch is not None and batch[0] is self:
+            batch[1].append(commit)
+        else:
+            self._pending_observations.append(commit)
+
+    def commit_observations(self) -> None:
+        if not self._pending_observations:
+            return
+        pending, self._pending_observations = self._pending_observations, []
+        for commit in pending:
+            commit()
+
+    def discard_observations(self) -> None:
+        self._pending_observations.clear()
 
 
 @dataclass(slots=True)
@@ -283,19 +335,23 @@ class ToolBroker:
         """统一执行入口，内置异常兜底避免单个工具失败炸毁整个 Session。"""
         resolved_name = self._aliases.get(name, name)
         spec = self._tools.get(resolved_name)
-        if spec is None:
-            compat = self._compat_handlers.get(resolved_name)
-            if compat is not None:
-                try:
-                    return await compat(arguments or {}, ctx)
-                except Exception as exc:
-                    logger.exception("执行兼容工具 %s 时发生异常", name)
-                    return f"执行 '{name}' 时出了点小状况：{exc}"
+        handler = self._compat_handlers.get(resolved_name) if spec is None else spec.handler
+        if handler is None:
             return f"没有找到名为 '{name}' 的动作/工具。"
-        if not spec.core and resolved_name not in ctx.active_dynamic_tools:
+        if spec is not None and not spec.core and resolved_name not in ctx.active_dynamic_tools:
             return f"工具 '{name}' 尚未启用，请先通过 load_skill 加载对应的技能。"
+        observations: list[Callable[[], None]] = []
+        token = _tool_observations.set((ctx, observations))
         try:
-            return await spec.handler(arguments or {}, ctx)
+            result = await handler(arguments or {}, ctx)
+            if ctx.defer_observations:
+                ctx._pending_observations.extend(observations)
+            else:
+                for commit in observations:
+                    commit()
+            return result
         except Exception as exc:
             logger.exception("执行工具 %s 时发生异常", name)
             return f"执行 '{name}' 时出了点小状况：{exc}"
+        finally:
+            _tool_observations.reset(token)

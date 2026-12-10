@@ -830,7 +830,7 @@ class DeveloperConsoleManager:
             rhythm.state = new_st
             rhythm._one_shot_override_sec = None
             rhythm.active_since = 0.0
-            if planner_on and planner is not None:
+            if planner is not None:
                 planner.end_active_bout(ts, month_offset=st_bat.month_offset)
 
         changes = {"rhythm": {"before": before_state, "after": new_st.value}}

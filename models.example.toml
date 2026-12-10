@@ -7,6 +7,12 @@ api_key = ""
 api_key_env = "OPENCODE_API_KEY"
 timeout_sec = 60.0
 
+[sources.deepseek_official]
+api_base = "https://api.deepseek.com"
+api_key = ""
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_sec = 60.0
+
 [sources.siliconflow]
 # 硅基流动免费/低成本 Embedding 与模型源（推荐搭配 BAAI/bge-m3）
 api_base = "https://api.siliconflow.cn/v1"
@@ -33,7 +39,15 @@ cached_input_per_1m = 0.016
 output_per_1m = 0.47
 
 [pricing."deepseek-v4.1-flash"]
-# OpenCode Zen / DeepSeek-V4.1-Flash 官方定价（USD / 1M Tokens）
+# OpenCode Zen / DeepSeek-V4.1-Flash 当前折扣定价（USD / 1M Tokens；以 Zen 账单为准）
+currency = "USD"
+input_per_1m = 0.12
+cached_input_per_1m = 0.0024
+output_per_1m = 0.48
+
+[pricing."deepseek-flash"]
+# DeepSeek 官方直连静态峰时估价（USD / 1M Tokens）。谷时三项均为半价；
+# 这里只做成本估算，不自动切换峰谷费率，也不设美元限额。
 currency = "USD"
 input_per_1m = 0.30
 cached_input_per_1m = 0.006

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from katbot.app import KatBotApp
 from katbot.capabilities.fun_dice import FunDiceCapability
@@ -14,7 +16,7 @@ from katbot.config import KatBotConfig
 from katbot.llm.base import LLMResponse, ToolCall
 from katbot.llm.mock_llm import MockLLMClient
 from katbot.runtime.rhythm import RhythmState
-from katbot.store.models import WakeReason, WakeSignal
+from katbot.store.models import Message, SessionClosedEvent, WakeReason, WakeSignal
 from katbot.transport.mock import MockTransport
 
 
@@ -61,28 +63,26 @@ class _InMemoryKatBotApp(KatBotApp):
 
 
 def _collect_tool_outputs(calls: list[dict[str, Any]]) -> list[str]:
+    # Each request can repeat the whole session prefix. Count only the results
+    # newly delivered at its tail, including every result in a parallel group.
     out: list[str] = []
-    for c in calls:
-        if c.get("role") == "main":
-            for m in c.get("messages", []):
-                if m.get("role") == "tool":
-                    out.append(str(m.get("content") or ""))
+    for call in calls:
+        if call.get("role") != "main":
+            continue
+        messages = call["messages"]
+        start = len(messages)
+        while start and messages[start - 1]["role"] == "tool":
+            start -= 1
+        out.extend(msg["content"] for msg in messages[start:])
     return out
 
 
 class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self._tmp_dir = Path(__file__).resolve().parent / "_tmp_test_data"
-        self._tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self._repo_root = Path(__file__).resolve().parent.parent
         self._skills_dir = self._repo_root / "skills"
         self._prompts_dir = self._repo_root / "prompts"
-
-    def tearDown(self) -> None:
-        import shutil
-
-        if self._tmp_dir.exists():
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
     def _build_app(
         self, llm: MockLLMClient, db_name: str = "test.db"
@@ -430,8 +430,15 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 content="在吗",
             )
 
+            listening = asyncio.Event()
+            wait = app.bus.wait_for_chat_or_interrupt
+
+            async def mark_listening(chat_id, timeout):
+                listening.set()
+                return await wait(chat_id, timeout)
+
             async def _admin_ping_during_listen() -> None:
-                await asyncio.sleep(0.15)
+                await asyncio.wait_for(listening.wait(), 2)
                 # 管理员（10000）在 Session listen_chat 挂起等待期间发私聊
                 await transport.inject_message(
                     chat_id="private:10000",
@@ -441,16 +448,180 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                     content="过来私聊一下",
                 )
 
-            ping_task = asyncio.create_task(_admin_ping_during_listen())
-            outcome = await app.trigger_manual_wake()
-            await ping_task
+            with patch.object(app.bus, "wait_for_chat_or_interrupt", side_effect=mark_listening):
+                ping_task = asyncio.create_task(_admin_ping_during_listen())
+                outcome = await app.trigger_manual_wake()
+                await ping_task
 
             self.assertEqual(outcome.close_reason, "model_closed")
             listen_tool_res = _collect_tool_outputs(llm.call_history)[1]
             self.assertIn("旁路新动态", listen_tool_res)
             self.assertIn("管理员", listen_tool_res)
+            self.assertEqual(app.bus.drain_wakes(), [])
         finally:
             await app.stop()
+
+    async def test_undelivered_urgent_notices_survive_session_close_and_request_failure(self) -> None:
+        first = WakeSignal(WakeReason.ADMIN_MESSAGE, 80, summary="first urgent notice", interrupt_active=True)
+        late = WakeSignal(WakeReason.ADMIN_MESSAGE, 80, summary="late urgent notice", interrupt_active=True)
+        close = LLMResponse(tool_calls=[ToolCall("close", "close_session", {})])
+        read = LLMResponse(tool_calls=[
+            ToolCall("read", "glance_keyword", {"chat_id": "group:100", "keyword": "hello"})
+        ])
+        for mode, close_reason, pending in (
+            ("close", "model_closed", [first]),
+            ("max_steps", "max_steps_reached", [first]),
+            ("failure", "error", [first]),
+            ("success", "model_closed", [late]),
+        ):
+            with self.subTest(mode=mode):
+                llm = MockLLMClient()
+                app, _transport = self._build_app(llm)
+                app.cfg.rhythm.sleep_start_hour = app.cfg.rhythm.sleep_end_hour = 0
+                app.cfg.energy.enabled = False
+                app.cfg.session.max_steps = 1 if mode == "max_steps" else 2
+                steps = 0
+
+                async def respond(messages, **_kwargs):
+                    nonlocal steps
+                    steps += 1
+                    if steps == 1:
+                        self.assertTrue(app.scheduler.submit_signal(first))
+                        self.assertEqual(app.bus.drain_wakes(), [])
+                        return close if mode == "close" else read
+                    self.assertIn(first.summary, messages[-1]["content"])
+                    if mode == "failure":
+                        raise RuntimeError("local model request failed")
+                    self.assertTrue(app.scheduler.submit_signal(late))
+                    return close
+
+                try:
+                    app.db.upsert_chat("group:100", "group", "Test group")
+                    with patch.object(llm, "chat_safe", side_effect=respond):
+                        outcome = await app.trigger_manual_wake(reason=WakeReason.ADMIN_MESSAGE)
+                    self.assertEqual(outcome.close_reason, close_reason)
+                    self.assertEqual(app.bus.drain_wakes(), pending)
+                finally:
+                    await app.stop()
+
+    async def test_scheduler_keeps_a_wake_dequeued_as_reschedule_wins(self) -> None:
+        app, _transport = self._build_app(MockLLMClient())
+        claimed = asyncio.Event()
+        signal = WakeSignal(WakeReason.ADMIN_MESSAGE, 80)
+        get_wake = app.bus.get_wake
+
+        async def finish_dequeue(timeout=None):
+            wake = await get_wake(timeout)
+            claimed.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # CPython 3.11's nested wait_for can return an already-consumed item on cancellation.
+                return wake
+
+        try:
+            with patch.object(app.bus, "get_wake", side_effect=finish_dequeue):
+                waiter = asyncio.create_task(app.scheduler._wait_wake_or_reschedule(60))
+                app.bus.emit_wake(signal)
+                await asyncio.wait_for(claimed.wait(), 2)
+                app.scheduler.reschedule()
+                self.assertEqual(await asyncio.wait_for(waiter, 2), (signal, False))
+                self.assertEqual(app.bus.drain_wakes(), [])
+        finally:
+            await app.stop()
+
+    async def test_reschedule_applies_sleep_clock_and_keeps_a_short_followup(self) -> None:
+        app, _transport = self._build_app(MockLLMClient())
+        cfg = app.cfg
+        hour = datetime.now().hour
+        cfg.rhythm.sleep_start_hour, cfg.rhythm.sleep_end_hour = (hour - 1) % 24, (hour + 2) % 24
+        cfg.rhythm.sleep_tick_min_sec = cfg.rhythm.sleep_tick_max_sec = 900
+        cfg.rhythm.active_brief_rest_min_sec = cfg.rhythm.active_brief_rest_max_sec = 15
+        cfg.energy.enabled = False
+        rhythm = app.state.psyche.rhythm
+        schedules = asyncio.Queue()
+        wait = app.scheduler._wait_wake_or_reschedule
+
+        async def capture(delay):
+            schedules.put_nowait((rhythm.state, delay))
+            return await wait(delay)
+
+        try:
+            with patch.object(app.scheduler, "_wait_wake_or_reschedule", side_effect=capture):
+                await app.scheduler.start()
+                self.assertEqual(await asyncio.wait_for(schedules.get(), 2), (RhythmState.SLEEPING, 900))
+                cfg.rhythm.sleep_start_hour = cfg.rhythm.sleep_end_hour = 0
+                app.scheduler.reschedule()
+                state, delay = await asyncio.wait_for(schedules.get(), 2)
+                self.assertEqual(state, RhythmState.RESTING)
+                self.assertLess(delay, 900)
+                rhythm.on_session_finished(next_mode="active_soon")
+                app.scheduler.reschedule()
+                self.assertEqual(await asyncio.wait_for(schedules.get(), 2), (RhythmState.ACTIVE, 15))
+                app.scheduler.reschedule()
+                self.assertEqual(await asyncio.wait_for(schedules.get(), 2), (RhythmState.ACTIVE, 15))
+        finally:
+            await app.stop()
+
+    async def test_rest_patrol_calibrates_once_per_empty_filtered_and_waking_tick(self) -> None:
+        llm = MockLLMClient(scripted_responses=[
+            LLMResponse(tool_calls=[ToolCall("close", "close_session", {})])
+        ])
+        app, _transport = self._build_app(llm)
+        app.cfg.rhythm.sleep_start_hour = app.cfg.rhythm.sleep_end_hour = 0
+        app.cfg.rhythm.active_cycle_enabled = False
+        app.cfg.rhythm.rest_min_unread = 2
+        app.cfg.rhythm.rest_max_unread_age_sec = 0
+        app.cfg.energy.proactive_enabled = False
+        app.cfg.energy.enabled = False
+        planner = app.state.psyche.energy_engine.planner
+        try:
+            self.assertIsNotNone(planner)
+            before = planner.evaluate().rest_wake_prob
+            self.assertIsNone(await app.scheduler._handle_heartbeat_tick())
+            after_empty = planner.evaluate().rest_wake_prob
+            self.assertEqual(after_empty, round(before * 0.92, 3))
+            for i in range(2):
+                app.db.append_message(Message(
+                    chat_id="group:100", chat_type="group", sender_id="101",
+                    sender_name="Friend", content=f"message {i}",
+                ))
+                if i == 0:
+                    self.assertIsNone(await app.scheduler._handle_heartbeat_tick())
+                    after_filtered = planner.evaluate().rest_wake_prob
+                    self.assertEqual(after_filtered, round(after_empty * 0.92, 3))
+            outcome = await app.scheduler._handle_heartbeat_tick()
+            self.assertEqual(outcome.close_reason, "model_closed")
+            self.assertEqual(planner.evaluate().rest_wake_prob, round(after_filtered * 0.92 + 0.08, 3))
+        finally:
+            await app.stop()
+
+    async def test_shutdown_joins_cancelled_memory_handlers_before_closing_db(self) -> None:
+        app, _transport = self._build_app(MockLLMClient())
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+        wait = app.bus.wait_background_tasks
+
+        async def handler(_event):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                app.db.get_chat("group:100")
+                cleaned.set()
+
+        async def expire_grace_period(timeout, **kwargs):
+            await wait(timeout=0, **kwargs)
+
+        app.bus.on_session_closed(handler)
+        app.bus.emit_session_closed(SessionClosedEvent("test", 0, 0, "test"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+        finally:
+            with patch.object(app.bus, "wait_background_tasks", side_effect=expire_grace_period):
+                await app.stop()
+        self.assertTrue(cleaned.is_set())
 
     async def test_observed_only_memory_consolidation_and_example_config(self) -> None:
         """验证“所见即所记”后台记忆巩固，并校验 config.example.toml 可正常加载。"""
@@ -1593,6 +1764,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         )
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
+        cfg.rhythm.sleep_start_hour = cfg.rhythm.sleep_end_hour = 0
         cfg.horizon.open_chat_latest_count = 5
         cfg.horizon.scroll_page_size = 5
         cfg.horizon.near_max_messages = 12
@@ -1637,7 +1809,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(bonus["extra_duration_sec"], 0.0)
 
             budget = app.state.begin_session(WakeSignal(reason=WakeReason.HEARTBEAT), now)
-            self.assertGreater(budget.max_steps, cfg.session.max_steps)
+            self.assertEqual(budget.max_steps, cfg.energy.rest_patrol_max_steps)
             self.assertGreater(budget.max_duration, cfg.session.max_duration_sec)
 
             # 2. 验证 scroll_up(steps=4) 在动态放宽视野后能直接高清翻出原文（不会在基线 12 条 / 1 小时处被拦）
@@ -2050,20 +2222,30 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             f'models_file = "{(repo_root / "models.example.toml").as_posix()}"\n'
             '[llm.main]\nsource = "opencode_zen"\nmodel = "qwen3.8-flash"\n'
             '[llm.skim]\nsource = "opencode_zen"\nmodel = "deepseek-v4.1-flash"\n'
+            '[llm.memory]\nsource = "deepseek_official"\nmodel = "deepseek-flash"\n'
             '[llm.embedding]\nenabled = true\nsource = "siliconflow"\nmodel = "BAAI/bge-m3"\n',
             encoding="utf-8",
         )
         loaded = load_config(tmp_cfg_path)
         p_qwen = loaded.llm.resolve_pricing("qwen3.8-flash", role="main")
         p_ds = loaded.llm.resolve_pricing("deepseek-v4.1-flash", role="skim")
+        p_ds_direct = loaded.llm.resolve_pricing("deepseek-flash", role="memory")
         p_bge = loaded.llm.resolve_pricing("BAAI/bge-m3", role="embedding")
         self.assertIsNotNone(p_qwen)
         self.assertIsNotNone(p_ds)
+        self.assertIsNotNone(p_ds_direct)
         self.assertIsNotNone(p_bge)
         self.assertAlmostEqual(p_qwen.effective_input_rate(), 0.15, places=4)
         self.assertAlmostEqual(p_qwen.effective_cached_rate(), 0.016, places=4)
         self.assertAlmostEqual(p_qwen.effective_output_rate(), 0.47, places=4)
-        self.assertAlmostEqual(p_ds.effective_cached_rate(), 0.006, places=4)
+        self.assertEqual(
+            (p_ds.effective_input_rate(), p_ds.effective_cached_rate(), p_ds.effective_output_rate()),
+            (0.12, 0.0024, 0.48),
+        )
+        self.assertEqual(
+            (p_ds_direct.effective_input_rate(), p_ds_direct.effective_cached_rate(), p_ds_direct.effective_output_rate()),
+            (0.30, 0.006, 1.20),
+        )
         self.assertAlmostEqual(p_bge.effective_input_rate(), 0.0, places=4)
         _ = ex_cfg
 

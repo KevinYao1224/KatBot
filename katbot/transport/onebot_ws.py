@@ -210,6 +210,8 @@ class OneBotReverseWSTransport(BaseTransport):
         self._cfg = cfg
         self._bot_cfg = bot_cfg
         self._server: Any = None
+        self._connection: Any = None
+        self._self_id = ""
         self._ws: Any = None
         self._pending_echo: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._group_list_echo: str | None = None
@@ -247,7 +249,7 @@ class OneBotReverseWSTransport(BaseTransport):
 
     async def stop(self) -> None:
         self._stopping = True
-        websocket = self._ws
+        websocket = self._connection
         self._disconnect()
         if self._server is not None:
             self._server.close()
@@ -292,57 +294,79 @@ class OneBotReverseWSTransport(BaseTransport):
             await websocket.close(code=1008, reason="Unauthorized")
             return
 
-        if self._stopping or self._ws is not None:
+        if self._stopping or self._connection is not None:
             await websocket.close(code=1013, reason="OneBot connection unavailable")
             return
-        if self._ingress_worker is None:
-            self._ingress_worker = asyncio.create_task(self._run_ingress())
-        logger.info("OneBot 客户端（LLBot）已建立反向 WS 连接")
-        self._ws = websocket
-        sync_task = asyncio.create_task(self._sync_group_list())
+        self._connection = websocket
+        sync_task: asyncio.Task[None] | None = None
         try:
-            async for raw in websocket:
-                if self._ws is not websocket:
-                    break
-                try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                # API 调用回包通过 echo 匹配
-                echo = data.get("echo")
-                if isinstance(echo, str):
-                    fut = self._pending_echo.pop(echo, None)
-                    if echo == self._group_list_echo and fut is not None:
-                        self._queue_group_list(data)
-                    if fut is not None and not fut.done():
-                        fut.set_result(data)
-                    continue
-                if data.get("post_type") not in ("message", "notice"):
-                    # 生命周期事件也可提供 self_id，但不占入站队列。
-                    self._learn_self_id(data)
-                    continue
-                if self._ingress.full():
-                    # recv 可能连续返回已缓冲的帧，先让持久化 worker 有机会追上。
-                    await asyncio.sleep(0)
-                    if self._ws is not websocket:
+            async with asyncio.timeout(10.0) as identity_timeout:
+                async for raw in websocket:
+                    if self._stopping:
                         break
-                try:
-                    self._ingress.put_nowait(data)
-                except asyncio.QueueFull:
-                    # 事件和 API echo 共用流；等队列腾空会让依赖 echo 的消费者互等。
-                    logger.warning("OneBot 入站队列已满，关闭连接以限制积压")
-                    self._disconnect()
-                    await websocket.close(code=1013, reason="OneBot ingress overloaded")
-                    break
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    echo = data.get("echo")
+                    account = _positive_qq_id(data.get("self_id"))
+                    expected = self._self_id or self._bot_cfg.self_id
+                    if "self_id" in data and (
+                        not account or (expected not in ("", "0") and account != expected)
+                    ):
+                        logger.warning("拒绝 OneBot WS 连接：self_id 与机器人账号不符")
+                        if self._ws is websocket:
+                            self._disconnect()
+                        await websocket.close(code=1008, reason="OneBot account mismatch")
+                        break
+                    if self._ws is None:
+                        if not account or isinstance(echo, str):
+                            continue
+                        self._self_id = account
+                        if self._bot_cfg.self_id in ("", "0"):
+                            self._bot_cfg.self_id = account
+                        identity_timeout.reschedule(None)
+                        if self._ingress_worker is None:
+                            self._ingress_worker = asyncio.create_task(self._run_ingress())
+                        self._ws = websocket
+                        logger.info("OneBot 客户端已建立反向 WS 连接（账号已核对）")
+                        sync_task = asyncio.create_task(self._sync_group_list())
+                    # API 调用回包通过 echo 匹配，不受入站队列积压影响。
+                    if isinstance(echo, str):
+                        fut = self._pending_echo.pop(echo, None)
+                        if echo == self._group_list_echo and fut is not None:
+                            self._queue_group_list(data)
+                        if fut is not None and not fut.done():
+                            fut.set_result(data)
+                        continue
+                    if data.get("post_type") not in ("message", "notice"):
+                        continue
+                    if self._ingress.full():
+                        # recv 可能连续返回已缓冲的帧，先让持久化 worker 有机会追上。
+                        await asyncio.sleep(0)
+                        if self._ws is not websocket:
+                            break
+                    try:
+                        self._ingress.put_nowait(data)
+                    except asyncio.QueueFull:
+                        # 等队列腾空会让依赖 echo 的消费者互等。
+                        logger.warning("OneBot 入站队列已满，关闭连接以限制积压")
+                        self._disconnect()
+                        await websocket.close(code=1013, reason="OneBot ingress overloaded")
+                        break
+        except TimeoutError:
+            await websocket.close(code=1008, reason="OneBot account not identified")
         except Exception as exc:
             logger.warning("OneBot WS 连接断开: %s", exc)
         finally:
             if self._ws is websocket:
                 self._disconnect()
-            sync_task.cancel()
-            await asyncio.gather(sync_task, return_exceptions=True)
+            if sync_task is not None:
+                sync_task.cancel()
+                await asyncio.gather(sync_task, return_exceptions=True)
+            self._connection = None
 
     async def _run_ingress(self) -> None:
         while True:
@@ -445,14 +469,8 @@ class OneBotReverseWSTransport(BaseTransport):
         except asyncio.QueueFull:
             logger.warning("OneBot 入站队列已满，跳过本次群列表同步")
 
-    def _learn_self_id(self, event: dict[str, Any]) -> str:
-        self_id = str(event.get("self_id") or self._bot_cfg.self_id)
-        if self_id and self_id != "0" and self._bot_cfg.self_id in ("", "0"):
-            self._bot_cfg.self_id = self_id
-        return self_id
-
     async def _handle_event(self, event: dict[str, Any]) -> None:
-        self_id = self._learn_self_id(event)
+        self_id = self._self_id
 
         post_type = event.get("post_type")
         if post_type == "notice":

@@ -179,14 +179,14 @@ class WakeContextBuilder:
         ctx: ToolExecutionContext | None = None,
         on_chats_selected: Any | None = None,
     ) -> str:
-        """v1.9.0 异步构建多群并发醒来快照：先通知清理选中群旧 Outbox，再单次批量混合 RAG 融合为统一印象。"""
+        """Build the bounded preview and cancel superseded outbox items before RAG awaits."""
         now = time.time()
         policy = (
             ctx.policy
             if (ctx is not None and ctx.policy is not None)
             else self._state.resolve_policy(signal, now, include_catchup=False)
         )
-        # 1. 按并发上限与字符预算打包 1~G 个优先会话（先对全部选中会话触发旧 Outbox 取消，再读快照）
+        # Pack the highest priority chats before the first RAG await.
         unreads = self._db.get_unread_summaries()
         ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
         preview_section, rag_queries, present_speakers, previewed_ids = self._build_wake_preview(
@@ -375,7 +375,7 @@ class WakeContextBuilder:
         )
 
         # v1.9.0 若上次聚焦会话已直接展开在下方醒来预览中，省略重复的 verbatim_tail（省 ~250~400 动态 Token）
-        previewed_cids = set(ctx.viewports.keys()) if ctx is not None else set()
+        previewed_cids = previewed_ids
         if previewed_cids and snap.handoff.last_focus_chat_id in previewed_cids:
             handoff_section = self._state.short_term.format_wake_section(
                 snap.handoff,
@@ -431,21 +431,6 @@ class WakeContextBuilder:
                 rendered = f"{rendered}\n\n{preview_section}"
         return rendered, (" | ".join(rag_queries) if rag_queries else "")
 
-    @staticmethod
-    def _pack_preview_messages_by_budget(msgs: list[Message], max_chars: int) -> list[Message]:
-        """从最新消息倒序按字符软预算装箱（至少保留最新 1-2 条，防止长文刷屏吹爆醒来快照）。"""
-        if not msgs or max_chars <= 0:
-            return msgs
-        picked_rev: list[Message] = []
-        used = 0
-        for idx, m in enumerate(reversed(msgs)):
-            est = len(m.content or "") + len(m.sender_name or "") + 16
-            if idx >= 2 and (used + est) > max_chars:
-                break
-            picked_rev.append(m)
-            used += est
-        picked_rev.reverse()
-        return picked_rev
 
     def _build_wake_rag_query(self, preview_msgs: list[Message], chat_name: str) -> str:
         """从预览窗口末尾 3-5 条非自身有效消息拼接干净的语义检索 Query（≤250字，过滤纯短噪声）。"""
@@ -500,6 +485,8 @@ class WakeContextBuilder:
         single_char_budget = eff_policy.preview_chars_per_chat
         max_chats = eff_policy.preview_max_chats
         total_char_budget = eff_policy.preview_total_max_chars
+        if not single_char_budget or not total_char_budget:
+            return "", [], [], set()
         max_fetch = max(1, raw_limit)
 
         # 选出最多 max_chats 个待展开会话（主触发会话优先，其余按未读注意力优先级补齐）
@@ -520,10 +507,6 @@ class WakeContextBuilder:
         if not selected_ids:
             return "", [], [], set()
 
-        # 先通知清理所有被选中群的旧 Outbox 草稿，彻底关闭 await RAG 窗口期竞态
-        if on_chats_selected is not None:
-            on_chats_selected(list(selected_ids))
-
         # 过滤掉没有历史消息的空会话
         valid_chats: list[tuple[str, list[Message]]] = []
         for cid in selected_ids:
@@ -535,26 +518,19 @@ class WakeContextBuilder:
 
         n_chats = len(valid_chats)
         chat_blocks: list[str] = []
+        previewed_ids: set[str] = set()
         rag_queries: list[str] = []
         per_chat_speakers: list[list[str]] = []
         earliest_ts_by_uid: dict[str, float] = {}
         remaining_total_chars = total_char_budget
 
         for idx, (preview_chat_id, fetched_msgs) in enumerate(valid_chats):
-            if idx > 0 and remaining_total_chars <= 0:
+            separator_chars = 2 if chat_blocks else 0
+            per_budget = min(
+                single_char_budget, (remaining_total_chars - separator_chars) // (n_chats - idx)
+            )
+            if per_budget <= 0:
                 break
-            if n_chats == 1:
-                per_budget = single_char_budget
-            elif idx == 0:
-                per_budget = min(single_char_budget, int(total_char_budget * 0.55))
-            else:
-                chats_left = max(1, n_chats - idx)
-                per_budget = min(single_char_budget, max(160, remaining_total_chars // chats_left))
-
-            latest_msgs = self._pack_preview_messages_by_budget(fetched_msgs, per_budget)
-            used_est = sum(len(m.content or "") + len(m.sender_name or "") + 16 for m in latest_msgs)
-            remaining_total_chars -= used_est
-
             chat_info = self._db.get_chat(preview_chat_id)
             chat_name = chat_info.name if chat_info else preview_chat_id
             chat_type = (
@@ -562,6 +538,46 @@ class WakeContextBuilder:
                 if chat_info
                 else ("group" if preview_chat_id.startswith("group:") else "private")
             )
+
+            tag = f" ({idx + 1}/{n_chats})" if n_chats > 1 else ""
+            title = f"【醒来自动预览{tag}：{chat_name} ({preview_chat_id})"
+            def make_header(count: int) -> str:
+                return f"{title} · 最新 {count} 条】"
+
+            # Start with the longest suffix that could fit; verify against real rendered
+            # text (including headers, handles, names and quote/forward metadata).
+            header_budget = len(make_header(len(fetched_msgs))) + 1
+            body_budget = per_budget - header_budget
+            if body_budget <= 0:
+                continue
+            start = len(fetched_msgs) - 1
+            min_chars = len(fetched_msgs[start].content)
+            while start > 0:
+                min_chars += len(fetched_msgs[start - 1].content) + 1
+                if min_chars > body_budget:
+                    break
+                start -= 1
+            old_handle_count = len(ctx.ref_handles) if ctx is not None else 0
+            clipped: set[int] = set()
+            while True:
+                latest_msgs = fetched_msgs[start:]
+                single = len(latest_msgs) == 1
+                body = format_messages_verbatim(
+                    latest_msgs, state=self._state, db=self._db, ctx=ctx, now=now,
+                    include_msg_handles=True, horizon=self._cfg.horizon,
+                    max_line_chars=body_budget if single else None, clipped_messages=clipped,
+                )
+                if len(body) <= body_budget:
+                    break
+                if ctx is not None:
+                    ctx.discard_refs_after(old_handle_count)
+                start += 1
+            if not body:
+                continue
+            header = make_header(len(latest_msgs))
+            previewed_ids.add(preview_chat_id)
+            # A clipped row is visible and replyable, but its full text was not delivered.
+            full_msgs = latest_msgs if not clipped else [m for m in latest_msgs if m.seq not in clipped]
 
             prev_cursor = self._db.get_read_cursor(preview_chat_id)
             top_seq = latest_msgs[0].seq
@@ -597,22 +613,24 @@ class WakeContextBuilder:
                     wake_previewed=True,
                     prev_read_cursor=prev_cursor,
                 )
-                # 注意：此处先登记视口元数据，不提前写入 observed_spans / 推游标；
-                # 必须等到 SessionRunner 首次 LLM 请求真正成功返回后再提交（严格遵守“所见即所记”）。
-                if idx == 0:
+                primary = not chat_blocks
+                if primary:
                     ctx.focus_chat_id = preview_chat_id
                     ctx.focus_chat_type = chat_type
-                    # 仅主聚焦群计入默认 visited_chat_ids，避免第 2/3 群纯潜水时被无辜分摊 ROI mood_delta
-                    if preview_chat_id not in ctx.visited_chat_ids:
-                        ctx.visited_chat_ids.append(preview_chat_id)
 
-            if n_chats == 1:
-                header = f"【醒来自动预览：{chat_name} ({preview_chat_id}) · 最新 {len(latest_msgs)} 条】"
-            else:
-                header = (
-                    f"【醒来自动预览 ({idx + 1}/{n_chats})：{chat_name} ({preview_chat_id}) · 最新 {len(latest_msgs)} 条】"
-                )
+                def commit_preview(
+                    cid: str = preview_chat_id, kind: str = chat_type,
+                    bottom: int = bottom_seq, is_primary: bool = primary,
+                ) -> None:
+                    self._db.advance_read_cursor(cid, bottom)
+                    if is_primary and cid not in ctx.visited_chat_ids:
+                        ctx.visited_chat_ids.append(cid)
+                    if kind == "group":
+                        self._state.record_chat_visit(cid)
 
+                ctx.stage_observation(full_msgs, on_delivered=commit_preview)
+
+            notes: list[str] = []
             if chat_info is not None and chat_info.last_interaction_summary:
                 c_last_at = float(chat_info.last_interaction_at or 0.0)
                 not_in_preview = (
@@ -623,23 +641,18 @@ class WakeContextBuilder:
                 )
                 if not_in_preview:
                     rel = format_relative_time(c_last_at, now) if c_last_at > 0 else "之前"
-                    header += f"\n(上次在这聊过 · {rel}：{chat_info.last_interaction_summary})"
+                    notes.append(f"(上次在这聊过 · {rel}：{chat_info.last_interaction_summary})")
 
             if earlier_unread_cnt > 0:
-                header += f"\n(上面还有约 {earlier_unread_cnt} 条更早未读)"
-
-            body = format_messages_verbatim(
-                latest_msgs,
-                bot_cfg=self._cfg.bot,
-                state=self._state,
-                profiles=self._state.people,
-                db=self._db,
-                ctx=ctx,
-                now=now,
-                include_msg_handles=True,
-                horizon=self._cfg.horizon,
-            )
-            chat_blocks.append(f"{header}\n{body}")
+                notes.append(f"(上面还有约 {earlier_unread_cnt} 条更早未读)")
+            spare = per_budget - len(header) - len(body) - 1
+            for note in notes:
+                if len(note) + 1 <= spare:
+                    header += "\n" + note
+                    spare -= len(note) + 1
+            block = f"{header}\n{body}"
+            chat_blocks.append(block)
+            remaining_total_chars -= separator_chars + len(block)
 
             c_speakers: list[str] = []
             for m in reversed(latest_msgs):
@@ -651,9 +664,12 @@ class WakeContextBuilder:
                             earliest_ts_by_uid[m.sender_id] = earliest_ts
             if c_speakers:
                 per_chat_speakers.append(c_speakers)
-            q = self._build_wake_rag_query(latest_msgs, chat_name)
+            q = self._build_wake_rag_query(full_msgs, chat_name)
             if q:
                 rag_queries.append(q)
+
+        if on_chats_selected is not None and previewed_ids:
+            on_chats_selected([cid for cid in selected_ids if cid in previewed_ids])
 
         # 跨群轮询交替收集发言人，避免第 1 群独占全部 4 个发言人印象位（同一个人仍全局去重只出一次）
         interleaved_speakers: list[str] = []
@@ -683,7 +699,9 @@ class WakeContextBuilder:
             now=now,
         )
         joined = "\n\n".join(chat_blocks)
-        if brief_txt:
+        brief_budget = remaining_total_chars
+        if len(chat_blocks) == 1:
+            brief_budget = min(brief_budget, single_char_budget - len(joined))
+        if joined and brief_txt and len(brief_txt) + 2 <= brief_budget:
             joined = f"{joined}\n\n{brief_txt}"
-        previewed_ids = {cid for cid, _ in valid_chats[: len(chat_blocks)]}
         return joined, rag_queries, present_speakers, previewed_ids

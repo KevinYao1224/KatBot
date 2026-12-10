@@ -462,7 +462,7 @@ def _live_main_sections(
 
 _TURN_STAGES: tuple[str, ...] = (
     "step1",
-    "multi_turn_compact",
+    "multi_turn_history",
     "multi_turn_soft_limit",
     "no_tool_reminder",
 )
@@ -477,7 +477,7 @@ def _build_multi_turn_messages(
     draft_overrides: dict[str, str] | None,
     now: float,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """构造 Step 2+ 多轮运行时真实注入的 assistant / tool / user 样板消息（严格复刻 session.py）。"""
+    """构造追加历史模式下的示例请求；只渲染样板，不执行工具或访问供应商。"""
     if turn_stage == "step1":
         return [], []
 
@@ -507,23 +507,14 @@ def _build_multi_turn_messages(
             extra_warnings,
         )
 
-    # multi_turn_compact / multi_turn_soft_limit：严格按 session.py 滚动 Compact 定长 4 消息格式
     if is_private:
-        tool_args = {"chat_id": chat_id, "action": "up", "page": 1, "memo": "阿明私聊问新键盘，先翻前几句确认买的是哪款"}
         tool_result = (
             f"=== 向上翻屏：{chat_label} ({chat_id}) · 更早 3 条 ===\n"
             f"[m7] [{t_prev}] 阿明: 刚刷到一把 75% 铝坨坨现货，带旋钮的\n"
             f"[m8] [{t_prev}] 阿明: 只要 599 感觉很值啊\n"
             f"[m9] [{t_now}] 阿明: 已下单，现在开始自我怀疑了"
         )
-        compact_content = (
-            "【滚动工作记忆】\n"
-            "阿明私聊问新键盘，先翻前几句确认买的是哪款\n\n"
-            "【近期动作账本】\n"
-            f"S1: read_chat(up,{chat_id}) -> === 向上翻屏：{chat_label} ({chat_id})…"
-        )
     else:
-        tool_args = {"chat_id": chat_id, "action": "up", "page": 1, "memo": "摸鱼茶水间阿明拉我评理双人餐，往上翻几句看前情"}
         tool_result = (
             f"=== 向上翻屏：{chat_label} ({chat_id}) · 更早 3 条 ===\n"
             f"[m7] [{t_prev}] 小林: 外卖凑满减实在凑不齐，双人餐反而更便宜\n"
@@ -532,53 +523,30 @@ def _build_multi_turn_messages(
             "[旁路新动态]\n"
             "- [游戏开黑群] 老周 刚发了新消息：9点怪猎还差 1 人，谁来？"
         )
-        compact_content = (
-            "【滚动工作记忆】\n"
-            "摸鱼茶水间阿明拉我评理双人餐，往上翻几句看前情\n\n"
-            "【近期动作账本】\n"
-            f"S1: read_chat(up,{chat_id}) -> === 向上翻屏：{chat_label} ({chat_id})…"
-        )
 
+    def exchange(n: int, name: str, args: dict[str, Any], result: str) -> list[dict[str, Any]]:
+        call_id = f"call_preview_s{n}"
+        return [
+            {
+                "role": "assistant", "content": "",
+                "tool_calls": [{
+                    "id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": result},
+        ]
+
+    history = exchange(1, "read_chat", {"chat_id": chat_id, "action": "up"}, tool_result)
+    profile = "阿明 · 熟络；常来聊键盘，也喜欢和大家一起点外卖。"
     if turn_stage == "multi_turn_soft_limit":
         soft_trace = app.prompts.render_with_trace(
             "soft_limit_hint", {}, pack=pack, draft_overrides=draft_overrides
         )
         extra_warnings.extend(soft_trace.get("warnings") or [])
-        tool_result = tool_result + "\n\n" + soft_trace["rendered"]
-        compact_content = (
-            "【滚动工作记忆】\n"
-            f"已在{chat_label}聊了几个来回，准备再接最后一句就收尾下线\n\n"
-            "【近期动作账本】\n"
-            f"S1: read_chat(up,{chat_id}) -> === 向上翻屏：{chat_label}…\n"
-            f"S2: send_message({chat_id},凑满减能便宜那叫精打细算) -> 已发送\n"
-            f"S3: listen_chat({chat_id}) -> 收到新消息（1 条）"
-        )
-
-    call_id = "call_preview_s1"
-    return (
-        [
-            {
-                "role": "assistant",
-                "content": compact_content,
-                "tool_calls": [
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": "read_chat",
-                            "arguments": json.dumps(tool_args, ensure_ascii=False),
-                        },
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": tool_result,
-            },
-        ],
-        extra_warnings,
-    )
+        profile += "\n\n" + soft_trace["rendered"]
+    history.extend(exchange(2, "check_person", {"name_or_id": "阿明"}, profile))
+    return history, extra_warnings
 
 
 def _preview_main_scenario(
@@ -768,7 +736,7 @@ def _preview_main_scenario(
     )
 
     main_route = app.cfg.llm.route("main")
-    sim_step_index = 1 if stage == "step1" else (4 if stage == "multi_turn_soft_limit" else 2)
+    sim_step_index = 1 + sum(msg["role"] == "assistant" for msg in extra_msgs)
     sim_chat_count = 2 if not is_private else 1
     thinking_level, thinking_scene = resolve_main_thinking(
         app.cfg.thinking,
@@ -820,8 +788,8 @@ def _preview_main_scenario(
             "wake_fact": policy.wake_fact,
         },
         "payload_layout_note": (
-            "OpenAI 兼容接口中，tools 与 messages 是同级顶层字段；服务端渲染时通常将 tools 拼入静态 system 前缀（位于首条 user 消息之前），"
-            "因此 tools + system 共同组成静态 Prefix KV Cache。多轮开启滚动 Compact 时，messages 始终定长为 4 条（[system, user(wake), assistant(compact+tool_calls), tool]）。"
+            "tools 与 messages 是同级字段。短会话原样追加工具调用与结果，不会重新总结前几步；"
+            "达到配置的消息字符阈值才压缩旧轮次。前缀能否命中缓存以供应商返回的用量为准。"
         ),
         "messages": all_messages,
         "tools": tools_schema,

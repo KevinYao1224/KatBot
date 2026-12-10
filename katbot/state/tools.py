@@ -270,7 +270,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "description": "想回忆的关键词、事件线索或群友称呼"},
-                        "memo": {"type": "string", "description": "写给下一步自己的简短工作记忆"},
+                        "memo": {"type": "string", "description": "可选的本轮备忘，仅在旧记录压缩时可能保留"},
                     },
                 },
                 handler=handle_memory,

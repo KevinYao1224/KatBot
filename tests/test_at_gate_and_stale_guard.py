@@ -163,7 +163,7 @@ class AtGateAndStaleGuardTests(unittest.IsolatedAsyncioTestCase):
                     chat_id="group:A", chat_name="群A", sender_id="u4", sender_name="丁",
                     content="@你 正在聊的时候补一句", is_at_bot=True,
                 )
-                notices = app.bus.pop_notices()
+                notices = app.bus.peek_notices()
                 self.assertEqual(len(notices), 1)
                 self.assertIn("群A", notices[0])
             finally:

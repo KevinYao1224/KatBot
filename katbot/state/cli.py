@@ -32,10 +32,11 @@ from .psyche import PsycheStateManager
 _STATE_BUNDLE_TYPE = "katbot_state_bundle"
 _STATE_BUNDLE_VERSION = 3
 _STATE_LIST_SECTIONS = ("memories", "plans", "user_profiles", "roi_stats", "token_feeds", "chat_interactions")
-_PSYCHE_KEYS = (
+_V3_ORIGINAL_PSYCHE_KEYS = (
     "mood", "social_battery", "energy_calibration", "energy_reservoirs", "energy_adaptive",
-    "energy_recharging", "chatter_brake", "proactive_state", "cost_variants", "rhythm_planner",
+    "energy_recharging", "chatter_brake", "proactive_state",
 )
+_PSYCHE_KEYS = (*_V3_ORIGINAL_PSYCHE_KEYS, "cost_variants", "rhythm_planner")
 _USAGE_FIELDS = (
     "ts", "day_key", "role", "model", "prompt_tokens", "cached_tokens",
     "completion_tokens", "reasoning_tokens", "effective_tokens",
@@ -407,7 +408,7 @@ def _bundle_sections(data: dict[str, Any], replace: bool) -> tuple[int, bool, bo
         if record is not None and any(field.name not in record for field in fields(record_type)):
             raise ValueError(f"状态包区段 {key} 不完整")
     psyche = _optional_object(data, "psyche")
-    if psyche is None or set(psyche) != set(_PSYCHE_KEYS):
+    if psyche is None or set(psyche) not in (set(_V3_ORIGINAL_PSYCHE_KEYS), set(_PSYCHE_KEYS)):
         raise ValueError("状态包身心区段不完整")
     for key in _PSYCHE_KEYS:
         _optional_object(psyche, key)
@@ -549,8 +550,10 @@ def _validate_psyche(cfg: KatBotConfig, conn: KatBotDB, now: float) -> PsycheSta
         psyche.mood.evaluate(now)
         psyche.energy_engine._load_battery(now)
         psyche.energy_engine.calibrator.snapshot(now)
-        if psyche.energy_engine.planner is not None:
-            psyche.energy_engine.planner.evaluate(now)
+        planner = psyche.energy_engine.planner
+        if planner is not None:
+            planner.costs._load_state()
+            planner._parse_bout(planner._load_runtime_state(now)["bout"])
         ProactiveTopicManager(conn, cfg.energy, cfg.rhythm)._load()
     except (TypeError, ValueError, AttributeError, OverflowError) as exc:
         raise ValueError(f"身心状态无法初始化: {exc}") from exc
@@ -821,8 +824,9 @@ async def import_state_bundle_dict(
             parsed_mems = reembedded_mems
 
         # ---------- 阶段 3：单一原子事务落盘 ----------
-        with conn.atomic():
+        with conn.atomic(immediate=True):
             if replace:
+                conn.reset_memory_work(clear_sleep_queue=True)
                 conn.clear_memories(active_only=not include_inactive)
                 conn.clear_user_profiles()
                 conn.clear_state_chat_interactions()
@@ -972,18 +976,21 @@ def clear_memory_data(cfg: KatBotConfig, *, scope: str = "memory_all") -> dict[s
     """按指定范围清空数据库状态内容。"""
     db = KatBotDB(cfg.db_path)
     try:
-        removed: dict[str, int] = {}
-        if scope in ("ltm", "memory_all", "all"):
-            removed["memories"] = db.clear_memories()
-        if scope in ("profiles", "memory_all", "all"):
-            removed["user_profiles"] = db.clear_user_profiles()
-        if scope in ("handoff", "memory_all", "all"):
-            removed["handoff"] = db.clear_handoff()
-        if scope in ("plans", "memory_all", "all"):
-            removed["plans"] = db.clear_plans()
-        if scope == "all":
-            removed["messages"] = db.clear_messages_and_chats()
-        return removed
+        with db.atomic(immediate=True):
+            removed: dict[str, int] = {}
+            if scope in ("ltm", "profiles", "plans", "memory_all", "all"):
+                db.reset_memory_work(clear_sleep_queue=scope in ("memory_all", "all"))
+            if scope in ("ltm", "memory_all", "all"):
+                removed["memories"] = db.clear_memories()
+            if scope in ("profiles", "memory_all", "all"):
+                removed["user_profiles"] = db.clear_user_profiles()
+            if scope in ("handoff", "memory_all", "all"):
+                removed["handoff"] = db.clear_handoff()
+            if scope in ("plans", "memory_all", "all"):
+                removed["plans"] = db.clear_plans()
+            if scope == "all":
+                removed["messages"] = db.clear_messages_and_chats()
+            return removed
     finally:
         db.close()
 

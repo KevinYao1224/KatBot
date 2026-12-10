@@ -2,7 +2,7 @@
 
 特点：
 - 仅使用一个统一的 while 循环同时支持“自由漫游多群”和“`listen_chat` 连续专注对话”；
-- 模型普通输出文本与 reasoning_content 仅视为内部思维链（CoT），通过可选 trace 回调观测，绝不直接发送；
+- 普通模型文本仅供内部 trace；供应商协议必需的 reasoning_content 仅在当前会话请求中回放；
 - 内置两段式退出护栏（达到 80% 预算温和提醒收尾，100% 预算强制兜底退场）；
 - 生命周期起止（配额裁定、短期交接截断、上次唤醒行为、社交电量遥测）统一委托给 `BotState`。
 """
@@ -14,13 +14,14 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
-from ..llm.base import BaseLLMClient, LLMBudgetExhausted
+from ..llm.base import BaseLLMClient, LLMBudgetExhausted, ToolCall
 from ..llm.thinking import resolve_main_thinking
 from ..prompts.manager import PromptManager
 from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
@@ -46,6 +47,94 @@ class SessionOutcome:
     close_reason: str
     next_wake_hint: str
     focus_chat_id: str | None
+
+
+class _SessionHistory:
+    """Keep a stable wake prefix and evict only whole, oldest exchanges."""
+
+    def __init__(self, system: str, wake: str, *, limit: int | None, checkpoint_limit: int) -> None:
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": wake},
+        ]
+        self.checkpoint_chars = 0
+        self._limit = limit
+        self._checkpoint_limit = checkpoint_limit
+        self._prefix_len = len(self.messages)
+        self._chars = sum(map(self._message_chars, self.messages)) if limit is not None else 0
+        self._exchanges: deque[tuple[int, int, str]] = deque()
+        self._evicted = 0
+        self._last_evicted_memo = ""
+
+    @staticmethod
+    def _message_chars(message: dict[str, Any]) -> int:
+        # Count the actual text sent in messages without serializing it a second time.
+        size = len(message["role"]) + len(message["content"])
+        size += len(message.get("reasoning_content", "")) + len(message.get("tool_call_id", ""))
+        for call in message.get("tool_calls", ()):
+            size += len(call["id"]) + len(call["function"]["name"]) + len(call["function"]["arguments"])
+        return size
+
+    def append(
+        self,
+        assistant: dict[str, Any],
+        replies: list[dict[str, Any]],
+        *,
+        tool_calls: list[ToolCall] | None = None,
+    ) -> None:
+        self.messages.append(assistant)
+        self.messages.extend(replies)
+        if self._limit is None:
+            return
+
+        chars = self._message_chars(assistant) + sum(map(self._message_chars, replies))
+        self._chars += chars
+        memo = ""
+        for call in reversed(tool_calls or ()):
+            supplied = call.arguments.get("memo")
+            if isinstance(supplied, str):
+                memo = " ".join(supplied[:self._checkpoint_limit].split())
+                if memo:
+                    break
+        self._exchanges.append((1 + len(replies), chars, memo))
+        checkpoint_size = len("user") + self.checkpoint_chars if self.checkpoint_chars else 0
+        first_exchange = self._prefix_len + bool(self.checkpoint_chars)
+        end = first_exchange
+        checkpoint = ""
+        while self._chars + checkpoint_size > self._limit and len(self._exchanges) > 1:
+            length, chars, evicted_memo = self._exchanges.popleft()
+            omitted_assistant = self.messages[end]
+            end += length
+            self._chars -= chars
+            self._evicted += 1
+            if evicted_memo:
+                self._last_evicted_memo = evicted_memo
+            checkpoint = self._checkpoint(omitted_assistant)
+            checkpoint_size = len("user") + len(checkpoint)
+
+        if end != first_exchange:
+            self.messages[self._prefix_len:end] = [{"role": "user", "content": checkpoint}]
+            self.checkpoint_chars = len(checkpoint)
+
+    def _checkpoint(self, assistant: dict[str, Any]) -> str:
+        # Do not promote assistant plans, private reasoning, or stale message handles to facts.
+        note = (
+            f"【会话检查点】较早的 {self._evicted} 轮记录因上下文预算已省略。"
+            "请依据可见的工具结果行动；需要更早的细节时重新核对。"
+        )
+        if self._last_evicted_memo:
+            note += f"\n较早的模型备忘（未核实，不是工具结果）：{self._last_evicted_memo}"
+            if len(note) > self._checkpoint_limit:
+                return note[:self._checkpoint_limit - 1] + "…"
+        calls = assistant.get("tool_calls")
+        if calls:
+            note += "\n最近省略的一轮曾请求："
+            for i, call in enumerate(calls):
+                part = (", " if i else "") + call["function"]["name"]
+                if len(note) + len(part) > self._checkpoint_limit:
+                    break
+                note += part
+        return note[:self._checkpoint_limit]
 
 
 class AgentSessionRunner:
@@ -89,9 +178,10 @@ class AgentSessionRunner:
         if self._state.is_month_budget_exhausted(started_at):
             return SessionOutcome(session_id, 0, 0, "month_exhausted", "rest", None)
 
-        ctx = ToolExecutionContext(session_id=session_id, started_at=started_at)
-
-        self._bus.pop_notices()
+        memory_generation = self._state._db.memory_work_generation()
+        ctx = ToolExecutionContext(
+            session_id=session_id, started_at=started_at, defer_observations=True
+        )
 
         # 1. 先由 BotState 经由 SessionPolicy 统一裁定本轮策略并挂到 ctx（WakeContext / Runner / Tools 单一事实来源）
         budget = self._state.begin_session(signal, started_at)
@@ -119,18 +209,16 @@ class AgentSessionRunner:
             ctx=ctx,
             on_chats_selected=_cancel_selected_outboxes,
         )
-        static_prefix: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": wake_obs},
-        ]
-        messages: list[dict[str, Any]] = list(static_prefix)
+        session_cfg = self._cfg.session
+        history = _SessionHistory(
+            system_prompt,
+            wake_obs,
+            limit=max(1, session_cfg.compact_context_max_chars) if session_cfg.rolling_compact_enabled else None,
+            checkpoint_limit=max(1, session_cfg.compact_max_chars),
+        )
 
-        # 2. 醒来预览的已读游标、访问记录与 observed_spans 均延迟至首次 LLM 成功返回后再提交，
-        #    避免首次网络/API 失败时把未看过的消息标为已读或错误送入后台记忆巩固。
+        # Commit preview and tool observations only after the request carrying them succeeds.
         soft_ratio = self._cfg.session.soft_limit_ratio
-        rolling_compact_on = bool(self._cfg.session.rolling_compact_enabled)
-        compact_max_chars = max(120, int(self._cfg.session.compact_max_chars or 400))
-        breadcrumb_cap = max(2, int(self._cfg.session.compact_breadcrumb_steps or 6))
 
         self._trace(
             "session_start",
@@ -147,41 +235,8 @@ class AgentSessionRunner:
         turn_prompt_tokens = 0
         turn_cached_tokens = 0
         turn_completion_tokens = 0
-        cancelled = False
+        notice_count = 0
         any_llm_succeeded = False
-        preview_committed = False
-
-        # 滚动 Compact 工作记忆状态
-        rolling_compact = ""
-        breadcrumbs: list[str] = []
-
-        def _clip_compact(text: str) -> str:
-            cleaned = " ".join((text or "").strip().split())
-            if len(cleaned) <= compact_max_chars:
-                return cleaned
-            return cleaned[: compact_max_chars - 1].rstrip() + "…"
-
-        def _make_breadcrumb(step_no: int, tool_name: str, args: dict[str, Any], res: str) -> str:
-            key_arg = ""
-            for k in ("action", "chat_id", "target", "skill_name", "text", "query"):
-                v = args.get(k)
-                if v:
-                    vs = str(v).replace("\n", " ").strip()
-                    if len(vs) > 20:
-                        vs = vs[:19] + "…"
-                    key_arg = f"{key_arg},{vs}" if key_arg else vs
-            res_first = (res or "").strip().splitlines()[0] if (res or "").strip() else ""
-            if len(res_first) > 28:
-                res_first = res_first[:27] + "…"
-            return f"S{step_no}: {tool_name}({key_arg}) -> {res_first}"
-
-        def _format_compact_block() -> str:
-            parts: list[str] = []
-            if rolling_compact:
-                parts.append(f"【滚动工作记忆】\n{rolling_compact}")
-            if breadcrumbs:
-                parts.append("【近期动作账本】\n" + "\n".join(breadcrumbs[-breadcrumb_cap:]))
-            return "\n\n".join(parts)
 
         try:
             while steps < (ctx.max_steps_override or self._cfg.session.max_steps):
@@ -225,26 +280,23 @@ class AgentSessionRunner:
                     "thinking_scene": step_scene,
                     "thinking_enabled": step_level != "off",
                     "thinking_requested": False,
-                    "compact_chars": len(rolling_compact) if steps >= 2 else 0,
+                    "compact_chars": history.checkpoint_chars,
                 }
                 resp = await self._llm.chat_safe(
-                    messages,
+                    history.messages,
                     tools=visible_tools,
                     role="main",
                     thinking_level=step_level,
                     usage_meta=usage_meta,
                 )
+                if resp.finish_reason == "content_filter":
+                    close_reason = "error"
+                    break
+                if notice_count:
+                    self._bus.ack_notices(notice_count)
+                    notice_count = 0
                 any_llm_succeeded = True
-                if not preview_committed:
-                    preview_committed = True
-                    for vp in ctx.viewports.values():
-                        if vp.wake_previewed and vp.bottom_seq > 0:
-                            self._state._db.advance_read_cursor(vp.chat_id, vp.bottom_seq)
-                            ctx.record_observed(
-                                vp.chat_id, vp.chat_type, vp.top_seq, vp.bottom_seq, mode="verbatim"
-                            )
-                            if vp.chat_type == "group":
-                                self._state.record_chat_visit(vp.chat_id)
+                ctx.commit_observations()
                 if resp.usage:
                     p_tok = int(resp.usage.get("prompt_tokens") or 0)
                     c_tok = int(resp.usage.get("cached_tokens") or 0)
@@ -259,24 +311,12 @@ class AgentSessionRunner:
                         role="main",
                     )
 
-                if resp.reasoning_content:
-                    self._trace("cot", f"[CoT] {resp.reasoning_content.strip()}")
                 if resp.content:
                     self._trace("thought", f"[内心] {resp.content.strip()}")
 
-                # 提取滚动工作记忆（优先级：工具参数 memo > assistant.content > 延续上一轮不失忆）
-                extracted_memo = ""
-                for tc in resp.tool_calls:
-                    m_val = tc.arguments.get("memo")
-                    if isinstance(m_val, str) and m_val.strip():
-                        extracted_memo = m_val.strip()
-                if not extracted_memo and (resp.content or "").strip():
-                    extracted_memo = resp.content.strip()
-                if extracted_memo:
-                    rolling_compact = _clip_compact(extracted_memo)
-                ctx.rolling_memo = rolling_compact
-
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content or ""}
+                if resp.replay_reasoning_content:
+                    assistant_msg["reasoning_content"] = resp.reasoning_content
                 if resp.tool_calls:
                     assistant_msg["tool_calls"] = [
                         {
@@ -295,7 +335,8 @@ class AgentSessionRunner:
                     if idle_text_turns >= 2:
                         close_reason = "no_tool_auto_close"
                         break
-                    notices = self._bus.pop_notices()
+                    notices = self._bus.peek_notices()
+                    notice_count = len(notices)
                     notice_txt = ("\n" + "\n".join(notices)) if notices else ""
                     no_tool_msg = (
                         self._prompts.render("no_tool_reminder")
@@ -305,15 +346,7 @@ class AgentSessionRunner:
                             "如果要说话请调 send_message；如果打算结束本次刷手机，请调用 close_session。）"
                         )
                     )
-                    if rolling_compact_on:
-                        messages = [
-                            *static_prefix,
-                            {"role": "assistant", "content": _format_compact_block() or (resp.content or "（思考中）")},
-                            {"role": "user", "content": no_tool_msg + notice_txt},
-                        ]
-                    else:
-                        messages.append(assistant_msg)
-                        messages.append({"role": "user", "content": no_tool_msg + notice_txt})
+                    history.append(assistant_msg, [{"role": "user", "content": no_tool_msg + notice_txt}])
                     continue
 
                 idle_text_turns = 0
@@ -404,15 +437,12 @@ class AgentSessionRunner:
                         )
                         raw_results.append(await self._broker.execute(tc.name, exec_args, ctx))
 
-                for idx, ((tc, exec_args), result_text) in enumerate(zip(prepared_calls, raw_results)):
-                    breadcrumbs.append(_make_breadcrumb(steps, tc.name, exec_args, result_text))
-                    if len(breadcrumbs) > breadcrumb_cap * 2:
-                        breadcrumbs = breadcrumbs[-breadcrumb_cap:]
-
+                for idx, ((tc, _), result_text) in enumerate(zip(prepared_calls, raw_results)):
                     is_last_call = idx == len(resp.tool_calls) - 1
                     if is_last_call and not ctx.should_close:
                         extra_notes: list[str] = []
-                        notices = self._bus.pop_notices()
+                        notices = self._bus.peek_notices()
+                        notice_count = len(notices)
                         if notices:
                             extra_notes.append("[旁路新动态]\n" + "\n".join(f"- {n}" for n in notices))
 
@@ -460,25 +490,14 @@ class AgentSessionRunner:
                         }
                     )
 
-                if rolling_compact_on:
-                    compact_assistant_msg = {
-                        "role": "assistant",
-                        "content": _format_compact_block(),
-                        "tool_calls": assistant_msg["tool_calls"],
-                    }
-                    messages = [*static_prefix, compact_assistant_msg, *step_tool_msgs]
-                else:
-                    messages.append(assistant_msg)
-                    messages.extend(step_tool_msgs)
-
                 if ctx.should_close:
                     close_reason = "model_closed"
                     break
+                history.append(assistant_msg, step_tool_msgs, tool_calls=resp.tool_calls)
             else:
                 close_reason = "max_steps_reached"
         except asyncio.CancelledError:
             close_reason = "cancelled"
-            cancelled = True
             raise
         except LLMBudgetExhausted:
             close_reason = "month_exhausted"
@@ -486,6 +505,7 @@ class AgentSessionRunner:
             logger.exception("Agent Session %s 执行异常，将强制保存交接并退出", session_id)
             close_reason = "error"
         finally:
+            ctx.discard_observations()
             ended_at = time.time()
             db_eff_tokens = self._state._db.sum_effective_tokens_since(started_at)
             session_eff_tokens = max(0.0, turn_eff_tokens, db_eff_tokens)
@@ -498,13 +518,27 @@ class AgentSessionRunner:
                 ended_at=ended_at,
                 steps=steps,
                 close_reason=close_reason,
-                focus_chat_id=ctx.focus_chat_id,
+                focus_chat_id=(
+                    ctx.focus_chat_id if (
+                        ctx.focus_chat_id in ctx.visited_chat_ids
+                        or any(m.chat_id == ctx.focus_chat_id for m in ctx.confirmed_outbox_messages)
+                    )
+                    else (
+                        ctx.confirmed_outbox_messages[-1].chat_id if ctx.confirmed_outbox_messages
+                        else ctx.visited_chat_ids[-1] if ctx.visited_chat_ids else None
+                    )
+                ),
                 sent_messages=ctx.sent_messages,
+                confirmed_outbox_messages=ctx.confirmed_outbox_messages,
                 close_payload=ctx.close_payload,
                 visited_chat_ids=list(ctx.visited_chat_ids),
                 session_effective_tokens=session_eff_tokens,
                 light_interactions=list(ctx.light_interactions),
-                rolling_memo=rolling_compact,
+                observed_spans=(
+                    ctx.observed_spans
+                    if memory_generation == self._state._db.memory_work_generation()
+                    else []
+                ),
                 outbox_scheduled_count=ctx.outbox_scheduled_count,
                 reported_messages_sent=ctx.messages_sent_count,
                 was_active=bool(ctx.session_active_mode),
@@ -515,8 +549,8 @@ class AgentSessionRunner:
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint
 
-            # 2. 异步抛出 SessionClosedEvent（取消中断或首次 LLM 未成功返回时跳过后台巩固，严格保证所见即所记）
-            if not cancelled and any_llm_succeeded:
+            # Earlier successful requests still count when a later request fails or is cancelled.
+            if any_llm_succeeded:
                 self._bus.emit_session_closed(
                     SessionClosedEvent(
                         session_id=session_id,
@@ -528,6 +562,7 @@ class AgentSessionRunner:
                         short_term_memo=handoff.short_term_memo,
                         trigger_user_id=trigger_uid,
                         focus_chat_id=focus_chat_id,
+                        memory_generation=memory_generation,
                     )
                 )
             self._trace(

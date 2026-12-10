@@ -178,7 +178,7 @@ def _infer_model_family_ratios(
         return None
     if any(k in m for k in ("qwen3.8", "qwen3", "qwen-flash", "qwen-plus", "qwen-max", "qwen-turbo", "qwq")):
         return (0.1067, 3.1333, "family:qwen3")
-    if "deepseek-v4" in m:
+    if m == "deepseek-flash" or "deepseek-v4" in m:
         return (0.0200, 4.0000, "family:deepseek-v4")
     if "deepseek" in m:
         return (0.1000, 4.0000, "family:deepseek")
@@ -588,10 +588,9 @@ class SessionConfig:
     max_listen_calls_group: int = 1  # v1.9.0 普通群聊单轮 listen_chat 硬限次（防副轨退化为逐条轮询）
     max_listen_calls_private: int = 3  # 私聊/管理员 1v1 单轮 listen_chat 上限
     stale_check_threshold: int = 35  # 思考期间同群暴涨超过该条数触发过时提醒（宽松兜底；0 表示关闭，带 reply_to 豁免）
-    # v1.8.0 滚动 Compact 定长循环
-    rolling_compact_enabled: bool = True  # 开启后每步固定 4 消息窗口（静态前缀高缓存 + 滚动 Compact 摘要），O(N^2)->O(N)
-    compact_max_chars: int = 400  # 每步滚动工作记忆字符硬上限（略宽裕，保护语境连贯）
-    compact_breadcrumb_steps: int = 6  # 程序自动维护的近期动作流水最大步数
+    rolling_compact_enabled: bool = True  # 达到上下文大小阈值时才压缩较早的完整回合
+    compact_context_max_chars: int = 24_000  # 消息文本大小阈值（含系统/唤醒前缀、工具调用/结果和回放的思考）
+    compact_max_chars: int = 400  # 压缩后会话检查点的字数上限
     dynamic_thinking_enabled: bool = False  # 已弃用（仅保留读取兼容；思考档位统一改由 [thinking] 场景策略控制）
     active_window_token_budget: int = 35_000  # 单次 ACTIVE 水群窗口软预算上限（超额自然收尾回 RESTING）
 

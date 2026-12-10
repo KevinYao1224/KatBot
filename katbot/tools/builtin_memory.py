@@ -46,7 +46,7 @@ def register_skill_tool(broker: ToolBroker, *, skills: SkillManager) -> None:
                 "type": "object",
                 "properties": {
                     "skill_name": {"type": "string", "description": "要加载的技能名称（来自醒来时的技能目录）"},
-                    "memo": {"type": "string", "description": "写给下一步自己的简短工作记忆"},
+                    "memo": {"type": "string", "description": "可选的本轮备忘，仅在旧记录压缩时可能保留"},
                 },
                 "required": ["skill_name"],
             },

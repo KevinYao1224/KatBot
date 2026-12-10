@@ -194,3 +194,4 @@ class SessionClosedEvent:
     short_term_memo: str = ""
     trigger_user_id: str | None = None
     focus_chat_id: str | None = None
+    memory_generation: int | None = None

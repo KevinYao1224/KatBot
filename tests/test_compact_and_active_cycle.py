@@ -1,10 +1,4 @@
-"""KatBot v1.8.0 专项端到端测试：
-1. 滚动 Compact 定长 4 消息循环（O(N) 线性不膨胀、静态前缀 KV Cache 稳定性、3 层防失忆兜底 + 动作账本）；
-2. 模型自主按需单步 Thinking（Step 1 永关、think_next=true 单步开并自动复位、memory/skim 默认关思考、多厂商 payload 映射）；
-3. 小时池抗锯齿滞回充电锁（5% 进充电 -> 70% 出关、阻断普通@/心跳但放行开发者私聊&群@、日/月末上级余量防锁死、投喂/调试台解锁）；
-4. 拟人化 RESTING ⇄ ACTIVE 水群周期循环（充沛+热聊/周期自动触发 ACTIVE_CYCLE、冷场心跳退出、单次活跃预算上限）；
-5. 细粒度 Token 归因与思考统计（token_usage 新列 + get_token_analytics + WebUI /api/analytics）。
-"""
+"""Session history, thinking, active-cycle budgets, and usage analytics regressions."""
 
 from __future__ import annotations
 
@@ -14,14 +8,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any
 
 from katbot.app import KatBotApp
 from katbot.config import (
     BotIdentityConfig,
     KatBotConfig,
     LLMConfig,
-    LLMRouteConfig,
     PromptsConfig,
     TransportConfig,
     WebUIConfig,
@@ -66,127 +58,165 @@ class V180FeaturesTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
-    async def test_1_rolling_compact_fixed_window_and_scene_thinking_baseline(self) -> None:
-        """验证滚动 Compact 固定 4 消息窗口（不线性累积）、memo 硬截断、动作账本、以及场景思考基准（忽略旧 think_next）。"""
-        cfg = _make_v180_config(self._tmp_dir / "t1", self._repo_root)
+    async def test_short_history_keeps_evidence_through_no_tool_retry(self) -> None:
+        cfg = _make_v180_config(self._tmp_dir / "short", self._repo_root)
         cfg.session.rolling_compact_enabled = True
-        cfg.session.compact_max_chars = 160
-
-        long_memo = "我在摸鱼群看到大家讨论周末去吃火锅还是烤肉，小明说七点集合，小红刚才艾特了我。" * 6
+        cfg.thinking.multi_chat = ""
+        cfg.memory.enable_background_consolidation = False
+        cfg.memory.wake_rag_enabled = False
+        old_text = "原计划七点吃火锅"
+        correction = "更正：餐厅改约八点了"
+        sent = "收到，那就八点见"
         llm = MockLLMClient(
             scripted_responses=[
-                # Step 1 (enable_thinking 必须为 False): 打开群聊并请求下步开启 thinking
                 LLMResponse(
-                    content="先点开摸鱼群看看",
+                    content="先看看原来的约定",
+                    reasoning_content="别的供应商的思考不能写入历史",
                     tool_calls=[
-                        ToolCall(
-                            "c1",
-                            "read_chat",
-                            {
-                                "action": "open",
-                                "chat_id": "group:1001",
-                                "memo": long_memo,
-                                "think_next": True,
-                            },
-                        )
+                        ToolCall("original", "read_chat", {
+                            "action": "open", "chat_id": "group:1001", "think_next": False,
+                        })
                     ],
-                    usage={"prompt_tokens": 1600, "cached_tokens": 0, "completion_tokens": 80, "reasoning_tokens": 0},
                 ),
-                # Step 2 (enable_thinking 必须为 True): 发送消息，不设 think_next -> 下步自动复位为 False
                 LLMResponse(
-                    content="",  # 测试空 content 时也能通过 memo 兜底
-                    reasoning_content="仔细分辨语境，小红确实在问我去不去",
-                    tool_calls=[
-                        ToolCall(
-                            "c2",
-                            "send_message",
-                            {
-                                "chat_id": "group:1001",
-                                "text": "七点火锅挺香的，去凑个热闹",
-                                "memo": "已回复小红说七点去吃火锅，准备收尾",
-                            },
-                        )
-                    ],
-                    usage={"prompt_tokens": 2100, "cached_tokens": 1500, "completion_tokens": 260, "reasoning_tokens": 180},
+                    content="再确认另一边有没有改时间",
+                    tool_calls=[ToolCall("correction", "read_chat", {"action": "open", "chat_id": "group:1002"})],
                 ),
-                # Step 3 (enable_thinking 必须已自动复位为 False): 查看笔记板（空 memo & 空 content -> 延续上轮不失忆）
+                LLMResponse(content="也许应该告诉她我会七点到"),
                 LLMResponse(
-                    content="",
-                    tool_calls=[ToolCall("c3", "memory", {"action": "list"})],
-                    usage={"prompt_tokens": 2050, "cached_tokens": 1500, "completion_tokens": 60, "reasoning_tokens": 0},
+                    content="根据改期消息确认八点",
+                    tool_calls=[ToolCall("send", "send_message", {"chat_id": "group:1001", "text": sent})],
                 ),
-                # Step 4 (enable_thinking 仍为 False): 正常收尾
-                LLMResponse(
-                    content="收尾休息",
-                    tool_calls=[
-                        ToolCall(
-                            "c4",
-                            "close_session",
-                            {"short_term_memo": "回复了小红火锅邀约", "session_vibe": "good", "next_mode": "rest"},
-                        )
-                    ],
-                    usage={"prompt_tokens": 2020, "cached_tokens": 1500, "completion_tokens": 70, "reasoning_tokens": 0},
-                ),
+                LLMResponse(content="这段内心话不是交接备忘", tool_calls=[ToolCall("close", "close_session")]),
             ]
         )
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
         try:
             app.db.append_message(
-                Message(chat_id="group:1001", chat_type="group", sender_id="u2", sender_name="小红", content="@Kat 七点吃火锅去不去", is_at_bot=True),
+                Message(chat_id="group:1001", chat_type="group", sender_id="u2",
+                        sender_name="小红", content=old_text, is_at_bot=True),
                 chat_name="摸鱼群",
             )
-            outcome = await app.trigger_manual_wake(
-                reason=WakeReason.AT_BOT,
-                summary="小红 在 摸鱼群 @ 了你",
-                chat_id="group:1001",
+            app.db.append_message(
+                Message(chat_id="group:1002", chat_type="group", sender_id="u3",
+                        sender_name="小明", content=correction),
+                chat_name="聚餐群",
             )
+            outcome = await app.trigger_manual_wake(reason=WakeReason.AT_BOT, chat_id="group:1001")
             self.assertEqual(outcome.close_reason, "model_closed")
-            self.assertEqual(outcome.steps, 4)
+            self.assertEqual([item["text"] for item in transport.sent_log], [sent])
+            self.assertIn(sent, app.state.short_term.load_handoff().short_term_memo)
 
-            main_calls = [c for c in llm.call_history if c["role"] == "main"]
-            self.assertEqual(len(main_calls), 4)
+            calls = [call for call in llm.call_history if call["role"] == "main"]
+            self.assertEqual([call["thinking_level"] for call in calls], ["low"] * 5)
+            self.assertEqual([call["usage_meta"]["compact_chars"] for call in calls], [0] * 5)
+            requests = [call["messages"] for call in calls]
+            self.assertEqual([len(msgs) for msgs in requests], [2, 4, 6, 8, 10])
+            for earlier, later in zip(requests, requests[1:]):
+                self.assertEqual(later[:len(earlier)], earlier)
 
-            # 1. 验证场景化思考基准：单群非活跃唤醒全步默认 low（不再依赖模型 think_next 切换）
-            self.assertEqual(
-                [c["thinking_level"] for c in main_calls],
-                ["low", "low", "low", "low"],
-            )
-            self.assertEqual(
-                [c["enable_thinking"] for c in main_calls],
-                [True, True, True, True],
-            )
-            self.assertEqual(
-                [c["usage_meta"]["thinking_requested"] for c in main_calls],
-                [False, False, False, False],
-            )
-
-            # 2. 验证固定窗口长度：Step 1 = 2 条消息，Step 2/3/4 全部严格固定为 4 条消息（绝不平方膨胀）
-            self.assertEqual(len(main_calls[0]["messages"]), 2)
-            for k in (1, 2, 3):
-                msgs = main_calls[k]["messages"]
-                self.assertEqual(len(msgs), 4)
-                # 静态前缀 msg[0] & msg[1] 与 Step 1 字节完全一致（最大化 KV Cache 命中）
-                self.assertEqual(msgs[0], main_calls[0]["messages"][0])
-                self.assertEqual(msgs[1], main_calls[0]["messages"][1])
-                self.assertEqual(msgs[2]["role"], "assistant")
-                self.assertEqual(msgs[3]["role"], "tool")
-
-            # 3. 验证 memo 硬截断（<= 160 字）与动作账本
-            step2_compact = main_calls[1]["messages"][2]["content"]
-            self.assertIn("【滚动工作记忆】", step2_compact)
-            self.assertIn("【近期动作账本】", step2_compact)
-            self.assertIn("S1: read_chat(", step2_compact)
-            memo_line = step2_compact.split("【滚动工作记忆】\n", 1)[1].split("\n\n【近期动作账本】", 1)[0]
-            self.assertLessEqual(len(memo_line), 160)
-
-            # 4. 验证 Step 3 空 memo & 空 content 时，Step 4 仍延续了 Step 2 的滚动记忆（不失忆）
-            step4_compact = main_calls[3]["messages"][2]["content"]
-            self.assertIn("已回复小红说七点去吃火锅", step4_compact)
-            self.assertIn("S2: send_message(", step4_compact)
-            self.assertIn("S3: memory(", step4_compact)
+            retry = requests[3]
+            self.assertEqual(retry[2]["content"], "先看看原来的约定")
+            self.assertNotIn("reasoning_content", retry[2])
+            for index, call_id, evidence in ((2, "original", old_text), (4, "correction", correction)):
+                tool_call = retry[index]["tool_calls"][0]
+                self.assertEqual(tool_call["id"], call_id)
+                self.assertEqual(tool_call["function"]["name"], "read_chat")
+                self.assertEqual(json.loads(tool_call["function"]["arguments"])["action"], "open")
+                self.assertEqual(retry[index + 1]["tool_call_id"], call_id)
+                self.assertIn(evidence, retry[index + 1]["content"])
+            self.assertEqual(retry[6], {"role": "assistant", "content": "也许应该告诉她我会七点到"})
+            self.assertEqual(retry[7]["role"], "user")
+            self.assertEqual(retry[7]["content"], app.prompts.render("no_tool_reminder"))
         finally:
             await app.stop()
+
+    async def test_threshold_counts_reasoning_and_evicts_whole_parallel_exchanges(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(compaction=enabled):
+                cfg = _make_v180_config(self._tmp_dir / f"threshold_{enabled}", self._repo_root)
+                cfg.session.rolling_compact_enabled = enabled
+                cfg.session.compact_context_max_chars = 24_000
+                cfg.session.compact_max_chars = 120
+                cfg.memory.enable_background_consolidation = False
+                cfg.memory.wake_rag_enabled = False
+                reasoning = " \n只在官方思考协议中回放\n" + "x" * cfg.session.compact_context_max_chars + " \n"
+                old_memo = "重新确认旅行安排" + "旧" * 500
+                sent = "收到了最终消息"
+                llm = MockLLMClient(
+                    scripted_responses=[
+                        LLMResponse(
+                            content="应该先看旧群",
+                            reasoning_content=reasoning,
+                            replay_reasoning_content=True,
+                            tool_calls=[
+                                ToolCall("old-a", "read_chat", {
+                                    "action": "open", "chat_id": "group:1001", "memo": old_memo,
+                                }),
+                                ToolCall("old-b", "read_chat", {"action": "open", "chat_id": "group:1002"}),
+                            ],
+                        ),
+                        LLMResponse(
+                            content="现在并排看两个群",
+                            replay_reasoning_content=True,
+                            tool_calls=[
+                                ToolCall("latest-a", "read_chat", {
+                                    "action": "open", "chat_id": "group:1001", "memo": "尚未省略的备忘",
+                                }),
+                                ToolCall("latest-b", "read_chat", {"action": "open", "chat_id": "group:1002"}),
+                            ],
+                        ),
+                        LLMResponse(
+                            content="把这段未执行的意图当成历史事实是错的",
+                            tool_calls=[ToolCall("send", "send_message", {
+                                "chat_id": "group:1001", "text": sent, "and_close": True,
+                            })],
+                        ),
+                    ],
+                )
+                app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+                try:
+                    for pos, text in ((1, "甲群的最新消息"), (2, "乙群的最新消息")):
+                        app.db.append_message(
+                            Message(chat_id=f"group:100{pos}", chat_type="group", sender_id=f"u{pos}",
+                                    sender_name=f"群友{pos}", content=text, is_at_bot=pos == 1),
+                            chat_name=f"群{pos}",
+                        )
+                    outcome = await app.trigger_manual_wake(reason=WakeReason.AT_BOT, chat_id="group:1001")
+                    self.assertEqual(outcome.close_reason, "model_closed")
+                    self.assertIn(sent, app.state.short_term.load_handoff().short_term_memo)
+                    self.assertNotIn("重新确认旅行安排", app.state.short_term.load_handoff().short_term_memo)
+                    calls = [call for call in llm.call_history if call["role"] == "main"]
+                    first, second, third = (call["messages"] for call in calls)
+                    self.assertEqual(second[:2], first)
+                    self.assertEqual(second[2]["reasoning_content"], reasoning)
+                    self.assertEqual([msg["tool_call_id"] for msg in second[3:]], ["old-a", "old-b"])
+                    self.assertEqual(calls[1]["usage_meta"]["compact_chars"], 0)
+
+                    self.assertEqual(third[:2], first)
+                    assistant, tool_a, tool_b = third[-3:]
+                    self.assertEqual(assistant["content"], "现在并排看两个群")
+                    self.assertEqual(assistant["reasoning_content"], "")
+                    self.assertEqual([call["id"] for call in assistant["tool_calls"]], ["latest-a", "latest-b"])
+                    self.assertEqual([tool_a["tool_call_id"], tool_b["tool_call_id"]], ["latest-a", "latest-b"])
+                    self.assertIn("甲群的最新消息", tool_a["content"])
+                    self.assertIn("乙群的最新消息", tool_b["content"])
+                    if enabled:
+                        self.assertEqual(len(third), 6)
+                        self.assertEqual(third[2]["role"], "user")
+                        self.assertIn("【会话检查点】", third[2]["content"])
+                        self.assertNotIn("应该先看旧群", third[2]["content"])
+                        self.assertNotIn("只在官方思考协议中回放", third[2]["content"])
+                        self.assertIn("较早的模型备忘（未核实，不是工具结果）：重新确认旅行安排", third[2]["content"])
+                        self.assertNotIn("尚未省略的备忘", third[2]["content"])
+                        self.assertLessEqual(len(third[2]["content"]), cfg.session.compact_max_chars)
+                        self.assertEqual(calls[2]["usage_meta"]["compact_chars"], len(third[2]["content"]))
+                    else:
+                        self.assertEqual(third[:-3], second)
+                        self.assertEqual(calls[2]["usage_meta"]["compact_chars"], 0)
+                finally:
+                    await app.stop()
 
     async def test_2_openai_client_thinking_modes_and_subagent_defaults(self) -> None:
         """验证多厂商 Thinking 映射（Qwen3/OpenAI/none）与 memory/skim 子模型默认关闭 Thinking。"""

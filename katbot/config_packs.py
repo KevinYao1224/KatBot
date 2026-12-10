@@ -173,8 +173,8 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "max_listen_calls_private",
         "stale_check_threshold",
         "rolling_compact_enabled",
+        "compact_context_max_chars",
         "compact_max_chars",
-        "compact_breadcrumb_steps",
         "dynamic_thinking_enabled",
         "active_window_token_budget",
     ),
@@ -621,9 +621,9 @@ def apply_sanitized_payload_to_config(
             elif sec == "session" and f == "soft_limit_ratio":
                 coerced = max(0.3, min(0.95, float(coerced)))
             elif sec == "session" and f == "compact_max_chars":
-                coerced = max(120, min(1500, int(coerced)))
-            elif sec == "session" and f == "compact_breadcrumb_steps":
-                coerced = max(2, min(20, int(coerced)))
+                coerced = max(1, min(1500, int(coerced)))
+            elif sec == "session" and f == "compact_context_max_chars":
+                coerced = max(1, min(1_000_000, int(coerced)))
             elif sec == "session" and f == "active_window_token_budget":
                 coerced = max(5_000, min(500_000, int(coerced)))
             elif sec == "energy" and f == "recharge_enter_pct":

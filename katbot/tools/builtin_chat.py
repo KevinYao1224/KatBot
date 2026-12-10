@@ -142,6 +142,8 @@ def format_messages_verbatim(
     now: float | None = None,
     include_msg_handles: bool = False,
     horizon: HorizonConfig | None = None,
+    max_line_chars: int | None = None,
+    clipped_messages: set[int] | None = None,
 ) -> str:
     """将消息格式化为贴近真实 QQ 屏幕阅读感的原文行（不暴露内部 ID，支持引用预览与合并转发句柄）。"""
     current = now if now is not None else time.time()
@@ -159,6 +161,7 @@ def format_messages_verbatim(
 
     lines: list[str] = []
     for m in messages:
+        old_handle_count = len(ctx.ref_handles) if max_line_chars is not None and ctx is not None else 0
         speaker = _speaker_label(m)
         clock = format_clock_time(m.created_at)
         age_hint = ""
@@ -200,6 +203,7 @@ def format_messages_verbatim(
         # 2. 合并转发句柄（保留 [合并转发(N条)] 展示并附加可查看句柄 #f1）
         content_txt = m.content
         forwards = meta.get("forwards")
+        forward_tags: list[str] = []
         if isinstance(forwards, list) and forwards and ctx is not None:
             for idx, f_entry in enumerate(forwards):
                 if not isinstance(f_entry, dict):
@@ -220,6 +224,9 @@ def format_messages_verbatim(
                 )
                 target_tag = f"[合并转发({cnt}条)]" if cnt > 0 else "[合并转发]"
                 tagged = f"[合并转发({cnt}条) | #{h}]" if cnt > 0 else f"[合并转发 | #{h}]"
+                if max_line_chars is not None:
+                    forward_tags.append(tagged)
+                    continue
                 if target_tag in content_txt:
                     content_txt = content_txt.replace(target_tag, tagged, 1)
                 elif "[合并转发]" in content_txt:
@@ -237,7 +244,20 @@ def format_messages_verbatim(
             msg_handle_tag = f"[{mh}] "
 
         mark = ">>> " if (highlight_seq is not None and m.seq == highlight_seq) else ""
-        lines.append(f"{mark}{msg_handle_tag}[{clock}{age_hint}] {speaker}{at_tag}: {reply_prefix}{content_txt}")
+        prefix = f"{mark}{msg_handle_tag}[{clock}{age_hint}] {speaker}{at_tag}: {reply_prefix}"
+        if max_line_chars is not None:
+            suffix = f" {' '.join(forward_tags)}" if forward_tags else ""
+            content_budget = max_line_chars - len(prefix) - len(suffix)
+            if content_budget < 0 or (len(content_txt) > content_budget and content_budget < 2):
+                if ctx is not None:
+                    ctx.discard_refs_after(old_handle_count)
+                continue
+            if len(content_txt) > content_budget:
+                content_txt = content_txt[:content_budget - 1] + "…"
+                if clipped_messages is not None:
+                    clipped_messages.add(m.seq)
+            content_txt += suffix
+        lines.append(prefix + content_txt)
     return "\n".join(lines)
 
 
@@ -403,11 +423,39 @@ def register_chat_tools(
             return None, _SKIM_FAILED
         return impression, ""
 
+    def _observe(
+        ctx: ToolExecutionContext,
+        messages: list[Message],
+        *,
+        mode: str = "verbatim",
+        contiguous: bool = True,
+        advance: bool = False,
+        visit: tuple[str, str] | None = None,
+    ) -> None:
+        def commit() -> None:
+            if advance:
+                db.advance_read_cursor(messages[-1].chat_id, messages[-1].seq)
+            if visit is not None:
+                cid, kind = visit
+                if cid not in ctx.visited_chat_ids:
+                    ctx.visited_chat_ids.append(cid)
+                if state is not None and kind == "group":
+                    state.record_chat_visit(cid)
+
+        ctx.stage_observation(
+            messages, mode=mode, contiguous=contiguous,
+            on_delivered=commit if advance or visit is not None else None,
+        )
+
     async def _skim_messages_with_subagent(
         chat_id: str, chat_name: str, msgs: list[Message], ctx: ToolExecutionContext
     ) -> tuple[str | None, str]:
         start_seq, end_seq = msgs[0].seq, msgs[-1].seq
-        cached = db.get_skim_cache(chat_id, start_seq, end_seq)
+        # An endpoint cache entry represents the whole chat range, never a sparse subset.
+        whole_range = len(msgs) == end_seq - start_seq + 1 or len(
+            db.get_messages_range(chat_id, start_seq, end_seq, limit=len(msgs) + 1)
+        ) == len(msgs)
+        cached = db.get_skim_cache(chat_id, start_seq, end_seq) if whole_range else None
         if cached:
             return cached, ""
         if state is not None and not state.allow_skim_llm():
@@ -416,7 +464,7 @@ def register_chat_tools(
         impression, reason = await _skim_transcript(
             f"以下是【{chat_name}】的一段历史聊天记录（共 {len(msgs)} 条）：\n\n{raw_transcript}", ctx
         )
-        if impression is not None:
+        if impression is not None and whole_range:
             db.set_skim_cache(chat_id, start_seq, end_seq, impression)
         return impression, reason
 
@@ -437,7 +485,7 @@ def register_chat_tools(
 
         # v1.9.0 新 Session 点开某群时，取消该群尚未发出的旧 Outbox 草稿（避免新旧回合交叉错乱）
         if outbox is not None:
-            outbox.cancel_chat(chat_id, reason="superseded")
+            outbox.cancel_chat(chat_id, reason="superseded", keep_session_id=ctx.session_id)
 
         existing_vp = ctx.viewports.get(chat_id)
         prev_cursor = (
@@ -449,6 +497,7 @@ def register_chat_tools(
         if not latest_msgs:
             ctx.focus_chat_id = chat_id
             ctx.focus_chat_type = chat_type
+            _observe(ctx, [], visit=(chat_id, chat_type))
             return f"打开了【{chat_name}】，里面目前还没有任何消息。"
 
         top_seq = latest_msgs[0].seq
@@ -470,9 +519,6 @@ def register_chat_tools(
 
         total_unread_at_open = db.count_messages_after(chat_id, prev_cursor, exclude_self=True)
 
-        # 模拟真人点进聊天窗口：红点随即清零
-        db.advance_read_cursor(chat_id, bottom_seq)
-
         # 建立/刷新当前 Session 的屏幕视口指针，并登记“已实际看到的区间”
         ctx.viewports[chat_id] = ChatViewport(
             chat_id=chat_id,
@@ -483,13 +529,8 @@ def register_chat_tools(
             earlier_unread_end_seq=earlier_end,
             initial_unread_count=total_unread_at_open,
         )
-        ctx.record_observed(chat_id, chat_type, top_seq, bottom_seq, mode="verbatim")
         ctx.focus_chat_id = chat_id
         ctx.focus_chat_type = chat_type
-        if chat_id not in ctx.visited_chat_ids:
-            ctx.visited_chat_ids.append(chat_id)
-        if state is not None and chat_type == "group":
-            state.record_chat_visit(chat_id)
 
         header = f"【{chat_name} ({chat_id})】"
         if earlier_unread_cnt > 0:
@@ -513,6 +554,7 @@ def register_chat_tools(
             brief_txt = people_mgr.format_briefs_for_speakers(speaker_ids)
             if brief_txt:
                 briefs = f"\n\n{brief_txt}"
+        _observe(ctx, latest_msgs, advance=True, visit=(chat_id, chat_type))
         return f"{header}\n最新 {len(latest_msgs)} 条消息：\n{body}{briefs}"
 
     # ------------------------------------------------------------------
@@ -558,7 +600,7 @@ def register_chat_tools(
         # 近景层：返回清晰原文，向上推进视口指针
         vp.top_seq = older[0].seq
         vp.wake_previewed = False
-        ctx.record_observed(chat_id, vp.chat_type, older[0].seq, older[-1].seq, mode="verbatim")
+        _observe(ctx, older)
         return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, now=now, include_msg_handles=True, horizon=cfg.horizon)}"
 
     # ------------------------------------------------------------------
@@ -574,7 +616,6 @@ def register_chat_tools(
 
         chat_info = db.get_chat(chat_id)
         chat_name = chat_info.name if chat_info else chat_id
-        chat_type = chat_info.chat_type if chat_info else "group"
         target = str(args.get("target") or "earlier_unread").strip()
         now = time.time()
         _near_m, _near_a, eff_mid_msgs, eff_mid_age = _compute_effective_horizon(
@@ -611,11 +652,16 @@ def register_chat_tools(
         impression, reason = await _skim_messages_with_subagent(chat_id, chat_name, msgs, ctx)
         if impression is None:
             return reason
-        if vp is not None:
-            vp.earlier_unread_start_seq = 0
-            vp.earlier_unread_end_seq = 0
-            vp.wake_previewed = False
-        ctx.record_observed(chat_id, chat_type, msgs[0].seq, msgs[-1].seq, mode="skim")
+        def consume_earlier_unread() -> None:
+            if vp is not None:
+                vp.earlier_unread_start_seq = 0
+                vp.earlier_unread_end_seq = 0
+                vp.wake_previewed = False
+
+        ctx.stage_observation(
+            msgs, mode="skim", contiguous=False,
+            on_delivered=consume_earlier_unread if vp is not None else None,
+        )
         span_time = format_relative_time(msgs[0].created_at, now)
         return f"【快速扫过 {chat_name} ({span_time} 附近，约 {len(msgs)} 条) 的大概印象】\n{impression}"
 
@@ -640,6 +686,7 @@ def register_chat_tools(
         hits = db.search_recent_messages(chat_id, keyword, min_seq=min_seq, min_ts=min_ts, limit=8)
         if not hits:
             return f"最近这阵子的聊天里没翻到关于 '{keyword}' 的消息，更早的也翻不到了。"
+        _observe(ctx, hits, contiguous=False)
         return f"在最近聊天里扫到几条带 '{keyword}' 的片段：\n{_format_messages_verbatim(hits, bot_cfg=cfg.bot, state=state, profiles=people_mgr, now=now)}"
 
     # ------------------------------------------------------------------
@@ -762,11 +809,7 @@ def register_chat_tools(
             req_next_mode = _default_close_next_mode(
                 ctx, enter_active=bool(args.get("enter_active", False))
             )
-        close_memo = (
-            str(args.get("short_term_memo") or "").strip()
-            or str(ctx.rolling_memo or "").strip()
-            or default_memo
-        )
+        close_memo = str(args.get("short_term_memo") or "").strip() or default_memo
         ctx.should_close = True
         ctx.close_payload = {
             "short_term_memo": close_memo,
@@ -838,10 +881,7 @@ def register_chat_tools(
             if new_cnt >= stale_thresh:
                 latest_fresh = db.get_latest_messages(chat_id, 6)
                 vp.bottom_seq = latest_fresh[-1].seq
-                db.advance_read_cursor(chat_id, vp.bottom_seq)
-                ctx.record_observed(
-                    chat_id, vp.chat_type, latest_fresh[0].seq, latest_fresh[-1].seq, mode="verbatim"
-                )
+                _observe(ctx, latest_fresh, advance=True)
                 return (
                     f"刚刚想发消息前，群里又突然刷了 {new_cnt} 条新消息，话题可能变了。"
                     f"先看看最新几句再决定要不要发（若确定仍要发可带 force=true）：\n"
@@ -1095,15 +1135,14 @@ def register_chat_tools(
 
         # 有 PacedOutbox 且 >=2 条：交由 Plane 1 异步拟人错峰发射；否则同步即时执行
         if outbox is not None and len(planned_items) >= 2:
-            enqueued = outbox.enqueue_batch(planned_items)
+            enqueued = outbox.enqueue_batch(
+                planned_items, on_message_delivered=ctx.confirmed_outbox_messages.append
+            )
             text_items = [it for it in planned_items if it.kind == "message"]
             ctx.messages_sent_count += len(text_items)
             ctx.outbox_scheduled_count += enqueued
             for it in text_items:
                 ctx.sent_count_by_chat[it.chat_id] = ctx.sent_count_by_chat.get(it.chat_id, 0) + 1
-            for it in planned_items:
-                if it.chat_id not in ctx.visited_chat_ids:
-                    ctx.visited_chat_ids.append(it.chat_id)
             focus_item = text_items[-1] if text_items else planned_items[-1]
             ctx.focus_chat_id = focus_item.chat_id
             ctx.focus_chat_type = focus_item.chat_type
@@ -1311,16 +1350,26 @@ def register_chat_tools(
         chat_type = chat_info.chat_type if chat_info else "group"
         chat_name = chat_info.name if chat_info else chat_id
 
+        def show_messages(messages: list[Message], heading: str) -> str:
+            bottom = messages[-1].seq
+            if vp is not None:
+                vp.bottom_seq = max(vp.bottom_seq, bottom)
+            else:
+                ctx.viewports[chat_id] = ChatViewport(chat_id, chat_type, messages[0].seq, bottom)
+            ctx.focus_chat_id = chat_id
+            ctx.focus_chat_type = chat_type
+            _observe(ctx, messages, contiguous=False, advance=True, visit=(chat_id, chat_type))
+            body = _format_messages_verbatim(
+                messages, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db,
+                ctx=ctx, include_msg_handles=True, horizon=cfg.horizon,
+            )
+            return f"【{chat_name}】{heading}：{elevated_note}\n{body}"
+
         # 若在调用 listen_chat 前瞬间就已经有新消息进来，立刻返回（仍计入本轨一次防逐条轮询退化）
         already_new = [m for m in db.get_messages_after(chat_id, after_seq, limit=20) if not m.is_self]
         if already_new:
             _charge_listen_call()
-            new_bottom = already_new[-1].seq
-            db.advance_read_cursor(chat_id, new_bottom)
-            if vp is not None:
-                vp.bottom_seq = max(vp.bottom_seq, new_bottom)
-            ctx.record_observed(chat_id, chat_type, already_new[0].seq, new_bottom, mode="verbatim")
-            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：{elevated_note}\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True, horizon=cfg.horizon)}"
+            return show_messages(already_new, f"刚进来 {len(already_new)} 条新消息")
 
         # 挂起等待新消息或高优先级旁路打断（被旁路打断时不白扣本轨盯屏次数）
         outcome = await bus.wait_for_chat_or_interrupt(chat_id, timeout=wait_sec)
@@ -1338,21 +1387,7 @@ def register_chat_tools(
         if not fresh:
             return f"【{chat_name}】刚才好像闪了一下，但没看到新的有效文字消息。{elevated_note}"
 
-        new_bottom = fresh[-1].seq
-        db.advance_read_cursor(chat_id, new_bottom)
-        if vp is not None:
-            vp.bottom_seq = max(vp.bottom_seq, new_bottom)
-        else:
-            ctx.viewports[chat_id] = ChatViewport(
-                chat_id=chat_id,
-                chat_type=chat_type,
-                top_seq=fresh[0].seq,
-                bottom_seq=new_bottom,
-            )
-        ctx.record_observed(chat_id, chat_type, fresh[0].seq, new_bottom, mode="verbatim")
-        ctx.focus_chat_id = chat_id
-        ctx.focus_chat_type = chat_type
-        return f"【{chat_name}】收到 {len(fresh)} 条新消息：{elevated_note}\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True, horizon=cfg.horizon)}"
+        return show_messages(fresh, f"收到 {len(fresh)} 条新消息")
 
     # ------------------------------------------------------------------
     # Tool 8: close_session —— 主动退出本次清醒周期（v1.8.2：备忘可选 + 支持 1 步顺手贴表情/回戳）
@@ -1518,10 +1553,10 @@ def register_chat_tools(
                 impression, reason = await _skim_messages_with_subagent(chat_id, chat_name, around, ctx)
                 if impression is None:
                     return reason
-                ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="skim")
+                _observe(ctx, around, mode="skim")
                 return f"【引用原话 #{raw_ref} 前后文速览（{format_relative_time(quoted_msg.created_at, now)}，共 {len(around)} 条）】\n{impression}"
 
-            ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="verbatim")
+            _observe(ctx, around)
             rendered = _format_messages_verbatim(
                 around,
                 bot_cfg=cfg.bot,
@@ -1668,7 +1703,7 @@ def register_chat_tools(
                         },
                         "memo": {
                             "type": "string",
-                            "description": "写给下一步自己的简短滚动工作记忆（多步执行时保留关键上下文）",
+                            "description": "可选的本轮备忘；旧记录压缩时可能保留为未核实线索，不会传给下次醒来",
                         },
                     },
                     "required": ["action"],
@@ -1757,7 +1792,11 @@ def register_chat_tools(
                         },
                         "memo": {
                             "type": "string",
-                            "description": "简短交接备忘（写给下一步或下次醒来时的自己）",
+                            "description": "可选的本轮备忘；旧记录压缩时可能保留为未核实线索，不是交接备忘",
+                        },
+                        "short_term_memo": {
+                            "type": "string",
+                            "description": "配合 and_close=true（可省略）：给下次醒来留 1-2 句已发生的互动要点",
                         },
                     },
                 },
@@ -1797,7 +1836,7 @@ def register_chat_tools(
                         "chat_id": {"type": "string", "description": "要等待回复的会话 ID，省略默认当前聚焦会话"},
                         "max_wait_sec": {"type": "number", "description": "最长等待秒数（默认约 20-30 秒）"},
                         "enter_active": {"type": "boolean", "description": "是否顺便切入 ACTIVE 活跃连聊模式"},
-                        "memo": {"type": "string", "description": "等待前留给下一步自己的简短工作记忆"},
+                        "memo": {"type": "string", "description": "可选的本轮备忘，仅在旧记录压缩时可能保留"},
                     },
                 },
                 handler=handle_listen_chat,
@@ -1815,7 +1854,7 @@ def register_chat_tools(
                     "properties": {
                         "short_term_memo": {
                             "type": "string",
-                            "description": "可选：留给下一次醒来时衔接用的 1-2 句简短交接备忘（纯潜水可留空）",
+                            "description": "可选：给下次醒来留 1-2 句已发生的互动要点（纯潜水可留空）",
                         },
                         "mood": {"type": "string", "description": "可选：此刻心情词（如 平静 / 开心 / 有点无聊）"},
                         "session_vibe": {

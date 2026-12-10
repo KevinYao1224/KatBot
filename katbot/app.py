@@ -512,6 +512,6 @@ class KatBotApp:
         await self.outbox.stop()
         if self.webui is not None:
             await self.webui.stop()
-        await self.bus.wait_background_tasks(timeout=5.0)
+        await self.bus.wait_background_tasks(timeout=5.0, cancel_pending=True)
         await self.llm.close()
         self.db.close()

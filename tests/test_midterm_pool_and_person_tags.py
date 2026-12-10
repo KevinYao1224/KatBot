@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -51,14 +51,7 @@ def _make_v1110_config(data_dir: Path, repo_root: Path) -> KatBotConfig:
 class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._repo_root = Path(__file__).resolve().parent.parent
-        self._tmp_dir = self._repo_root / "tests" / "_tmp_v1110"
-        if self._tmp_dir.exists():
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
-        self._tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    def tearDown(self) -> None:
-        if self._tmp_dir.exists():
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        self._tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     async def test_1_priority_decay_pool_auto_evict_boost_and_dual_promotion(self) -> None:
         """验证 8 条优先级衰减池：快速衰减、定时提醒保护、自动淘汰最低有效优先级、boost 续火与双条件自动晋升长期记忆。"""

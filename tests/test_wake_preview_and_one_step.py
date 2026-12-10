@@ -262,7 +262,7 @@ class V181FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
         llm = MockLLMClient(
             scripted_responses=[
-                # 唤醒 1：单步回复并直接退场（复用 memo / session_vibe / next_mode）
+                # 唤醒 1：单步回复并直接退场，显式交接和设置状态
                 LLMResponse(
                     content="小红叫我，回一句就歇",
                     tool_calls=[
@@ -275,7 +275,7 @@ class V181FeaturesTests(unittest.IsolatedAsyncioTestCase):
                                 "and_close": True,
                                 "next_mode": "rest",
                                 "session_vibe": "good",
-                                "memo": "随口回复了小红一句就继续歇着",
+                                "short_term_memo": "随口回复了小红一句就继续歇着",
                             },
                         )
                     ],

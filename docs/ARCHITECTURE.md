@@ -1,4 +1,4 @@
-# KatBot 架构设计文档（v1.16.2）
+# KatBot 架构设计文档（v1.16.3）
 
 > **项目定位**：一个独立、轻量、拟人化、非工具向的实验性 QQ 机器人运行时（Standalone Cognitive Bot Runtime）。  
 > **核心理念**：以“坦荡知道自己由 LLM 驱动的普通群友机器人”为定位，不采用“来一条消息就回一条”的被动客服管线，而是通过**异步双平面解耦**、**第一性原理预算与节律规划**、**三层有限视野**与**昼夜双轨主观记忆**驱动有界生命周期的 Agent Session。  
@@ -10,7 +10,7 @@
 
 ### 1.1 设计目标
 1. **去工具化与强拟人**：既不承担客服/助手职责，也不做迎合式情感陪伴；表现得像一个活在 QQ 群和私聊里的普通群友——有作息节律、会潜水、会连发短句、会串群吃瓜、会忘事、会突然想起旧梗。
-2. **预算可控下的高思考上限**：平时普通消息静默入库，按节律与日/月 Token 预算在少数高思考密度回合集中投入算力（场景化思考档位 + 滚动 Compact + 多步并发 Tool Calling + 跨会话决策）。
+2. **预算可控下的多步判断**：普通消息静默入库；被唤醒后，模型可以依据上一步及更早的原始工具结果继续决策，也可以立即退场，不为利用缓存额外调用模型。
 3. **有限视界与真实记忆边界**：近景原文 → 中景模糊速览 → 远景“翻不到”，且严守**所见即所记（Observed-Only）**，未看过的刷屏消息绝不进入长期记忆。
 4. **轻量与零重型依赖**：纯 Python `asyncio` + 单文件 SQLite WAL（仅依赖 `httpx` 与 `websockets`），常驻内存约 `16–40 MB`，适合 3–4 GiB 轻量云主机。
 5. **通讯解耦与可观测**：直连 LuckyLilliaBot（OneBot v11 反向 WebSocket），内建离线 CLI 仿真器（`--sim`）与纯标准库四台 WebUI。
@@ -47,7 +47,7 @@ flowchart TB
         Policy["SessionPolicy (8 唤醒源 × 3 节律唯一策略源)"]
         Sched["CognitiveScheduler (单意识锁 / @门控 / PendingNotice / 夜间整理调度)"]
         Ctx["WakeContextBuilder (多群批预览 + 在场人物 + 混合 RAG + 交接尾巴)"]
-        Sess["AgentSessionRunner (定长 4 消息滚动 Compact + 并发只读工具 + 软硬退场)"]
+        Sess["AgentSessionRunner (追加工具历史 / 按量压缩 / 并发只读工具 / 软硬退场)"]
     end
 
     Transport -->|"1. 毫秒级落盘"| Store
@@ -111,7 +111,7 @@ stateDiagram-v2
 
 ---
 
-### 3.2 统一会话策略、多群批唤醒与滚动 Compact（`runtime/policy.py`, `context.py`, `session.py`）
+### 3.2 统一会话策略、多群批唤醒与有界追加历史（`runtime/policy.py`, `context.py`, `session.py`）
 
 1. **单一事实来源 `SessionPolicy`**：
    - 收口全部 8 种 `WakeReason`（`HEARTBEAT` / `AT_BOT` / `ADMIN_MESSAGE` / `SPECIAL_PRIVATE` / `PLAN_DUE` / `PROACTIVE_TOPIC` / `ACTIVE_CYCLE` / `CUSTOM_HOOK`）× 3 种节律的视野规模、单发/批量发信配额、最大步数/时长/Token 软硬帽以及两段式唤醒引导语。
@@ -119,8 +119,8 @@ stateDiagram-v2
 2. **多群并发批唤醒（`WakeContextBuilder`）**：
    - 最多并行展开 3 个高优未读会话（单群 10 条/900 字、总字数 1,600 硬帽），每条消息附 `[m1]..[mN]` 局部精确引用句柄与该群最近一次互动锚点；未展开红点附末尾 1–2 句扫视摘要；
    - 底部合并注入统一在场人物印象档案、0-Embedding 在场人物标签记忆直查（与中期池去重）、以及高阈值混合 RAG 预浮现（`touch=False`、短超时降级）。
-3. **定长 4 消息滚动 Compact 与单步真并发**：
-   - Session 主循环采用固定 4 消息滚动工作记忆（$O(N)$，不随步数线性膨胀上下文），兼顾 Prefix KV Cache 命中率；
+3. **Session 内追加历史，与跨 Session 交接分离**：
+   - 系统提示和醒来快照保持稳定；后续模型回复、工具调用与对应结果按序追加。`rolling_compact_enabled` 开启时，超出 `compact_context_max_chars` 才压缩更早的历史，保留最近的完整交互，不额外调用摘要模型。该阈值按消息字符计，不是月度等效 Token 硬限。`memo` 是可选提示，不替代工具返回的证据；
    - 单步内多个只读工具（含 `read_chat(chat_ids=[...])`）经 `asyncio.gather` 真并发执行；
    - `listen_chat` 保持双轨硬限次（群聊 1 次 / 私聊 3 次）防退化为逐条轮询；
    - 思考期过时检查默认阈值 `35` 条（可设为 `0` 关闭，带 `reply_to` 引用豁免）。
@@ -131,9 +131,9 @@ stateDiagram-v2
 
 | 视野层级 | 判定边界（默认可配） | 工具行为 |
 | :--- | :--- | :--- |
-| **近景层（Near）** | 进群默认最新 `8–10` 条；上翻在最近 `60` 条且 `2` 小时内 | 高清原文引用，附相对时间与固定称呼 |
-| **中景层（Mid）** | 更早未读，或 `60–400` 条 / `2 小时–3 天` 内 | 调用 `skim_chat` 子代理生成口语化模糊印象（`skim_cache` 区间缓存） |
-| **远景界（Far）** | 超过 `400` 条或 `3 天` 之前 | 硬截断返回“翻不到/想不起来” |
+| **近景层（Near）** | 进群默认最新 `8` 条；原文回溯基础上限 `100` 条、`4` 小时 | 原文、相对时间和本轮引用句柄 |
+| **中景层（Mid）** | 超出近景，但仍在中景基础上限 `800` 条、`5` 天内 | 通过 `skim_chat` 返回模糊印象 |
+| **远景界（Far）** | 超过有效中景条数或时间上限（近、中景均可按实际未读动态放宽） | 硬截断返回“翻不到/想不起来” |
 
 - **路由安全与 `PacedOutbox`**：发信必须可唯一定位会话（群与好友同号须带前缀）；`send_message` 支持单发、批量包与 `and_close=true`；批量包提交至 Plane 1 `PacedOutbox` 按拟人节拍同群错峰、跨群并发发射，真实送达后才落盘并记录互动锚点，默认关闭刷屏截断且绝不腰斩已开始的连发气泡。
 - **双向 QQ 表情（`transport/qq_faces.py`）**：覆盖 240+ QQ 系统小黄脸静态表与同义词，入站 0 成本解析小黄脸/`mface`/引用/合并转发（懒拉取缓存），出站自动将 `[表情:名称]` 转回 OneBot `face` 消息段。
@@ -179,7 +179,7 @@ stateDiagram-v2
 | 表名 | 用途 | 关键字段 |
 | :--- | :--- | :--- |
 | `chats` | 会话元信息与互动锚点 | `chat_id (PK)`, `chat_type`, `name`, `last_active_at`, `status (active/left)`, `last_interaction_summary`, `last_interaction_at` |
-| `messages` | 全量 Append-Only 原始消息流 | `seq (PK AUTOINCREMENT)`, `chat_id`, `platform_msg_id`, `sender_id`, `sender_name`, `is_self`, `content`, `reply_to_seq`, `is_at_bot`, `created_at`, `raw_json` |
+| `messages` | 全量 Append-Only 原始消息流 | `seq (PK AUTOINCREMENT)`, `chat_id`, `platform_msg_id`, `sender_id`, `sender_name`, `is_self`, `content`, `reply_to_seq`, `is_at_bot`, `created_at`, `meta_json` |
 | `chat_cursors` | 各会话未读红点游标 | `chat_id (PK)`, `last_read_seq`, `updated_at` |
 | `memories` | 长期记忆条目（含向量） | `id (PK)`, `scope_type`, `scope_id`, `category`, `content`, `keywords`, `search_tokens`, `embedding (BLOB float32)`, `importance`, `confidence`, `access_count`, `created_at`, `last_accessed_at`, `expires_at`, `status` |
 | `memories_fts` | FTS5 虚拟全文索引表 | `search_tokens`（经触发器与 `memories` 同步，支持 CJK unigram+bigram） |
@@ -195,7 +195,7 @@ stateDiagram-v2
 
 ---
 
-## 5. 目录结构（v1.16.2）
+## 5. 目录结构
 
 ```text
 KatBot/
@@ -205,7 +205,7 @@ KatBot/
 ├── AGENTS.md                   # 开发者与 AI Agent 交接总览与不可违背红线
 ├── README.md                   # 项目简介、快速上手与常用 CLI 命令
 ├── docs/
-│   └── ARCHITECTURE.md         # 本文档：v1.16.2 完整架构设计说明
+│   └── ARCHITECTURE.md         # 架构设计说明
 ├── prompts/                    # 五层正交提示词包（Basic 基础包 + 扩展包）
 │   ├── README.md
 │   ├── Basic/                  # persona / harness / tools / state / context / subagents
@@ -231,5 +231,5 @@ KatBot/
 │   ├── capabilities/           # 源码级极简 Capability 扩展基类与示例（fun_dice.py）
 │   ├── runtime/                # SessionPolicy、Rhythm、Scheduler、WakeContextBuilder、SessionRunner
 │   └── webui/                  # 纯 asyncio 四台 WebUI（server / console_routes / prompt_routes / dashboard.html）
-└── tests/                      # 20 个按领域拆分的离线自动化测试模块（132 项用例）
+└── tests/                      # 按领域拆分的离线回归
 ```

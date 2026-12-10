@@ -1,4 +1,4 @@
-# KatBot `v1.16.2`
+# KatBot `v1.16.3`
 
 一个独立、极简、拟人化、非工具向的实验性 QQ 机器人运行时（Python `asyncio` + 单文件 SQLite WAL）。
 
@@ -18,10 +18,10 @@ KatBot 不采用“收到一条消息就回一条”的传统被动客服管线�
    - 两层变体单耗估算：实时测算当前提示词与工具 Schema 静态底盘，并对 5 类标准会话变体（`rest_peek`、`rest_light`、`direct_call`、`active_turn`、`sleep_consolidate`）做在线 Winsorize EMA 自校准（支持随配置包导出/继承 `[calibration].variants_json` 免磨合冷启动）；
    - 星期/时段加权日预算（默认周末 `1.5x`、安静日结余 100% 滚入剩余月池）+ 严守本地自然月硬限额；
    - 会话后滚动节律规划：将 `ActiveBoutEnvelope` 活跃波次与单轮 `Turn` 解耦，支持 `ACTIVE_ARMED` 0-Token 蓄势点火、冷场假启动保护以及 `RESTING` 轻巡检提前兑换活跃波次；配合连续死区心情条、预期 ROI 排序、0-Token 泊松主动挑话题与 CLI/WebUI 热投喂。
-2. **统一会话策略（`SessionPolicy`）、多群并发批唤醒与滚动 Compact**：
+2. **统一会话策略（`SessionPolicy`）、多群批唤醒与有界多步对话**：
    - 全部 8 种唤醒源 × 3 种节律由单一 `SessionPolicy` 统一管控视野、发言配额与软/硬退出边界；
    - 每次唤醒最多并行展开 3 个高优未读会话（总字数 1,600 硬预算，带 `[m1]..[mN]` 精确局部引用句柄、上次互动锚点、统一在场人物印象与并行混合 RAG 预浮现）；点进积压群聊遵循近景原文 → 中景 Skim → 远景“翻不到”三层视野分辨率；
-   - 滚动工作记忆保持定长 4 消息窗口（$O(N)$），支持单步多只读工具 `asyncio.gather` 真并发与双轨交接（备忘 + 最后 5–10 句原文尾巴）。
+   - 同一次唤醒内逐步追加模型的工具调用和完整结果；短会话无需总结，超过上下文阈值才压缩旧轮次。步数、时长、发言配额和单意识锁不变。跨唤醒只保留交接，不重放整段对话。
 3. **一切皆 Tool + `PacedOutbox` 拟人延时队列 + 双向 QQ 小黄脸**：
    - 12 个常驻核心工具统一处理读群、关键词速查、发消息、贴表情/戳一戳、连聊等待、记忆/人物档案维护与按需加载 Skill；CoT 与思考内容绝不直发，0 发言直接退场是一等合法行为；
    - `send_message` 支持单条直发与跨群/跨支线批量包，提交至 Plane 1 `PacedOutbox` 同群错峰、跨群并发异步发出（真实送达才落盘与记锚点，绝不腰斩已开始的连发气泡），立刻释放单意识锁；
@@ -33,6 +33,7 @@ KatBot 不采用“收到一条消息就回一条”的传统被动客服管线�
    - `prompts/Basic/` 拆分为 `persona/`、`harness/`、`tools/`、`state/`、`context/` 与 `subagents/`，扩展包（如 `prompts/SleepyCat/`）仅需覆写局部文件即可沿 `extends` 继承链自动回退并热重载；
    - `[thinking]` 按场景统一配置 `off/minimal/low/medium/high`（主对话默认 `low`，`active` / `multi_chat` / `sleep_consolidate` 自动升 `medium`，`skim` / `memory_consolidate` 默认 `off`），按模型族自动映射 `thinking_budget` 或 `reasoning_effort`；
    - `models.toml`（已入 `.gitignore`）独立管理各供应商密钥与定价，与行为配置和配置包彻底隔离。
+   - DeepSeek Flash 直连用 `deepseek-flash`，OpenCode Zen 普通付费版用 `deepseek-v4.1-flash`。按实际扣款渠道配置单价；WebUI 金额是估算，不是供应商账单。月度硬限额的单位仍是等效 Token。
 6. **内置四台 WebUI（监控台 + 配置台 + 提示词工坊 + 调试台，`katbot/webui/`）**：
    - 纯 Python 标准库 `asyncio` 实现（零新增依赖），默认监听 `127.0.0.1:3090`（内置 CSRF 与路径越界防护，推荐 SSH 端口转发访问：`ssh -L 3090:127.0.0.1:3090 ubuntu@<host>`）：
      - **监控台**：实时查看节律、日/月预算与活跃波次推演、24h 用量与思考档位成本拆解、连续心情条、交互式「投喂 Token」、短期交接与中期笔记板、会话游标与群 ROI、长期记忆浏览与同源 RAG 搜索（支持单条作废/硬删、仅清理人物记忆、一键清空全部 RAG 长期记忆与人物印象）、用户画像与 `@` 门控拆解、实时 CoT/Tool 轨迹；
@@ -74,6 +75,8 @@ python -m katbot.main --sim --config config.toml --real-llm
    ```
 
 **部署边界：** WebUI 是单人管理台，不是带登录保护的公共服务。保持 WebUI 和 OneBot 回环监听，通过 SSH 隧道访问管理台，并为 OneBot 配置令牌。只应用信任的配置包与提示词包：模板及其引用展开后的内容会发往模型供应商，不要把密钥、私有配置、日志或备份放进提示词目录。
+
+**从 v1.16.2 升级：** 保持 `[session].rolling_compact_enabled = true` 即可采用新的多步历史策略；`compact_context_max_chars` 默认 `24000`，是压缩触发阈值，不是模型上下文硬上限。自定义提示词包若曾写“下一步只能看到 memo”，应同步更新。私有 `models.toml` 不会被示例覆盖，请按实际渠道核对价格。
 
 ### 3. 常用 CLI 管理命令（投喂 / 状态包 / 配置包 / 调试台 / 记忆）
 

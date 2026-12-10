@@ -169,7 +169,10 @@ class CognitiveScheduler:
         """向调度器提交唤醒信号（可在任意异步回调中非阻塞调用），返回 True 表示被接受处理。"""
         if self._session_active:
             notice = signal.summary or f"收到来自 {signal.chat_id or '外部'} 的新动态 ({signal.reason.value})"
-            self._bus.push_notice(notice, interrupt_listen=signal.interrupt_active)
+            self._bus.push_notice(
+                notice, interrupt_listen=signal.interrupt_active,
+                wake=signal if signal.interrupt_active else None,
+            )
             return True
 
         if signal.reason == WakeReason.AT_BOT:
@@ -203,54 +206,52 @@ class CognitiveScheduler:
         return True
 
     async def _wait_wake_or_reschedule(self, delay: float) -> tuple[WakeSignal | None, bool]:
-        """等待唤醒信号、超时进入心跳，或被外部节律/排期变更提前打断重算延迟。
-
-        返回 `(signal, skip_tick)`：`skip_tick=True` 表示仅重算延迟不立即跑心跳。
-        """
-        if self._reschedule_event.is_set():
-            self._reschedule_event.clear()
-            run_tick = self._reschedule_run_tick
-            self._reschedule_run_tick = False
-            return None, not run_tick
-
-        wake_task = asyncio.create_task(self._bus.get_wake(timeout=delay))
+        """等待一个真实唤醒、计时结束或重排（后者保留到循环顶部处理）。"""
+        wake_task = asyncio.create_task(self._bus.get_wake())
         resched_task = asyncio.create_task(self._reschedule_event.wait())
         try:
-            done, pending = await asyncio.wait(
-                {wake_task, resched_task},
-                return_when=asyncio.FIRST_COMPLETED,
+            await asyncio.wait(
+                {wake_task, resched_task}, timeout=delay, return_when=asyncio.FIRST_COMPLETED,
             )
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-            if wake_task in done:
-                return wake_task.result(), False
-
-            self._reschedule_event.clear()
-            run_tick = self._reschedule_run_tick
-            self._reschedule_run_tick = False
-            return None, not run_tick
-        except BaseException:
+        finally:
             wake_task.cancel()
             resched_task.cancel()
-            raise
+            await asyncio.gather(wake_task, resched_task, return_exceptions=True)
+
+        if not wake_task.cancelled():
+            return wake_task.result(), False
+        return None, self._reschedule_event.is_set()
 
     async def _loop(self) -> None:
         while self._running:
             try:
-                delay = self._state.compute_next_tick_delay()
+                if self._reschedule_event.is_set():
+                    self._reschedule_event.clear()
+                    run_tick = self._reschedule_run_tick
+                    self._reschedule_run_tick = False
+                    if run_tick:
+                        await self._handle_heartbeat_tick()
+                        self._consecutive_errors = 0
+                    else:
+                        self._state.maybe_decay_rhythm()
+                    continue
+
+                delay = self._state.compute_next_tick_delay(consume_override=False)
                 signal, skip_tick = await self._wait_wake_or_reschedule(delay)
                 if not self._running:
                     break
 
                 if signal is not None:
                     batch = [signal, *self._bus.drain_wakes()]
-                    chosen = max(batch, key=lambda s: (s.priority, s.created_at))
+                    chosen_idx = max(range(len(batch)), key=lambda i: (batch[i].priority, batch[i].created_at))
+                    for idx, pending in enumerate(batch):
+                        if idx != chosen_idx and pending.interrupt_active:
+                            self._bus.emit_wake(pending)
+                    chosen = batch[chosen_idx]
                     # 不再强行拉入 ACTIVE：即使收到管理员/特殊私聊或 @，也由模型在 Session 中自主决定是否进入 ACTIVE
                     await self.run_session_once(chosen)
                 elif not skip_tick:
+                    self._state.psyche.rhythm.consume_tick_override()
                     await self._handle_heartbeat_tick()
                 self._consecutive_errors = 0
             except asyncio.CancelledError:
@@ -302,6 +303,8 @@ class CognitiveScheduler:
         if self._state.is_sleeping() or self._state.is_month_budget_exhausted():
             return None
 
+        is_rest_tick = self._state.psyche.rhythm.state.value == "resting"
+
         # 3. 检查 BotState 计划栈是否有到点小计划（指数退避防死循环 + 电量告急延后）
         due_plans = self._state.get_due_plans(now)
         if due_plans:
@@ -337,6 +340,8 @@ class CognitiveScheduler:
                         e_snap.energy_pct,
                         len(eligible_plans),
                     )
+                    if is_rest_tick:
+                        self._state.record_rest_tick(woke=False)
                     return None
                 for p in eligible_plans[:2]:
                     _, prev_cnt = self._plan_reminded.get(p.id, (0.0, 0))
@@ -360,9 +365,10 @@ class CognitiveScheduler:
                     self._state.on_active_cold_exit(now)
                     logger.info("活跃期连续心跳无新消息（冷场），自然下线切回 RESTING 并重排今日剩余额度")
                 return None
-            if self._state.psyche.rhythm.state.value == "resting":
+            if is_rest_tick:
                 e_snap = self._state.psyche.energy_engine.evaluate(now)
                 if e_snap.tier == "critical" or e_snap.recharging:
+                    self._state.record_rest_tick(woke=False)
                     return None
                 cand, p_ev, prob = self._state.maybe_trigger_proactive_topic(
                     elapsed_sec=elapsed_tick, now=now
@@ -387,6 +393,7 @@ class CognitiveScheduler:
                             ),
                         )
                     )
+                self._state.record_rest_tick(woke=False)
             return None
 
         self._state.psyche.rhythm.on_active_heartbeat_check(has_unread=True, now=now)
@@ -394,6 +401,8 @@ class CognitiveScheduler:
         newest_ts = max(u.latest_at for u in unreads)
         has_at = any(u.has_at_bot for u in unreads)
         if not has_at and (now - newest_ts) < self._cfg.rhythm.message_debounce_sec:
+            if is_rest_tick:
+                self._state.record_rest_tick(woke=False)
             return None
 
         total_unread = sum(u.unread_count for u in unreads)
@@ -418,14 +427,19 @@ class CognitiveScheduler:
         should_wake, reason_tag, top_unread = self._state.should_wake_for_heartbeat(unreads, now)
         if not should_wake:
             logger.debug("Token 精力/ROI 门控跳过本次心跳: %s", reason_tag)
+            if is_rest_tick:
+                self._state.record_rest_tick(woke=False)
             return None
 
+        if is_rest_tick:
+            self._state.record_rest_tick(woke=True)
         return await self.run_session_once(
             WakeSignal(
                 reason=WakeReason.HEARTBEAT,
                 priority=10,
                 chat_id=(top_unread.chat_id if top_unread else unreads[0].chat_id),
                 summary=f"有 {len(unreads)} 个会话共 {total_unread} 条未读",
+                meta={"rest_tick": True} if is_rest_tick else {},
             )
         )
 
@@ -439,8 +453,12 @@ class CognitiveScheduler:
                     if self._wake_blocks_provider is not None
                     else []
                 )
+                self._state.maybe_decay_rhythm()
+                self._state.psyche.session_running = True
                 outcome = await self._runner.run(signal, extra_wake_blocks=extra_blocks)
             finally:
+                self._state.psyche.session_running = False
+                self._bus.release_notices()
                 self._session_active = False
 
             self._state.on_session_finished(

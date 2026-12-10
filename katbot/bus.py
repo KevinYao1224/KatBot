@@ -32,7 +32,7 @@ class AsyncEventBus:
 
         # 全局“有紧急旁路事件”通知（用于在 listen_chat 挂起期间提前唤醒）
         self._interrupt_waiters: set[asyncio.Event] = set()
-        self._pending_notices: list[str] = []
+        self._pending_notices: list[tuple[str, WakeSignal | None]] = []
 
         # Session 结束后的后台异步订阅者（如长期记忆巩固）
         self._session_closed_handlers: list[SessionClosedHandler] = []
@@ -76,20 +76,29 @@ class AsyncEventBus:
         for ev in list(self._chat_waiters.get(msg.chat_id, ())):
             ev.set()
 
-    def push_notice(self, notice: str, *, interrupt_listen: bool = False) -> None:
-        """向当前运行中的 Session 投入一条旁路提醒（避免并发开启第二个 Session）。"""
-        self._pending_notices.append(notice)
+    def push_notice(
+        self, notice: str, *, interrupt_listen: bool = False, wake: WakeSignal | None = None
+    ) -> None:
+        """向当前运行中的 Session 投入旁路提醒；紧急唤醒在未交付时交回调度器。"""
+        self._pending_notices.append((notice, wake))
         if interrupt_listen:
             for ev in list(self._interrupt_waiters):
                 ev.set()
 
-    def pop_notices(self) -> list[str]:
-        """取出并清空当前累积的旁路提醒。"""
-        if not self._pending_notices:
-            return []
-        notices = list(self._pending_notices)
+    def peek_notices(self) -> list[str]:
+        """取出待发送的提醒文本，待模型请求成功后再确认。"""
+        return [text for text, _ in self._pending_notices]
+
+    def ack_notices(self, count: int) -> None:
+        """确认本次请求中的提醒；保留请求期间新到的提醒。"""
+        del self._pending_notices[:count]
+
+    def release_notices(self) -> None:
+        """会话结束：把未送达的紧急提醒重新交给调度器。"""
+        for _, wake in self._pending_notices:
+            if wake is not None:
+                self.emit_wake(wake)
         self._pending_notices.clear()
-        return notices
 
     async def wait_for_chat_or_interrupt(
         self, chat_id: str, timeout: float
@@ -109,13 +118,11 @@ class AsyncEventBus:
         msg_task = asyncio.create_task(msg_event.wait())
         int_task = asyncio.create_task(int_event.wait())
         try:
-            done, pending = await asyncio.wait(
+            done, _ = await asyncio.wait(
                 {msg_task, int_task},
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for t in pending:
-                t.cancel()
             if msg_task in done:
                 return "message"
             if int_task in done:
@@ -126,6 +133,9 @@ class AsyncEventBus:
             if not self._chat_waiters[chat_id]:
                 self._chat_waiters.pop(chat_id, None)
             self._interrupt_waiters.discard(int_event)
+            msg_task.cancel()
+            int_task.cancel()
+            await asyncio.gather(msg_task, int_task, return_exceptions=True)
 
     # ------------------------------------------------------------------
     # SessionClosedEvent（后台异步记忆沉淀等）
@@ -149,8 +159,12 @@ class AsyncEventBus:
         except Exception:
             logger.exception("后台处理 SessionClosedEvent 时发生异常")
 
-    async def wait_background_tasks(self, timeout: float = 5.0) -> None:
-        """优雅停机时等待尚未完成的后台异步任务。"""
+    async def wait_background_tasks(self, timeout: float = 5.0, *, cancel_pending: bool = False) -> None:
+        """等待后台任务；停机时取消并收拢超时任务。"""
         if not self._background_tasks:
             return
-        await asyncio.wait(list(self._background_tasks), timeout=timeout)
+        _, pending = await asyncio.wait(self._background_tasks, timeout=timeout)
+        if cancel_pending and pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)

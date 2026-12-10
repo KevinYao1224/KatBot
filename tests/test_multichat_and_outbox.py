@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from katbot import __version__
 from katbot.app import KatBotApp
@@ -32,7 +33,7 @@ from katbot.llm.base import LLMResponse, ToolCall
 from katbot.llm.mock_llm import MockLLMClient
 from katbot.llm.openai_client import OpenAICompatibleLLMClient
 from katbot.state.cli import export_state_bundle_dict, import_state_bundle_dict
-from katbot.store.models import Message, WakeReason
+from katbot.store.models import Message, WakeReason, WakeSignal
 from katbot.tools.registry import ToolExecutionContext
 from katbot.transport.mock import MockTransport
 from katbot.transport.outbox import OutboxItem
@@ -138,6 +139,116 @@ class V190FeaturesTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_long_wake_preview_respects_caps_without_starving_other_chats(self) -> None:
+        cfg = _make_v190_config(self._tmp_dir / "bounded-preview", self._repo_root)
+        cfg.horizon.wake_preview_max_chats = 3
+        cfg.horizon.wake_preview_max_chars = 260
+        cfg.horizon.wake_preview_total_max_chars = 240
+        cfg.memory.wake_rag_enabled = False
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            now = time.time()
+            rows = [
+                app.db.append_message(Message(
+                    chat_id=f"group:{i}", chat_type="group", sender_id=f"u{i}",
+                    sender_name="甲", content=text, created_at=now,
+                ), chat_name=f"群{i}")
+                for i, text in enumerate(("开头" + "超长" * 2_000 + "未显示尾巴", "群二新话", "群三新话"), 1)
+            ]
+            signal = WakeSignal(reason=WakeReason.HEARTBEAT, chat_id="group:1")
+            ctx = ToolExecutionContext(session_id="bounded", defer_observations=True)
+            preview, _, _, selected = app.context_builder._build_wake_preview(
+                signal=signal, ranked_unreads=app.db.get_unread_summaries(), now=now, ctx=ctx,
+            )
+            self.assertLessEqual(len(preview), 240)
+            self.assertEqual(selected, {row.chat_id for row in rows})
+            self.assertIn("开头", preview)
+            self.assertIn("…", preview)
+            self.assertNotIn("未显示尾巴", preview)
+            for row in rows:
+                handle, = (key for key, value in ctx.ref_handles.items() if value.get("seq") == row.seq)
+                self.assertIn(f"[{handle}]", preview)
+                self.assertEqual(app.db.get_read_cursor(row.chat_id), 0)
+            ctx.commit_observations()
+            self.assertEqual({span.chat_id for span in ctx.observed_spans}, {"group:2", "group:3"})
+            self.assertEqual([app.db.get_read_cursor(m.chat_id) for m in rows], [m.seq for m in rows])
+
+            cfg.horizon.wake_preview_max_chars = 100
+            cfg.horizon.wake_preview_active_max_chars = 100
+            cfg.horizon.wake_preview_total_max_chars = 800
+            preview, _, _, _ = app.context_builder._build_wake_preview(
+                signal=signal, ranked_unreads=[], now=now, ctx=None,
+            )
+            self.assertLessEqual(len(preview), 100)
+            self.assertIn("开头", preview)
+        finally:
+            await app.stop()
+
+    async def test_same_session_reopen_preserves_own_inflight_and_queued_bubbles(self) -> None:
+        cfg = _make_v190_config(self._tmp_dir / "same-session", self._repo_root)
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=MockLLMClient(), capabilities=[])
+        try:
+            cid = "group:1"
+            app.db.upsert_chat(cid, "group", "群一")
+            ctx = ToolExecutionContext(session_id="current")
+            app.outbox.enqueue_batch([
+                OutboxItem(cid, "group", "群一", text="own first", session_id=ctx.session_id, delay_sec=0.01),
+                OutboxItem(cid, "group", "群一", text="old draft", session_id="previous"),
+                OutboxItem(cid, "group", "群一", text="own second", session_id=ctx.session_id),
+            ])
+            await asyncio.sleep(0)  # let the worker park the first item in its pacing wait
+            await app.broker.execute("read_chat", {"action": "open", "chat_id": cid}, ctx)
+            self.assertTrue(await app.outbox.wait_idle(timeout=1.0))
+            self.assertEqual([item["text"] for item in transport.sent_log], ["own first", "own second"])
+        finally:
+            await app.stop()
+
+    async def test_handoff_contains_only_confirmed_outbox_messages(self) -> None:
+        cfg = _make_v190_config(self._tmp_dir / "outbox-handoff", self._repo_root)
+        cfg.horizon.wake_preview_enabled = False
+        cfg.session.max_messages_sent = 4
+        cfg.session.rest_batch_max_messages = 4
+        cfg.memory.enable_background_consolidation = False
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=MockLLMClient(), capabilities=[])
+        confirmed = asyncio.Event()
+        release_pending = asyncio.Event()
+        send = transport.send_message
+
+        async def gated_send(chat_id, text, **kwargs):
+            if text == "pending draft":
+                await release_pending.wait()
+            pid = await send(chat_id, text, **kwargs)
+            if text == "confirmed bubble":
+                confirmed.set()
+            return pid
+
+        async def respond(messages, **_kwargs):
+            if not any(m["role"] == "tool" for m in messages):
+                return LLMResponse(tool_calls=[ToolCall("batch", "send_message", {"messages": [
+                    {"chat_id": "group:1", "text": "confirmed bubble"},
+                    {"chat_id": "group:2", "text": "pending draft"},
+                ]})])
+            await asyncio.wait_for(confirmed.wait(), timeout=1.0)
+            return LLMResponse(tool_calls=[ToolCall("close", "close_session", {})])
+
+        try:
+            app.db.upsert_chat("group:1", "group", "群一")
+            app.db.upsert_chat("group:2", "group", "群二")
+            with (
+                patch.object(transport, "send_message", side_effect=gated_send),
+                patch.object(app.llm, "chat_safe", side_effect=respond),
+            ):
+                outcome = await app.session_runner.run(WakeSignal(reason=WakeReason.ADMIN_MESSAGE))
+            self.assertEqual(outcome.close_reason, "model_closed")
+            handoff = app.state.short_term.load_handoff()
+            self.assertEqual(handoff.last_focus_chat_id, "group:1")
+            self.assertEqual([item["content"] for item in handoff.verbatim_tail], ["confirmed bubble"])
+        finally:
+            release_pending.set()
+            await app.stop()
+
     async def test_2_batch_send_message_cross_group_precise_reply_and_paced_outbox(self) -> None:
         """验证 1 步 send_message(messages=[...], and_close=True) 跨群跨支线精确引用 + PacedOutbox 真实送达落盘。"""
         cfg = _make_v190_config(self._tmp_dir / "t2", self._repo_root)
@@ -162,7 +273,6 @@ class V190FeaturesTests(unittest.IsolatedAsyncioTestCase):
                                 ],
                                 "and_close": True,
                                 "session_vibe": "good",
-                                "memo": "一波回完摸鱼群和技术群，顺手给游戏群点了个赞",
                             },
                         )
                     ]

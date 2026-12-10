@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -27,11 +29,14 @@ from katbot.llm.base import LLMResponse, ToolCall
 from katbot.llm.mock_llm import MockLLMClient
 from katbot.state.planner import (
     ActiveBoutEnvelope,
+    HARD_MAX_BOUTS_PER_DAY,
+    HARD_MIN_BOUT_GAP_MIN,
     solve_rhythm_plan_stateless,
 )
 from katbot.state.psyche import RhythmState
 from katbot.store.models import Message, WakeReason, WakeSignal
 from katbot.transport.mock import MockTransport
+from katbot.webui.server import WebUIServer
 
 
 def _make_planner_cfg(tmp_dir: Path, repo_root: Path) -> KatBotConfig:
@@ -408,12 +413,13 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ]
         )
+        wall_now = dt.datetime(2026, 5, 18, 12).timestamp()
+        clock = patch("time.time", return_value=wall_now)
+        self.addCleanup(clock.stop)
+        mocked_time = clock.start()
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
         try:
-            import time as _time
-
-            wall_now = _time.time()
             planner = app.state.psyche.energy_engine.planner
             plan0 = planner.replan(now=wall_now)
             self.assertGreater(plan0.next_active_window_at, wall_now)
@@ -455,6 +461,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
                     sender_id="u1",
                     sender_name="群友1",
                     content="接着聊",
+                    created_at=wall_now,
                 ),
                 chat_name="水群",
             )
@@ -473,6 +480,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
             after_fake = planner.end_active_bout()
             self.assertEqual(after_fake.completed_bouts_today, 1)
 
+            mocked_time.return_value = wall_now + HARD_MIN_BOUT_GAP_MIN * 60
             # 5. RESTING 期间被 @，模型传 next_mode="active" -> 自动开启新 ActiveBoutEnvelope！
             app.db.append_message(
                 Message(
@@ -482,6 +490,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
                     sender_name="群友2",
                     content="@Kat 聊聊独立游戏开发",
                     is_at_bot=True,
+                    created_at=mocked_time.return_value,
                 ),
                 chat_name="水群",
             )
@@ -587,6 +596,19 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
         # 免费 Embedding 权重为 0，不虚扣主对话预算
         em_in, em_cache, em_out, _ = cfg.llm.resolve_token_weights(cfg.energy, role="embedding")
         self.assertEqual((em_in, em_cache, em_out), (0.0, 0.0, 0.0))
+        app_free = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            day = dt.datetime(2026, 5, 18, 12)
+            cost = app_free.state.psyche.energy_engine.record_usage(
+                role="embedding", model="BAAI/bge-m3", prompt_tokens=1000, now=day.timestamp(),
+            )
+            self.assertEqual(cost, 0.0)
+            daily = app_free.db.get_day_token_summary(day.date().isoformat())
+            self.assertEqual(daily["calls"], 1)
+            self.assertEqual(daily["prompt_tokens"], 1000)
+            self.assertEqual(daily["effective_tokens"], 0.0)
+        finally:
+            await app_free.stop()
 
         # 金额折算实现 1:1 零误差（est_cost == max_cost == $1.50 / 10M eff）
         cost_10m = cfg.llm.estimate_effective_tokens_cost(10_000_000, cfg.energy, role="main")
@@ -636,7 +658,6 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_7_rhythm_bout_sync_reschedule_and_webui_fields(self) -> None:
         """验证 v1.16.2 节律与活跃波次双向一致性、调度器提前打断长休眠及 WebUI 展示字段对齐。"""
-        import asyncio
         import time
         import httpx
 
@@ -692,14 +713,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
                 app.state.maybe_decay_rhythm(time.time())
                 self.assertFalse(planner.evaluate().current_bout.active)
 
-                # 5. sleep_consolidation_state 键名对齐：已执行夜间整理后不再重复预留 sleep_reserve_tokens
-                app.db.set_state(
-                    "sleep_consolidation_state",
-                    {"last_run_at": time.time(), "last_run_day": "2026-12-10", "last_stats": {}},
-                )
-                self.assertFalse(planner._sleep_consolidation_needed(time.time()))
-
-                # 6. 调度器处于长 RESTING 休眠时，WebUI 点击 start_bout 应立即打断休眠并在短时间内触发活跃心跳唤醒
+                # 5. 调度器处于长 RESTING 休眠时，WebUI 点击 start_bout 应立即打断休眠并在短时间内触发活跃心跳唤醒
                 app.db.upsert_chat("group:777", "group", "节律测试群")
                 app.db.append_message(
                     Message(
@@ -734,6 +748,241 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("bout.elapsed_min", html)
                 self.assertIn("bout.planned_duration_min", html)
                 self.assertIn("sc.pending_spans", html)
+        finally:
+            await app.stop()
+
+    async def test_idle_reconciliation_never_runs_budget_solver(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "idle", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            with patch.object(planner, "evaluate", side_effect=AssertionError("budget solver on idle ingress")):
+                noon = dt.datetime(2026, 5, 18, 12).timestamp()
+                night = dt.datetime(2026, 5, 19, 4).timestamp()
+                self.assertEqual(app.state.maybe_decay_rhythm(noon), RhythmState.RESTING)
+                self.assertEqual(app.state.maybe_decay_rhythm(night), RhythmState.SLEEPING)
+                self.assertEqual(app.state.maybe_decay_rhythm(night + 1), RhythmState.SLEEPING)
+        finally:
+            await app.stop()
+
+    async def test_expired_bout_cleared_before_direct_wake_stays_closed(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "expired", self._repo_root)
+        cfg.rhythm.active_idle_decay_sec = 7200
+        llm = MockLLMClient([LLMResponse(tool_calls=[ToolCall("c", "close_session", {})])])
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            start = dt.datetime(2026, 5, 18, 12).timestamp()
+            self.assertTrue(app.state.psyche.enter_active(start))
+            end = planner.evaluate(start).current_bout.planned_end_at
+            planner.end_active_bout(end)
+            self.assertEqual(app.rhythm.state, RhythmState.ACTIVE)
+            with patch("time.time", return_value=end + 1):
+                out = await app.scheduler.run_session_once(WakeSignal(reason=WakeReason.SPECIAL_PRIVATE))
+            self.assertEqual(out.next_wake_hint, "rest")
+            self.assertEqual(app.rhythm.state, RhythmState.RESTING)
+            self.assertFalse(planner.evaluate(end + 1).current_bout.active)
+        finally:
+            await app.stop()
+
+    async def test_dashboard_cannot_end_bout_until_running_turn_settles(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "inflight", self._repo_root)
+        cfg.rhythm.active_idle_decay_sec = 120
+        entered, resume = asyncio.Event(), asyncio.Event()
+        llm = MockLLMClient()
+
+        async def blocked_chat(*args, **kwargs):
+            entered.set()
+            await resume.wait()
+            return LLMResponse(tool_calls=[ToolCall("close", "close_session", {})])
+
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        try:
+            start = dt.datetime(2026, 5, 18, 12).timestamp()
+            planner = app.state.psyche.energy_engine.planner
+            _, _, initial = planner.costs.snapshot_entries()
+            self.assertTrue(app.state.psyche.enter_active(start))
+            deadline = planner.evaluate(start).current_bout.planned_end_at
+            with patch("time.time", return_value=start) as clock, patch.object(llm, "chat", side_effect=blocked_chat):
+                task = asyncio.create_task(app.scheduler.run_session_once(WakeSignal(reason=WakeReason.HEARTBEAT)))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    webui = WebUIServer(app)
+                    for now in (start + cfg.rhythm.active_idle_decay_sec + 1, deadline + 1):
+                        clock.return_value = now
+                        overview = webui._build_overview()
+                        self.assertEqual(overview["psyche"]["rhythm"]["state"], "active")
+                        self.assertTrue(overview["rhythm_plan"]["current_bout"]["active"])
+                finally:
+                    resume.set()
+                    outcome = await task
+            self.assertEqual(outcome.close_reason, "model_closed")
+            plan = planner.evaluate(deadline + 1)
+            self.assertFalse(plan.current_bout.active)
+            self.assertEqual(plan.completed_bouts_today, 1)
+            _, _, rates = planner.costs.snapshot_entries()
+            self.assertLess(rates["active_turns_per_min"], initial["active_turns_per_min"])
+        finally:
+            await app.stop()
+
+    async def test_model_redemption_requires_hard_count_and_gap_even_with_funds(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "hard_bounds", self._repo_root)
+        cfg.energy.monthly_effective_budget = 100_000_000
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            now = dt.datetime(2026, 5, 18, 12).timestamp()
+            for count, elapsed in (
+                (HARD_MAX_BOUTS_PER_DAY, 3600), (0, HARD_MIN_BOUT_GAP_MIN * 60 - 1),
+            ):
+                with self.subTest(count=count, elapsed=elapsed):
+                    st = planner._load_runtime_state(now)
+                    st.update(completed_bouts=count, last_bout_ended_at=now - elapsed)
+                    planner._save_runtime_state(st)
+                    self.assertIsNone(app.state.elevate_session_to_active(now))
+                    app.state.on_session_finished(next_mode="active", now=now)
+                    self.assertEqual(app.rhythm.state, RhythmState.RESTING)
+                    self.assertFalse(planner.evaluate(now).current_bout.active)
+
+            app.state.on_session_finished(next_mode="active", now=now + 1)
+            self.assertTrue(planner.evaluate(now + 1).current_bout.active)
+            app.state.on_session_finished(next_mode="rest", now=now + 2)
+
+            st = planner._load_runtime_state(now + 3)
+            st["completed_bouts"] = HARD_MAX_BOUTS_PER_DAY
+            planner._save_runtime_state(st)
+            budget = app.state.begin_session(
+                WakeSignal(reason=WakeReason.ACTIVE_CYCLE, meta={"manual_wake": True}), now + 3,
+            )
+            self.assertTrue(budget.is_active)
+            self.assertTrue(budget.psyche.energy.plan.current_bout.active)
+            self.assertIsNone(planner.start_active_bout(
+                now + 3, force=True, month_offset=-cfg.energy.monthly_effective_budget,
+            ))
+        finally:
+            await app.stop()
+
+    async def test_sleep_reserve_uses_eligible_time_in_planned_sleep_window(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "night", self._repo_root)
+        cfg.rhythm.sleep_start_hour = 22
+        cfg.rhythm.sleep_end_hour = 7
+        cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "sleep_nightly"
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            run = dt.datetime(2026, 5, 18, 22)
+            app.db.set_state("sleep_consolidation_state", {
+                "last_run_at": run.timestamp(), "last_run_day": run.date().isoformat(),
+            })
+            now = run.replace(minute=15).timestamp()
+            cfg.memory.sleep_consolidation_min_interval_hours = 2
+            self.assertGreater(planner.evaluate(now).sleep_reserve_tokens, 0)
+            cfg.memory.sleep_consolidation_min_interval_hours = 9
+            self.assertEqual(planner.evaluate(now).sleep_reserve_tokens, 0)
+
+            # An elapsed cooldown alone is insufficient when the entire sleep is on last_run_day.
+            cfg.rhythm.sleep_start_hour = 1
+            cfg.rhythm.sleep_end_hour = 8
+            run = run.replace(hour=1)
+            app.db.set_state("sleep_consolidation_state", {
+                "last_run_at": run.timestamp(), "last_run_day": run.date().isoformat(),
+            })
+            cfg.memory.sleep_consolidation_min_interval_hours = 1
+            self.assertEqual(planner.evaluate(run.replace(hour=5).timestamp()).sleep_reserve_tokens, 0)
+        finally:
+            await app.stop()
+
+    async def test_sleep_feed_and_usage_remain_in_day_allocation_after_waking(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "ledger", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            engine = app.state.psyche.energy_engine
+            planner = engine.planner
+            feed = dt.datetime(2026, 5, 18, 6)
+            app.db.add_token_feed(
+                day_key=feed.date().isoformat(), amount=50_000, mood_bonus=0, created_at=feed.timestamp(),
+            )
+            usage = engine.record_usage(role="memory", model="qwen3.8-flash", prompt_tokens=1000, now=feed.timestamp())
+            for hr, minute in ((6, 0), (6, 1), (8, 0)):
+                with self.subTest(hour=hr, minute=minute):
+                    plan = planner.evaluate(feed.replace(hour=hr, minute=minute).timestamp())
+                    self.assertEqual(plan.fed_today, 50_000)
+                    self.assertAlmostEqual(plan.used_today, usage)
+            next_day = planner.evaluate(dt.datetime(2026, 5, 19, 1).timestamp())
+            self.assertEqual(next_day.fed_today, 0)
+            self.assertEqual(next_day.used_today, 0)
+        finally:
+            await app.stop()
+
+    async def test_forced_nightly_run_calibrates_only_its_own_bill(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "nightly_cost", self._repo_root)
+        cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "off"
+        llm = MockLLMClient()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        try:
+            now = dt.datetime(2026, 5, 18, 12).timestamp()
+            engine = app.state.psyche.energy_engine
+            planner = engine.planner
+            _, initial, _ = planner.costs.snapshot_entries()
+            expected = engine.compute_effective_tokens(
+                role="memory", model="qwen3.8-flash", prompt_tokens=8_000, completion_tokens=120,
+            )
+
+            async def billed_chat(*args, role, usage_meta, **kwargs):
+                self.assertEqual(role, "memory")
+                engine.record_usage(
+                    role=role, model="qwen3.8-flash", prompt_tokens=80_000,
+                    meta={"session_id": "unrelated-memory-work"}, now=now,
+                )
+                llm._emit_usage(
+                    role=role, model="qwen3.8-flash", prompt_tokens=8_000, cached_tokens=0,
+                    completion_tokens=120, reasoning_tokens=0, meta=usage_meta,
+                )
+                return LLMResponse(content='{"operations": [], "profile_updates": []}')
+
+            with patch("time.time", return_value=now), patch.object(llm, "chat", side_effect=billed_chat):
+                self.assertFalse((await app.state.maybe_run_sleep_consolidation(now=now))["ran"])
+                stats = await app.state.maybe_run_sleep_consolidation(now=now, force=True)
+            self.assertTrue(stats["ran"])
+            self.assertAlmostEqual(stats["effective_tokens"], expected)
+            _, calibrated, _ = planner.costs.snapshot_entries()
+            self.assertEqual(calibrated["sleep_consolidate"].samples, initial["sleep_consolidate"].samples + 1)
+        finally:
+            await app.stop()
+
+    async def test_rest_heartbeat_ema_counts_empty_and_reply_once(self) -> None:
+        cfg = _make_planner_cfg(self._tmp_dir / "patrol", self._repo_root)
+        cfg.rhythm.active_cycle_enabled = False
+        cfg.rhythm.message_debounce_sec = 0
+        cfg.energy.proactive_enabled = False
+        cfg.memory.enable_background_consolidation = False
+        app = KatBotApp(
+            cfg, transport=MockTransport(), capabilities=[],
+            llm=MockLLMClient([LLMResponse(tool_calls=[ToolCall(
+                "reply", "send_message", {"chat_id": "group:42", "text": "你好", "and_close": True},
+            )])]),
+        )
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            _, _, initial = planner.costs.snapshot_entries()
+            expected_wake_prob = initial["rest_wake_prob"]
+            now = dt.datetime(2026, 5, 18, 12).timestamp()
+            with patch("time.time", return_value=now):
+                for _ in range(9):
+                    self.assertIsNone(await app.scheduler._handle_heartbeat_tick())
+                    expected_wake_prob = round(max(0.12, expected_wake_prob * 0.92), 3)
+                app.db.append_message(Message(
+                    chat_id="group:42", chat_type="group", sender_id="u1", sender_name="群友",
+                    content="@Kat 你好", is_at_bot=True, created_at=now - 1,
+                ))
+                outcome = await app.scheduler._handle_heartbeat_tick()
+            self.assertIsNotNone(outcome)
+            self.assertEqual(outcome.messages_sent, 1)
+            _, _, rates = planner.costs.snapshot_entries()
+            self.assertEqual(rates["rest_wake_prob"], round(expected_wake_prob * 0.92 + 0.08, 3))
+            self.assertEqual(rates["rest_reply_prob"], round(initial["rest_reply_prob"] * 0.90 + 0.10, 3))
         finally:
             await app.stop()
 

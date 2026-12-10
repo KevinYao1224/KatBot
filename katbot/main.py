@@ -80,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-c",
         "--config",
         dest="sub_config",
-        default=None,
+        default=argparse.SUPPRESS,
         help="TOML 配置文件路径（如 config.toml）",
     )
 
@@ -144,7 +144,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # memory consolidate
     p_cons = mem_sub.add_parser("consolidate", parents=[cfg_parent], help="手动立即执行一次夜晚级全局记忆整理（带人格+中期池+新旧记忆查重）")
-    p_cons.add_argument("--no-force", action="store_true", help="遵守每日冷却限制（默认 --force 立即执行）")
+    force = p_cons.add_mutually_exclusive_group()
+    force.add_argument("--force", dest="no_force", action="store_false", default=False, help="立即执行，忽略每日冷却限制（默认）")
+    force.add_argument("--no-force", action="store_true", help="遵守每日冷却限制")
 
     # memory clear
     p_clear = mem_sub.add_parser("clear", parents=[cfg_parent], help="按范围清空记忆数据（建议先停服，需加 --yes）")
@@ -242,7 +244,7 @@ def _build_parser() -> argparse.ArgumentParser:
     con_energy.add_argument("--day", type=float, default=None, help="兼容别名：同 --window-5h")
     con_energy.add_argument("--week", type=float, default=None, help="兼容占位参数")
     con_energy.add_argument("--month", type=float, default=None, help="月度余额偏置数值")
-    con_energy.add_argument("--refill", action="store_true", help="一键满血回充至 100% 并解除充能锁")
+    con_energy.add_argument("--refill", action="store_true", help="一键满血回充至 100%% 并解除充能锁")
     con_energy.add_argument("--clear-chatter", action="store_true", help="清空 15 分钟防刷屏刹车")
     con_energy.add_argument("--reset-calibration", action="store_true", help="重置在线单耗自校准器")
     con_energy.add_argument("--notify", action="store_true", help="同时向 AI 下次唤醒注入提示")
