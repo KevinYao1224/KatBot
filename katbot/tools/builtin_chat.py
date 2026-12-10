@@ -24,6 +24,7 @@ from ..store.db import KatBotDB
 from ..store.models import Message
 from ..transport.base import BaseTransport
 from ..transport.outbox import OutboxItem, PacedOutbox
+from ..transport.qq_faces import resolve_qq_face_id
 from ..utils import format_clock_time, format_relative_time, parse_relative_time_anchor
 from .registry import ChatViewport, ToolBroker, ToolExecutionContext, ToolSpec
 
@@ -72,15 +73,23 @@ _QUICK_EMOJI_ALIASES: dict[str, str] = {
 
 
 def _resolve_quick_emoji_id(raw: str) -> str | None:
-    """将常见表情别名、单个 Emoji 字符或数字 ID 解析为 OneBot emoji_id。"""
-    cleaned = raw.strip()
+    """将常见表情别名、240+ QQ 系统小黄脸中文名、单个 Emoji 字符或数字 ID 解析为 OneBot emoji_id。"""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    # 兼容模型偶发写成 "加油:昵称" 或 "[表情:捂脸]"
+    if ":" in cleaned and not cleaned.lower().startswith(("[表情:", "表情:")):
+        cleaned = cleaned.split(":", 1)[0].strip()
     if cleaned.isascii() and cleaned.isdecimal():
         return cleaned
     mapped = _QUICK_EMOJI_ALIASES.get(cleaned.lower())
     if mapped:
         return mapped
+    face_id = resolve_qq_face_id(cleaned)
+    if face_id is not None:
+        return str(face_id)
     emoji = cleaned.removesuffix("\ufe0f")
-    if len(emoji) == 1 and ord(emoji) >= 0x2600 and unicodedata.category(emoji) == "So":
+    if len(emoji) == 1 and ord(emoji) >= 0x2600 and unicodedata.category(emoji) in ("So", "Sk"):
         return str(ord(emoji))
     return None
 
@@ -788,7 +797,11 @@ def register_chat_tools(
         if reply_to_arg and reply is None:
             return "发送取消：找不到指定的可引用消息。"
 
-        elevated_note = _maybe_elevate_active(ctx, bool(args.get("enter_active", False)))
+        wants_active = bool(args.get("enter_active", False)) or (
+            not ctx.session_active_mode
+            and str(args.get("next_mode") or "").strip().lower() in ("active", "active_soon")
+        )
+        elevated_note = _maybe_elevate_active(ctx, wants_active)
 
         per_chat_cap, total_cap = _resolve_send_caps(ctx)
         if per_chat_cap <= 0 or total_cap <= 0:
@@ -899,7 +912,11 @@ def register_chat_tools(
         ctx: ToolExecutionContext,
     ) -> str:
         """v1.9.0 跨群/跨支线批量发信包：支持 text / react / #m 精确引用，交由 Plane 1 PacedOutbox 错峰发射。"""
-        elevated_note = _maybe_elevate_active(ctx, bool(args.get("enter_active", False)))
+        wants_active = bool(args.get("enter_active", False)) or (
+            not ctx.session_active_mode
+            and str(args.get("next_mode") or "").strip().lower() in ("active", "active_soon")
+        )
+        elevated_note = _maybe_elevate_active(ctx, wants_active)
         per_chat_cap, total_cap = _resolve_send_caps(ctx)
         if per_chat_cap <= 0 or total_cap <= 0:
             return "最近说话太密、社交电量已耗尽，本轮进入静默冷却，请直接调用 close_session 潜水。"
@@ -1280,7 +1297,11 @@ def register_chat_tools(
                 ctx.listen_calls_group += 1
             ctx.listen_calls_count = ctx.listen_calls_group + ctx.listen_calls_private
 
-        elevated_note = _maybe_elevate_active(ctx, bool(args.get("enter_active", False)))
+        wants_active = bool(args.get("enter_active", False)) or (
+            not ctx.session_active_mode
+            and str(args.get("next_mode") or "").strip().lower() in ("active", "active_soon")
+        )
+        elevated_note = _maybe_elevate_active(ctx, wants_active)
         raw_wait = float(args.get("max_wait_sec") or cfg.session.default_listen_wait_sec)
         wait_sec = max(3.0, min(cfg.session.max_listen_wait_sec, raw_wait))
 
@@ -1676,7 +1697,7 @@ def register_chat_tools(
                 name="send_message",
                 description=(
                     "向 QQ 群聊或私聊发送消息（唯一能真正把话发出去的方式，普通文本输出仅是内心想法）。\n"
-                    "- 单句发送：直接填 chat_id + text；\n"
+                    "- 单句发送：直接填 chat_id + text（正文中写 `[表情:笑哭]` / `[表情:doge]` / `[表情:捂脸]` 等可发出原生 QQ 小黄脸）；\n"
                     "- 同群连发 2-3 条自然短句、跨群错峰回复或混排贴表情/戳一戳：用 messages 数组一次打包，系统会按拟人节奏错峰发送；跨支线回复可填 reply_to='mN' 精确引用；\n"
                     "- 发完即结束本轮：直接设 and_close=true（可同时附带 session_vibe、next_mode 与 notes），省去额外一步 close_session。"
                 ),
@@ -1722,8 +1743,8 @@ def register_chat_tools(
                         },
                         "next_mode": {
                             "type": "string",
-                            "enum": ["rest", "active_soon", "active", "sleep"],
-                            "description": "配合 and_close=true：退场后的节律选择（rest=下线休息, active_soon=歇十几秒再来, active=保持活跃, sleep=继续睡）",
+                            "enum": ["active", "active_soon", "rest", "sleep"],
+                            "description": "配合 and_close=true（可省略）：省略时自动维持当前节律（活跃波次内继续在线接下一茬，休息期继续休息）；仅在活跃期聊尽兴想提前下线时显式填 rest，休息期想留下来连聊填 active",
                         },
                         "session_vibe": {
                             "type": "string",
@@ -1804,8 +1825,8 @@ def register_chat_tools(
                         },
                         "next_mode": {
                             "type": "string",
-                            "enum": ["rest", "active_soon", "active", "sleep"],
-                            "description": "退场后的下一节律：rest=休息, active_soon=歇十几秒再来, active=保持活跃, sleep=继续休眠",
+                            "enum": ["active", "active_soon", "rest", "sleep"],
+                            "description": "可选（省略时自动延续当前活跃波次或休息状态）：仅在活跃期想提前下线时填 rest，休息期想切入活跃连聊填 active，深夜填 sleep",
                         },
                         "react": {
                             "type": "string",

@@ -86,7 +86,7 @@ class AtGateAndStaleGuardTests(unittest.IsolatedAsyncioTestCase):
         try:
             now = time.time()
             # 1. 默认配置与版本号校验
-            self.assertEqual(__version__, "1.15.2")
+            self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 16, 0))
             self.assertAlmostEqual(cfg.profiles.base_at_accept_prob, 0.70, places=3)
             self.assertAlmostEqual(cfg.profiles.max_at_accept_prob, 0.95, places=3)
             self.assertAlmostEqual(cfg.profiles.familiarity_stranger_mult, 0.85, places=3)

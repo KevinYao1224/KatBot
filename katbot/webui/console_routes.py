@@ -232,7 +232,62 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
         )
         return {"ok": True, "action": action, "stats": stats, "event": ev}
 
+    if action == "planner_action":
+        from ..state.psyche import RhythmState
+
+        now = time.time()
+        sub = str(payload.get("sub_action") or "replan").strip().lower()
+        planner = app.state.psyche.energy_engine.planner
+        off = app.state.psyche.energy_engine.get_console_month_offset()
+        bout_dict: dict[str, Any] | None = None
+
+        if sub == "start_bout":
+            app.state.psyche.rhythm.enter_active(now)
+            bout = planner.start_active_bout(now=now, source="console", month_offset=off, force=True)
+            bout_dict = bout.to_dict(now) if bout is not None else None
+            plan = planner.evaluate(now=now, month_offset=off)
+        elif sub == "end_bout":
+            if app.state.psyche.rhythm.state == RhythmState.ACTIVE:
+                app.state.psyche.rhythm.exit_active(now)
+            plan = planner.end_active_bout(now=now, month_offset=off)
+        elif sub == "reset_variants":
+            planner.costs.reset()
+            plan = planner.replan(now=now, month_offset=off)
+        elif sub == "replan":
+            plan = planner.replan(now=now, month_offset=off)
+        else:
+            raise ValueError(f"不支持的 planner_action 子动作: {sub!r}")
+
+        ev = console.record_event(
+            action=f"planner_{sub}",
+            changes={
+                "sub_action": sub,
+                "rhythm_state": app.state.psyche.rhythm.state.value,
+                "remaining_bouts_today": plan.remaining_bouts_today,
+                "rest_tick_sec": round(plan.rest_tick_sec, 1),
+            },
+            notify_ai=notify_ai,
+            console_message=console_message,
+            source="webui",
+        )
+        woke = _maybe_trigger_wake(
+            app,
+            wake_now=wake_now,
+            summary=console_message or f"开发者在调试台执行了节律规划操作 ({sub})",
+        )
+        return {
+            "ok": True,
+            "action": action,
+            "sub_action": sub,
+            "woke_now": woke,
+            "rhythm_state": app.state.psyche.rhythm.state.value,
+            "bout": bout_dict,
+            "plan": plan.to_dict(now),
+            "event": ev,
+        }
+
     raise ValueError(
         f"不支持的调试台动作 action='{action}'（支持 token_feed / mood_adjust / energy_adjust / "
-        "memory_add / memory_update / memory_delete / profile_adjust / rhythm_adjust / console_message / sleep_consolidate）"
+        "memory_add / memory_update / memory_delete / profile_adjust / rhythm_adjust / console_message / "
+        "sleep_consolidate / planner_action）"
     )

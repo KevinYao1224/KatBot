@@ -101,6 +101,11 @@ class WakeContextBuilder:
         else:
             quota_desc = f"单轮 ≤ {policy.total_max_messages} 条"
 
+        subjective_feel = (
+            e.plan.subjective_feel
+            if (getattr(e, "plan", None) is not None and e.plan.subjective_feel)
+            else (e.state_label or tier_desc)
+        )
         state_vars: dict[str, Any] = {
             "bot_name": self._cfg.bot.name,
             "time_str": time_str,
@@ -112,6 +117,7 @@ class WakeContextBuilder:
             "energy_tier": e.tier,
             "energy_tier_desc": tier_desc,
             "energy_label": e.state_label,
+            "subjective_feel": subjective_feel,
             "window_5h_pct": int(round(e.window_5h_pct)),
             "month_health_pct": int(round(e.month_health * 100.0)),
             "mood_score": int(round(m.score)),

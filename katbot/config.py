@@ -169,6 +169,38 @@ def format_money(amount: float, currency: str = "USD") -> str:
     return f"{sign}{sym}{abs_v:.4f}"
 
 
+def _infer_model_family_ratios(
+    model: str, *, allow_gpt4o: bool = True
+) -> tuple[float, float, str] | None:
+    """当未显式配置 [pricing] 时，按主流模型族官方定价特征推导 (cached/input, output/input, family_tag)。"""
+    m = (model or "").strip().lower()
+    if not m or m.startswith(("test-", "test_", "mock")):
+        return None
+    if any(k in m for k in ("qwen3.8", "qwen3", "qwen-flash", "qwen-plus", "qwen-max", "qwen-turbo", "qwq")):
+        return (0.1067, 3.1333, "family:qwen3")
+    if "deepseek-v4" in m:
+        return (0.0200, 4.0000, "family:deepseek-v4")
+    if "deepseek" in m:
+        return (0.1000, 4.0000, "family:deepseek")
+    if "claude" in m:
+        return (0.1000, 5.0000, "family:claude")
+    if "gemini" in m:
+        return (0.2500, 4.0000, "family:gemini")
+    if any(k in m for k in ("gpt-6", "gpt-5")):
+        return (0.1000, 5.0000, "family:gpt5+")
+    if any(k in m for k in ("gpt-4.1", "o3", "o4", "o1")):
+        return (0.2500, 4.0000, "family:openai-4.1")
+    if allow_gpt4o and "gpt-4o" in m:
+        return (0.5000, 4.0000, "family:gpt-4o")
+    if any(k in m for k in ("kimi", "moonshot")):
+        return (0.2500, 3.0000, "family:kimi")
+    if "glm" in m:
+        return (0.2000, 3.0000, "family:glm")
+    if "doubao" in m:
+        return (0.2000, 3.0000, "family:doubao")
+    return None
+
+
 @dataclass(slots=True)
 class LLMRouteConfig:
     """单个逻辑对话模型路由配置（OpenAI-Compatible）。"""
@@ -366,6 +398,71 @@ class LLMConfig:
 
         return base if (base is not None and base.is_configured) else None
 
+    def resolve_token_weights(
+        self,
+        energy_cfg: EnergyConfig,
+        *,
+        role: str = "main",
+        model: str = "",
+    ) -> tuple[float, float, float, str]:
+        """解析以「主模型未命中输入 Token = 1.0」为单位基准的 (prompt_w, cached_w, completion_w, source)。
+
+        优先级：
+        1. `auto_weights_from_pricing=True` 且存在配置定价（`models.toml [pricing]` 或路由内联定价）：
+           直接按真实 `rate / main_input_rate` 归一化（支持主/子模型跨模型相对单价折算及免费向量 0 权重）；
+        2. 未配定价表但模型名命中主流模型族（Qwen3 / DeepSeek / Claude / Gemini / GPT / Kimi / GLM）：
+           按该模型族典型官方缓存折扣与输出倍率特化；
+        3. 回退到 `energy_cfg` 中的手动 `prompt_weight / cached_weight / completion_weight`。
+        """
+        manual_in = max(0.0, float(getattr(energy_cfg, "prompt_weight", 1.0)))
+        manual_cache = max(0.0, float(getattr(energy_cfg, "cached_weight", 0.2)))
+        manual_out = max(0.0, float(getattr(energy_cfg, "completion_weight", 3.0)))
+        if not bool(getattr(energy_cfg, "auto_weights_from_pricing", True)):
+            return (manual_in, manual_cache, manual_out, "manual")
+
+        target_model = (model or "").strip()
+        if not target_model:
+            if role == "embedding":
+                target_model = (self.embedding.model if self.embedding else "").strip()
+            else:
+                target_model = self.route(role).model.strip()
+
+        target_p = self.resolve_pricing(target_model, role=role) if target_model else None
+        main_model = self.route("main").model.strip()
+        main_p = self.resolve_pricing(main_model, role="main") if main_model else None
+
+        if target_p is not None:
+            t_in = target_p.effective_input_rate()
+            t_cache = target_p.effective_cached_rate()
+            t_out = target_p.effective_output_rate()
+            if t_in <= 0.0 and t_cache <= 0.0 and t_out <= 0.0:
+                return (0.0, 0.0, 0.0, f"pricing:{target_model}(free)")
+            if (
+                main_p is not None
+                and main_p.effective_input_rate() > 0.0
+                and target_p.currency.strip().upper() == main_p.currency.strip().upper()
+            ):
+                base_in = main_p.effective_input_rate()
+            elif t_in > 0.0:
+                base_in = t_in
+            else:
+                base_in = max(1e-6, t_out / max(0.5, manual_out))
+            return (
+                round(t_in / base_in, 6),
+                round(t_cache / base_in, 6),
+                round(t_out / base_in, 6),
+                f"pricing:{target_model}",
+            )
+
+        fam = _infer_model_family_ratios(
+            target_model, allow_gpt4o=(self.provider != "mock")
+        )
+        if fam is not None:
+            c_ratio, o_ratio, fam_tag = fam
+            return (1.0, round(c_ratio, 6), round(o_ratio, 6), fam_tag)
+
+        return (manual_in, manual_cache, manual_out, "manual")
+
     def estimate_effective_tokens_cost(
         self,
         effective_tokens: float,
@@ -373,21 +470,21 @@ class LLMConfig:
         *,
         role: str = "main",
     ) -> dict[str, Any] | None:
-        """按当前主模型定价与等效 Token 权重，将等效 Token 预算/投喂量折算为估算金额与上限金额。"""
+        """按当前主模型定价与生效等效 Token 权重，将等效 Token 预算/投喂量折算为估算金额与上限金额。"""
         route_cfg = self.route(role)
         pricing = self.resolve_pricing(route_cfg.model, role=role)
         if pricing is None:
             return None
 
-        w_in = max(0.01, float(energy_cfg.prompt_weight))
-        w_cache = max(0.01, float(energy_cfg.cached_weight))
-        w_out = max(0.01, float(energy_cfg.completion_weight))
+        w_in, w_cache, w_out, w_src = self.resolve_token_weights(
+            energy_cfg, role=role, model=route_cfg.model
+        )
+        eff_w_in = max(1e-6, w_in)
+        rate_in = pricing.effective_input_rate() / eff_w_in
+        rate_cache = (pricing.effective_cached_rate() / w_cache) if w_cache > 1e-6 else rate_in
+        rate_out = (pricing.effective_output_rate() / w_out) if w_out > 1e-6 else rate_in
 
-        rate_in = pricing.effective_input_rate() / w_in
-        rate_cache = pricing.effective_cached_rate() / w_cache
-        rate_out = pricing.effective_output_rate() / w_out
-
-        # 典型群聊等效 Token 结构估算（约 55% 未命中输入 + 15% 缓存命中 + 30% 输出）
+        # 当 auto_weights_from_pricing 开启且按定价归一化时，rate_in == rate_cache == rate_out，折算零误差
         est_per_1m_eff = 0.55 * rate_in + 0.15 * rate_cache + 0.30 * rate_out
         max_per_1m_eff = max(rate_in, rate_cache, rate_out)
         min_per_1m_eff = min(rate_in, rate_cache, rate_out)
@@ -400,6 +497,12 @@ class LLMConfig:
             "model": route_cfg.model,
             "currency": pricing.currency,
             "symbol": pricing.currency_symbol,
+            "weights": {
+                "prompt": round(w_in, 4),
+                "cached": round(w_cache, 4),
+                "completion": round(w_out, 4),
+                "source": w_src,
+            },
             "est_per_1m_eff": round(est_per_1m_eff, 6),
             "max_per_1m_eff": round(max_per_1m_eff, 6),
             "min_per_1m_eff": round(min_per_1m_eff, 6),
@@ -424,22 +527,22 @@ class RhythmConfig:
     rest_max_unread_age_sec: float = 900.0  # 休息期单条未读最长晾置兜底（15分钟），超时哪怕只有1条也放行看一眼
     sleep_tick_min_sec: float = 1200.0
     sleep_tick_max_sec: float = 3000.0
-    active_idle_decay_sec: float = 120.0  # 活跃期连续无互动超过 120 秒（约 4 个 30s 心跳）滑回休息期
-    active_max_duration_sec: float = 420.0  # 单轮活跃期累计最长 7 分钟硬上限，防止无限连环话痨
+    active_idle_decay_sec: float = 420.0  # 活跃波次内连续无互动超过 7 分钟则自然冷场下线回休息期
+    active_max_duration_sec: float = 1800.0  # 单次活跃波次兜底时长上限（规划器启用时按波次信封 D_eff 动态控制）
     at_wake_cooldown_sec: float = 45.0  # 非管理员 @Bot 的强唤醒冷却时间（防连环 @ 刷 Token）
     ignore_at_during_sleep: bool = True  # 深夜睡眠期忽略普通群友 @ 强唤醒（仅管理员可吵醒）
     message_debounce_sec: float = 3.5  # 收到普通消息后的最小静默防抖时间
     sleep_start_hour: int = 1  # 凌晨 1:00 进入睡眠基线时段
     sleep_end_hour: int = 8  # 早 8:00 退出睡眠基线时段
     rest_maintenance_interval_sec: float = 600.0  # 休息期维护任务间隔
-    # 拟人化 RESTING ⇄ ACTIVE 周期循环（蓄电后自然上线水群，冷场或聊够后下线休整）
+    # 拟人化 RESTING ⇄ ACTIVE 周期循环（蓄势后自然上线水群，冷场或聊够后下线休整）
     active_cycle_enabled: bool = True
-    active_cycle_min_energy_pct: float = 60.0  # 小时精力 >= 该值才触发周期上线水群
-    active_cycle_min_interval_min: float = 90.0  # 两次自动水群最小间隔（分钟）
-    active_cycle_max_interval_min: float = 180.0  # 两次自动水群最大间隔（分钟）
-    active_cycle_hot_unread: int = 6  # 单群短时热聊触发上线水群的未读条数门槛
+    active_cycle_min_energy_pct: float = 60.0  # 旧模式兼容阈值
+    active_cycle_min_interval_min: float = 90.0  # 旧模式兼容间隔（分钟）
+    active_cycle_max_interval_min: float = 180.0
+    active_cycle_hot_unread: int = 6  # 单群短时热聊提前兑换活跃波次的未读条数门槛
     active_cycle_hot_window_min: float = 10.0  # 热聊统计时间窗（分钟）
-    active_idle_heartbeats_exit: int = 2  # ACTIVE 连续 N 次心跳无新未读则自然下线回 RESTING
+    active_idle_heartbeats_exit: int = 10  # ACTIVE 连续 N 次心跳无新未读则判定冷场自然下线回 RESTING
     active_batch_unread_trigger: int = 10  # v1.9.0 ACTIVE 期间未满心跳即攒够 N 条未读时提前触发下一波批处理
 
 
@@ -527,40 +630,53 @@ class ThinkingConfig:
 
 @dataclass(slots=True)
 class EnergyConfig:
-    """v1.10.0 拟人社交电量 + 在线成本自校准 + 5h/月弹性配额 + 心情条与 ROI 配置。"""
+    """v1.16.0 第一性原理分类单耗 + 星期/时段加权日预算 + 会话后滚动节律规划配置（含向后兼容旧字段）。"""
 
-    # 只控制拟人电量与 5h 节律策略；无论是否启用，都执行自然月额度。
+    # 控制拟人节律规划与动态节流；无论是否启用，都严格执行自然月硬限额。
     enabled: bool = True
-    # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
+    # 默认以主模型未命中输入=1.0 为单位，自动从模型定价或模型族特征特化缓存与输出权重；关闭或无匹配时回退下方手动权重
+    auto_weights_from_pricing: bool = True
+    # 手动回退等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
     prompt_weight: float = 1.0
     cached_weight: float = 0.2
     completion_weight: float = 3.0
-    # 本地自然月已入账的等效 Token 上限；仅投喂或提高此配置可增加额度。
+    # 本地自然月已入账的等效 Token 硬上限；仅投喂或提高此配置可增加额度。
     monthly_effective_budget: int = 12_000_000
-    window_5h_budget: int = 0  # 0 = 自动推导为 B_day* × window_5h_ratio；>0 则作为 5h 基准窗口并随月度健康度弹性缩放
-    window_5h_ratio: float = 0.55  # 自动推导 5h 窗口占剩余日均预算的比例
-    window_5h_enter_pct: float = 10.0  # 5h 保险丝余量 <= 10% 触发财务冷却锁
-    window_5h_exit_pct: float = 40.0  # 5h 保险丝滑回 >= 40% 解除财务冷却锁
-    # 兼容旧配置字段（不再参与四池 ODE 计算，仅保留读取兼容防止旧 config.toml 报错）
+
+    # --- v1.16.0 星期/时段加权日预算与会话后滚动节律规划（一级核心旋钮） ---
+    planner_enabled: bool = True  # 启用新版分类单耗 + 滚动时域节律规划器
+    weekend_budget_mult: float = 1.5  # 周六/周日相对工作日的日额度权重倍率
+    weekday_weights: list[float] = field(default_factory=list)  # 可选 7 天自定义权重 [周一..周日]，留空由 weekend_budget_mult 生成
+    rhythm_style: str = "balanced_waves"  # "balanced_waves" | "long_deep" | "frequent_short" | "custom"
+    target_active_bouts_per_day: int = 3  # 期望每日活跃波次数（超出物理/预算边界时自动截断并告警）
+    target_active_bout_minutes: float = 20.0  # 期望单次活跃波次持续分钟数（硬边界 5~60m）
+    evening_activity_weight: float = 1.6  # 晚间黄金档（18:00~入睡）活跃分布密度权重
+    morning_activity_weight: float = 0.65  # 早间（起床~12:00）活跃分布密度权重
+    max_active_duty_ratio: float = 0.40  # 防话痨硬上限：每日总活跃时长最多占清醒时长的比例
+    rest_patrol_per_chat_messages: int = 1  # 休息期普通心跳单群轻发言上限（0 表示沿用 session.max_messages_sent）
+    rest_patrol_total_messages: int = 2  # 休息期普通心跳跨群总发言上限
+    rest_patrol_max_steps: int = 4  # 休息期普通心跳最大步数（鼓励潜水或随口 1 句，想深聊则提前兑换 ACTIVE 波次）
+
+    # --- 兼容旧配置字段（静默保留读取兼容，防止旧 config.toml / 旧配置包报错） ---
+    window_5h_budget: int = 0
+    window_5h_ratio: float = 0.55
+    window_5h_enter_pct: float = 10.0
+    window_5h_exit_pct: float = 40.0
     hourly_effective_budget: int = 150_000
     daily_effective_budget: int = 650_000
     weekly_effective_budget: int = 3_600_000
-    # 拟人社交电量与 PFM 脉冲频率调制参数（Layer 2）
-    comfort_waves_per_day: float = 4.5  # 生理舒适上限（每天最多满血水群波次，预算再宽裕也不变话痨）
-    idle_budget_share: float = 0.22  # 休息期空转巡检最多占日均可用预算的比例（自动推导休息巡检倍率）
-    drain_per_session: float = 3.0  # v1.13.0 每次有效交互 Session 消耗的基础社交电量点（1 步纯潜水仅 0.25x）
-    drain_per_loop: float = 2.2  # v1.13.0 每个 Agent Loop 步数消耗的社交电量点（与拆句条数解耦，鼓励连发短句）
-    drain_per_message: float = 0.0  # 兼容旧配置字段（v1.13.0 起不再按发言条数扣电，避免惩罚拆句连发）
-    drain_per_active_min: float = 1.5  # 活跃水群每持续 1 分钟消耗的社交电量点
-    drain_per_10k_tokens: float = 0.8  # 每消耗 1 万等效 Token 的轻微认知消耗（让纯潜水几乎不掉电）
-    # 四级精力分段阈值（作用于拟人社交电量）
+    comfort_waves_per_day: float = 4.5
+    idle_budget_share: float = 0.22
+    drain_per_session: float = 3.0
+    drain_per_loop: float = 2.2
+    drain_per_message: float = 0.0
+    drain_per_active_min: float = 1.5
+    drain_per_10k_tokens: float = 0.8
     abundant_threshold: float = 0.70
     normal_threshold: float = 0.35
     tired_threshold: float = 0.15
-    # 社交电量滞回小憩充能锁（<= 15% 进入小憩 -> >= 70% 满血出关）
     recharge_enter_pct: float = 15.0
     recharge_exit_pct: float = 70.0
-    # 兼容旧配置字段（v1.13.0 起已移除 15 分钟防刷屏刹车，不再额外截断发言配额）
     chatter_soft_msgs_15m: int = 0
     chatter_hard_msgs_15m: int = 0
     # 心情条与长期均值死区负反馈参数（死区内零梯度保留个性，越界平滑拉回）
@@ -570,7 +686,6 @@ class EnergyConfig:
     mood_deadband_high: float = 70.0
     mood_ema_hours: float = 48.0
     mood_adapt_rate: float = 0.08
-    # 旧版精力死区参数（保留字段兼容旧 config.toml，v1.10.0 起由在线成本自校准 + 月度健康度接管）
     energy_deadband_low: float = 0.35
     energy_deadband_high: float = 0.78
     energy_ema_hours: float = 24.0
@@ -587,10 +702,9 @@ class EnergyConfig:
     roi_prior_beta: float = 1.5
     roi_decay: float = 0.85
     roi_exploration_weight: float = 0.12
-    # 开发者投喂 Token 的心情与社交电量加成参数
+    # 开发者投喂 Token 的心情加成参数
     feed_mood_per_10k: float = 1.5
     feed_mood_max_bonus: float = 12.0
-    # 精力处于 normal(35%-70%) 时后台记忆巩固蓄水门槛
     consolidation_batch_min_msgs: int = 16
 
 
@@ -598,13 +712,14 @@ class EnergyConfig:
 class CalibrationConfig:
     """在线成本自校准先验（零隐私；导出配置包时自动写入，供同模型新实例免磨合冷启动）。"""
 
-    tokens_per_pt: float = 0.0  # >0 表示有效先验：每 1 点社交电量对应的实测等效 Token
-    tokens_per_peek: float = 0.0  # >0 表示有效先验：每次 RESTING 空转巡检的实测等效 Token
-    source_model: str = ""  # 产出该先验的主模型名（环境指纹）
-    prompt_pack: str = ""  # 产出该先验的提示词包名（环境指纹）
-    thinking_mode: str = ""  # 思考策略环境指纹（如 "low" / "low|active:medium,multi_chat:medium" / "off"）
-    sample_waves: float = 0.0  # 导出时已累积的有效折合波次（先验置信度）
-    calibrated_at: float = 0.0  # 最近标定时间戳
+    tokens_per_pt: float = 0.0
+    tokens_per_peek: float = 0.0
+    source_model: str = ""
+    prompt_pack: str = ""
+    thinking_mode: str = ""
+    sample_waves: float = 0.0
+    calibrated_at: float = 0.0
+    variants_json: str = ""  # v1.16.0 5 类会话变体校准快照 JSON
 
 
 @dataclass(slots=True)

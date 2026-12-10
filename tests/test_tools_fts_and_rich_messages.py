@@ -514,8 +514,8 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=MockLLMClient(), capabilities=[])
         try:
-            # 打空电量至 critical (0%)
-            app.state.psyche.energy_engine.adjust_state(battery_pct=0.0, mode="percent")
+            # 模拟当月额度耗尽（critical 档）：拦截普通/特别关注唤醒，开发者入站信号仍统一归为 ADMIN_MESSAGE(80)
+            app.state.psyche.energy_engine.adjust_state(month_val=0.0, mode="percent")
             self.assertEqual(app.state.psyche.energy_engine.evaluate().tier, "critical")
 
             # 开发者群内普通发言（未 @）-> 静默入池不强唤醒

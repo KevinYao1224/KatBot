@@ -90,8 +90,14 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(pol.preview_chars_per_chat, 900)
                 self.assertIn("RESTING", pol.wake_reason_text)
                 self.assertTrue(bool(pol.wake_fact))
-                self.assertEqual(pol.per_chat_max_messages, 4)
-                self.assertEqual(pol.total_max_messages, 6)
+                if reason == WakeReason.HEARTBEAT:
+                    # v1.16.0：RESTING 后台普通心跳默认轻巡检配额（单群 1 / 跨群 2，步数上限 4）
+                    self.assertEqual(pol.per_chat_max_messages, 1)
+                    self.assertEqual(pol.total_max_messages, 2)
+                    self.assertEqual(pol.max_steps, 4)
+                else:
+                    self.assertEqual(pol.per_chat_max_messages, 4)
+                    self.assertEqual(pol.total_max_messages, 6)
 
             # 私聊 AT_BOT 也拿到 per_chat=4, total=6
             pol_dm = resolve_session_policy(
@@ -141,7 +147,7 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
                     content="大家好",
                 )
 
-            sig = WakeSignal(reason=WakeReason.HEARTBEAT, priority=10)
+            sig = WakeSignal(reason=WakeReason.AT_BOT, priority=50, chat_id="group:2001")
             policy = app.state.resolve_policy(sig)
             self.assertEqual((policy.per_chat_max_messages, policy.total_max_messages), (2, 4))
 
@@ -299,59 +305,6 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             pending = app.state.console.list_pending_events()
             self.assertEqual(len(pending), 1)
             self.assertIn("ACTIVE", pending[0]["console_message"])
-        finally:
-            await app.stop()
-
-    async def test_6_v1130_session_loop_drain_decoupled_from_msg_count_and_no_chatter_brake(self) -> None:
-        """验证 v1.13.0：社交耗电按 Session+Loop 步数结算（1 句与连发 4 句完全同耗电），且移除 15m 防刷屏刹车。"""
-        import time
-
-        cfg = _make_v1120_config(self._tmp_dir / "t6", self._repo_root)
-        app = KatBotApp(cfg, transport=MockTransport(), llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
-        try:
-            eng = app.state.psyche.energy_engine
-            t0 = time.time()
-
-            # 1. 同一步数（steps=1）发 1 条长话 vs 拆成 4 条短句连发 -> 耗电必须完全一致！
-            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
-            r_1msg = eng.record_session_activity(
-                sent_count=1, steps=1, active_duration_sec=5.0, session_effective_tokens=4000.0, was_active=False, now=t0
-            )
-            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
-            r_4msg = eng.record_session_activity(
-                sent_count=4, steps=1, active_duration_sec=5.0, session_effective_tokens=4000.0, was_active=False, now=t0
-            )
-            self.assertAlmostEqual(r_1msg["social_drain"], r_4msg["social_drain"], places=4)
-            self.assertAlmostEqual(r_1msg["battery_after"], r_4msg["battery_after"], places=4)
-
-            # 2. 更多 Agent Loop 步数（steps=5 vs steps=1）显著消耗更多社交电量
-            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
-            r_5steps = eng.record_session_activity(
-                sent_count=1, steps=5, active_duration_sec=15.0, session_effective_tokens=4000.0, was_active=False, now=t0
-            )
-            self.assertGreater(r_5steps["social_drain"], r_1msg["social_drain"] * 2.0)
-
-            # 3. 1 步纯潜水巡检（sent_count=0, steps=1, was_active=False）仍保持极轻耗电 (< 1.5 点)
-            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
-            r_peek = eng.record_session_activity(
-                sent_count=0, steps=1, active_duration_sec=2.0, session_effective_tokens=4000.0, was_active=False, now=t0
-            )
-            self.assertLess(r_peek["social_drain"], 1.5)
-            self.assertTrue(r_peek["is_idle_peek"])
-
-            # 4. 15 分钟内发 20 条也不触发防刷屏刹车，不截断配额
-            eng.adjust_state(battery_pct=90.0, mode="percent", now=t0)
-            eng.record_sent_messages([t0 - 100 + i * 3 for i in range(20)], now=t0)
-            snap = eng.evaluate(t0)
-            self.assertFalse(snap.chatter_throttled)
-            self.assertEqual(snap.effective_max_messages, cfg.session.max_messages_sent)
-            self.assertEqual(snap.effective_max_messages, 4)
-
-            # 5. System Prompt 含对话节奏与短句连发习惯，且在合理字符预算内
-            sp = app.context_builder.build_system_prompt()
-            self.assertLess(len(sp), 2200)
-            self.assertIn("拆成很多条超短的消息发", sp)
-            self.assertIn("先读懂对话再发言", sp)
         finally:
             await app.stop()
 

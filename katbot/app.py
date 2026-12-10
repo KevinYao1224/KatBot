@@ -109,6 +109,12 @@ class KatBotApp:
         for cap in (capabilities if capabilities is not None else default_caps):
             self.register_capability(cap)
 
+        # 工具与提示词全部就绪后绑定至节律规划器，实时测量静态前缀真实 Token 底盘
+        self.state.psyche.energy_engine.bind_planner_runtime(
+            prompts=self.prompts,
+            broker=self.broker,
+        )
+
         # 独立状态观测 WebUI 与实时 Trace 环形缓冲区
         self.trace_buffer = WebUITraceBuffer(maxlen=250)
 
@@ -477,13 +483,16 @@ class KatBotApp:
         meta: dict[str, Any] | None = None,
     ) -> SessionOutcome:
         """供仿真器、调试或自定义 Hook 直接触发一次清醒周期。"""
+        eff_meta: dict[str, Any] = {"manual_wake": True}
+        if meta:
+            eff_meta.update(meta)
         return await self.scheduler.run_session_once(
             WakeSignal(
                 reason=reason,
                 priority=30,
                 chat_id=chat_id,
                 summary=summary,
-                meta=dict(meta or {}),
+                meta=eff_meta,
             )
         )
 

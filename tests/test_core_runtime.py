@@ -941,31 +941,27 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
-    async def test_token_dual_pool_energy_engine_tiers_and_chatter_brake(self) -> None:
-        """验证 v1.3.0 Token 双池精力引擎：加权计费(KV缓存折扣)、小时/日双池四级降级、管理员保底、15m防刷屏刹车与滑窗恢复。"""
+    async def test_effective_token_kv_cache_weighting_and_monthly_hard_cap(self) -> None:
+        """验证等效 Token 加权计费（KV 缓存折扣）与月度硬上限耗尽守恒。"""
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
         cfg.data_dir = self._tmp_dir
         cfg.session.max_messages_sent = 2
         cfg.session.max_steps = 8
         cfg.rhythm.sleep_start_hour = 0
         cfg.rhythm.sleep_end_hour = 0
-        cfg.energy.monthly_effective_budget = 9_000_000
+        cfg.energy.monthly_effective_budget = 15_000_000
         llm = MockLLMClient()
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
         try:
             t0 = time.time()
-
-            # 1. 刚启动无消耗 -> abundant(100%)，充沛态允许活跃与速览
             snap_fresh = app.state.psyche.energy_engine.evaluate(t0)
             self.assertEqual(snap_fresh.tier, "abundant")
-            self.assertAlmostEqual(snap_fresh.energy, 1.0, places=3)
-            self.assertEqual(snap_fresh.fatigue, 0.0)
             self.assertTrue(snap_fresh.allow_active)
             self.assertTrue(snap_fresh.allow_skim_llm)
-            self.assertEqual(snap_fresh.min_unread_to_wake, 1)
+            self.assertIsNotNone(snap_fresh.plan)
 
-            # 2. 记录带 KV 缓存命中的调用：prompt=2000, cached=1000(0.2x), completion=500(3.0x)
+            # 记录带 KV 缓存命中的调用：prompt=2000, cached=1000(0.2x), completion=500(3.0x)
             # uncached=1000*1 + cached=1000*0.2 + completion=500*3 = 2700 effective
             eff = app.state.psyche.energy_engine.record_usage(
                 role="main",
@@ -977,59 +973,18 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertAlmostEqual(eff, 2700.0, places=2)
 
-            # 3. 模拟活跃聊嗨放电至 tired 档（社交电量 22% ∈ [15%, 35%)）
-            app.state.psyche.energy_engine.adjust_state(battery_pct=22.0, mode="percent", now=t0)
-            snap_tired = app.state.psyche.energy_engine.evaluate(t0)
-            self.assertEqual(snap_tired.tier, "tired")
-            self.assertAlmostEqual(snap_tired.battery_pct, 22.0, places=1)
-            self.assertEqual(snap_tired.consolidation_mode, "deferred")
-            self.assertEqual(snap_tired.min_unread_to_wake, 6)
-            self.assertLess(snap_tired.at_energy_multiplier, 1.0)
-
-            # tired 档下群里只有 2 条普通未读（< 6 条门槛）-> 心跳 0 Token 直接跳过
-            for i in range(2):
-                await transport.inject_message(
-                    chat_id="group:9100",
-                    chat_name="精力测试群",
-                    sender_id="u1",
-                    sender_name="路人",
-                    content=f"普通闲聊 {i}",
-                )
-            tick_outcome = await app.scheduler._handle_heartbeat_tick()
-            self.assertIsNone(tick_outcome)
-            self.assertEqual(len(llm.call_history), 0)
-
-            # 4. 社交电量降至 5%（<= recharge_enter_pct）-> 触发小憩充能锁与 critical 档
-            app.state.psyche.energy_engine.adjust_state(battery_pct=5.0, mode="percent", now=t0)
-            snap_crit = app.state.psyche.energy_engine.evaluate(t0)
-            self.assertEqual(snap_crit.tier, "critical")
-            self.assertTrue(snap_crit.recharging)
-            self.assertFalse(snap_crit.allow_active)
-            self.assertFalse(snap_crit.allow_skim_llm)
-            self.assertEqual(snap_crit.at_energy_multiplier, 0.0)
-            # 管理员唤醒在 critical 档依然保有应急底线
-            snap_admin = app.state.psyche.energy_engine.evaluate(t0, is_admin_wake=True)
-            self.assertGreaterEqual(snap_admin.effective_max_messages, 1)
-            self.assertGreaterEqual(snap_admin.effective_max_steps, 5)
-
-            # 5. 经过静默休息后，线性回血单调上升 -> 自动脱离小憩锁并恢复充沛态
-            snap_30m = app.state.psyche.energy_engine.evaluate(t0 + 30 * 60)
-            snap_recovered = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600)
-            self.assertGreater(snap_30m.battery_pct, snap_crit.battery_pct)
-            self.assertGreater(snap_recovered.battery_pct, snap_30m.battery_pct)
-            self.assertEqual(snap_recovered.tier, "abundant")
-            self.assertFalse(snap_recovered.recharging)
-            self.assertGreaterEqual(snap_recovered.energy, 0.70)
-
-            # 6. v1.13.0 验证已移除 15 分钟防刷屏刹车：高频发言不再强制把配额压成 1
-            t_brake = t0 + 70 * 60
-            app.state.psyche.energy_engine.record_sent_messages(
-                [t_brake - 120 + i * 10 for i in range(12)],
-                now=t_brake,
+            # 耗尽整个月度硬性总额度后，静置 6 小时仍保持 month_exhausted / critical
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=15_000_000,
+                now=t0,
             )
-            snap_brake = app.state.psyche.energy_engine.evaluate(t_brake)
-            self.assertFalse(snap_brake.chatter_throttled)
-            self.assertEqual(snap_brake.effective_max_messages, cfg.session.max_messages_sent)
+            snap_empty = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600, is_admin_wake=True)
+            self.assertTrue(snap_empty.month_exhausted)
+            self.assertEqual(snap_empty.remaining_month, 0.0)
+            self.assertEqual(snap_empty.tier, "critical")
+            self.assertEqual(snap_empty.effective_max_steps, 0)
         finally:
             await app.stop()
 
@@ -1956,15 +1911,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("有意思", ranked[0][1].vibe_tag)
             self.assertEqual(ranked[1][0].chat_id, "group:9802")
 
-            # 4. 社交电量降至 tired 档（25%）：同样 4 条未读，低 ROI 水群被跳过，但高 ROI 好玩群放宽门槛可唤醒
-            app.db.advance_read_cursor("group:9801", app.db.get_latest_seq("group:9801"))
-            app.state.psyche.energy_engine.adjust_state(battery_pct=25.0, mode="percent", now=now)
-            should_wake_low, reason_low, _ = app.state.should_wake_for_heartbeat(
-                app.db.get_unread_summaries(), now=now
-            )
-            self.assertFalse(should_wake_low)
-            self.assertIn("energy_tired_unread", reason_low)
-
+            # 4. 满足蓄水门槛时心跳优先选中高 ROI 好玩群
             for i in range(3):
                 await transport.inject_message(
                     chat_id="group:9801",
@@ -2031,19 +1978,16 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             assert app.webui is not None
             base_url = app.webui.url
 
-            # 先消耗部分 5h 窗口额度并调低社交电量至 30%，验证投喂同时抬升 5h/月度额度与社交电量
-            app.state.psyche.energy_engine.adjust_state(battery_pct=30.0, mode="percent")
+            # 先消耗部分今日额度，验证投喂同时抬升今日有效额度、月总额度与心情
             app.state.psyche.energy_engine.record_usage(
                 role="main",
                 model="test-flash",
-                prompt_tokens=80_000,
+                prompt_tokens=40_000,
                 cached_tokens=0,
                 completion_tokens=0,
             )
             before_energy = app.state.psyche.energy_engine.evaluate()
             before_mood = app.state.psyche.mood.evaluate()
-            self.assertLess(before_energy.battery_pct, 35.0)
-            self.assertLess(before_energy.window_5h_pct, 50.0)
 
             # 1. 通过 WebUI POST /api/feed 投喂 60_000 Token
             async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
@@ -2059,7 +2003,10 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
                 ov = (await client.get("/api/overview")).json()
                 self.assertEqual(ov["psyche"]["energy"]["fed_today"], 60_000)
-                self.assertGreater(ov["psyche"]["energy"]["battery_pct"], before_energy.battery_pct)
+                self.assertGreater(
+                    ov["psyche"]["energy"]["daily_effective_budget"],
+                    before_energy.daily_effective_budget,
+                )
                 self.assertEqual(len(ov["feeds"]["pending"]), 1)
 
             # 2. 通过 CLI 工具函数再投喂 40_000 Token（验证 SQLite WAL 跨路径热生效）
@@ -2069,8 +2016,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             after_energy = app.state.psyche.energy_engine.evaluate()
             self.assertEqual(after_energy.fed_today, 100_000)
             self.assertEqual(after_energy.monthly_effective_budget, 1_900_000)
-            self.assertGreater(after_energy.window_5h_pct, before_energy.window_5h_pct)
-            self.assertGreater(after_energy.battery_pct, 75.0)
+            self.assertGreater(after_energy.remaining_today, before_energy.remaining_today)
 
             # 3. 唤醒 Session 1 -> 应当看到特殊投喂提示，包含两条投喂与附言
             await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="巡检")
@@ -2179,59 +2125,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
-    async def test_four_pool_ode_cascade_smooth_refill_hard_month_and_budget_validation(self) -> None:
-        """验证 v1.3.2 四池连续 ODE 阶梯精力模型：预算不等式强校验、平滑无突变回充、上级枯竭降速与月硬上限守恒。"""
-        from katbot.state.psyche import resolve_validated_budgets
-
-        cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
-        cfg.data_dir = self._tmp_dir
-        cfg.rhythm.sleep_start_hour = 1
-        cfg.rhythm.sleep_end_hour = 8  # 非睡眠 17 小时
-
-        # 1. 校验 5h 窗口超过月度硬上限时自动钳制并告警
-        cfg.energy.monthly_effective_budget = 10_000_000
-        cfg.energy.window_5h_budget = 15_000_000  # > 月度硬总额度 -> 必须告警并钳制
-
-        b_5h, b_d, b_w, b_m, awake_h, warnings = resolve_validated_budgets(cfg.energy, cfg.rhythm)
-        self.assertEqual(b_m, 10_000_000)
-        self.assertEqual(b_5h, 10_000_000)
-        self.assertEqual(awake_h, 17.0)
-        self.assertGreaterEqual(len(warnings), 1)
-
-        # 2. 验证社交电量线性平滑回充与月度硬上限守恒（消耗完月预算后即使静置数小时，仍保持 month_exhausted/critical）
-        cfg.energy.window_5h_budget = 100_000
-        cfg.energy.monthly_effective_budget = 1_200_000
-        llm = MockLLMClient()
-        transport = MockTransport()
-        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
-        try:
-            t0 = datetime(2026, 7, 15, 12).timestamp()
-            app.state.psyche.energy_engine.adjust_state(battery_pct=20.0, mode="percent", now=t0)
-            s0 = app.state.psyche.energy_engine.evaluate(t0)
-            s15 = app.state.psyche.energy_engine.evaluate(t0 + 15 * 60)
-            s60 = app.state.psyche.energy_engine.evaluate(t0 + 60 * 60)
-            self.assertAlmostEqual(s0.battery_pct, 20.0, places=1)
-            self.assertGreater(s15.battery_pct, s0.battery_pct)
-            self.assertGreater(s60.battery_pct, s15.battery_pct)
-            self.assertGreater(s0.rest_rate_per_hour, 0.0)
-            self.assertGreater(s0.sleep_rate_per_hour, 0.0)
-
-            # 耗尽整个月度硬性总额度（1,200,000）-> 静置 6 小时仍受月硬上限约束保持 critical
-            app.state.psyche.energy_engine.record_usage(
-                role="main", model="test", prompt_tokens=1_200_000, now=t0 + 60
-            )
-            s_empty = app.state.psyche.energy_engine.evaluate(t0 + 60)
-            s_later = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600, is_admin_wake=True)
-            self.assertEqual(s_empty.remaining_month, 0.0)
-            self.assertEqual(s_later.remaining_month, 0.0)
-            self.assertTrue(s_later.month_exhausted)
-            self.assertEqual(s_later.tier, "critical")
-            self.assertEqual(s_later.effective_max_steps, 0)
-        finally:
-            await app.stop()
-
     async def test_critical_energy_blocks_admin_group_chat_plans_and_webui_no_embedding_spam(self) -> None:
-        """验证 v1.3.2 线上 Bug 修复：0% 电量时拦截开发者群聊/群@、特别私聊与到点计划（仅留私聊紧急通道），且 WebUI 用户详情零远程 Embedding 调用。"""
+        """验证当月预算耗尽（critical）时暂缓普通/特别私聊与到点计划，且 WebUI 用户详情零远程 Embedding 调用。"""
         import httpx
 
         embed_calls = 0
@@ -2257,8 +2152,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         await app.start()
         try:
             assert app.webui is not None
-            # 打空社交电量至 critical (0%)
-            app.state.psyche.energy_engine.adjust_state(battery_pct=0.0, mode="percent")
+            # 模拟当月额度耗尽进入 critical 档
+            app.state.psyche.energy_engine.adjust_state(month_val=0.0, mode="percent")
             self.assertEqual(app.state.psyche.energy_engine.evaluate().tier, "critical")
             app.bus.drain_wakes()
 
@@ -2703,10 +2598,11 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             await app._handle_incoming_message(dm2, "路人甲")
             self.assertEqual(len(app.bus.drain_wakes()), 0)
 
-            # 4. 电量告急（critical）时普通私聊概率归零冻结，但管理员私聊仍豁免
+            # 4. 当月预算耗尽（critical）时普通私聊概率归零冻结，但管理员私聊入站仍保持 ADMIN_MESSAGE
             app.scheduler._last_at_wake_at = 0.0
+            app.scheduler._last_at_wake_by_chat.clear()
             app.state.psyche.energy_engine.adjust_state(
-                battery_pct=0.0, mode="percent"
+                month_val=0.0, mode="percent", now=day_ts + 125.0
             )
             dm3 = Message(
                 chat_id="private:50001",
@@ -2872,6 +2768,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         cfg.webui.enabled = True
         cfg.webui.host = "127.0.0.1"
         cfg.webui.port = 0
+        cfg.energy.monthly_effective_budget = 15_000_000
         cfg.energy.mood_deadband_low = 30.0
         cfg.energy.mood_deadband_high = 70.0
         cfg.energy.mood_adapt_rate = 0.12
@@ -2932,52 +2829,40 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(m_low.neg_gain, 1.0)
             self.assertGreater(m_low.delta_bias, 0.0)
 
-            # 4. v1.10.0 预算宽裕区（生理主导）：@与主动意愿乘子均为 1.0（保留原生个性），巡检倍率按空转预算配额自动推导
+            # 4. 预算规划器正常区 vs 预算收紧区（消耗 85% 本月总额后 month_health 显著收紧）
             e_mid = app.state.psyche.energy_engine.evaluate(t0)
-            ea_norm = app.state.psyche.energy_pace.sample(e_mid, now=t0 + 600.0, is_sleeping=False)
-            self.assertEqual(ea_norm.deadband_zone, "budget_abundant")
-            self.assertGreaterEqual(ea_norm.tick_pace_mult, 1.0)
-            self.assertEqual(ea_norm.at_willingness_mult, 1.0)
-            self.assertEqual(ea_norm.proactive_pace_mult, 1.0)
-
-            # 5. 预算吃紧时（消耗 75% 本月总额）：自动切入 budget_constrained，拉长巡检倍率并温和收敛 @/主动意愿
+            self.assertEqual(e_mid.operating_regime, "budget_abundant")
             now_cur = time.time()
             app.state.psyche.energy_engine.record_usage(
                 role="main",
                 model="test",
-                prompt_tokens=int(cfg.energy.monthly_effective_budget * 0.75),
+                prompt_tokens=int(cfg.energy.monthly_effective_budget * 0.96),
                 now=now_cur,
             )
             e_tight = app.state.psyche.energy_engine.evaluate(now_cur + 5.0)
-            ea_tight = app.state.psyche.energy_pace.sample(e_tight, now=now_cur + 5.0, is_sleeping=False)
-            self.assertEqual(ea_tight.deadband_zone, "budget_constrained")
-            self.assertLess(ea_tight.at_willingness_mult, 1.0)
-            self.assertLess(ea_tight.proactive_pace_mult, 1.0)
+            self.assertEqual(e_tight.operating_regime, "budget_constrained")
 
-            # 6. 状态包导出并还原 social_battery / energy_calibration / proactive_state / mood
+            # 5. 状态包导出并还原 rhythm_planner / cost_variants / proactive_state / mood
             app.state.record_chat_visit("group:1234", now=t0)
             async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
                 ov = (await client.get("/api/overview")).json()
-                self.assertIn("energy_adaptive", ov["psyche"])
-                self.assertIn("calibration", ov["psyche"]["energy"])
+                self.assertIn("rhythm_plan", ov)
                 self.assertIn("proactive", ov)
-                self.assertEqual(ov["psyche"]["energy_adaptive"]["deadband_zone"], "budget_constrained")
                 self.assertGreater(ov["psyche"]["mood"]["pos_gain"], 1.0)
 
                 bundle = (await client.get("/api/state/export", params={"fmt": "json"})).json()
-                self.assertIsNotNone(bundle["psyche"]["social_battery"])
-                self.assertIsNotNone(bundle["psyche"]["energy_calibration"])
+                self.assertIn("rhythm_planner", bundle["psyche"])
+                self.assertIn("cost_variants", bundle["psyche"])
                 self.assertIsNotNone(bundle["psyche"]["proactive_state"])
 
-                # 7. WebUI 一键重置自适应系数与校准器
+                # 6. WebUI 一键重置自适应系数与校准器
                 r_rst = await client.post("/api/state/reset_adaptive", json={})
                 self.assertEqual(r_rst.status_code, 200)
                 rst_data = r_rst.json()
                 self.assertEqual(rst_data["mood"]["pos_gain"], 1.0)
                 self.assertEqual(rst_data["mood"]["delta_bias"], 0.0)
-                self.assertIn("calibration", rst_data)
 
-                # 8. 再通过 WebUI /api/state/import 覆盖导入，确认状态无损恢复
+                # 7. 再通过 WebUI /api/state/import 覆盖导入，确认状态无损恢复
                 r_imp = await client.post(
                     "/api/state/import", json={"bundle": bundle, "replace": True}
                 )

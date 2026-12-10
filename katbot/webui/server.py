@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import datetime as dt
 import json
 import logging
 import re
@@ -22,12 +24,18 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .. import __version__
 from ..config import format_money
-from ..config_packs import ConfigPackManager, snapshot_config_dict, validate_pack_name
+from ..config_packs import (
+    ConfigPackManager,
+    apply_sanitized_payload_to_config,
+    snapshot_config_dict,
+    validate_pack_name,
+)
 from ..state.cli import (
     export_state_bundle_dict,
     export_state_markdown,
     import_state_bundle_dict,
 )
+from ..state.planner import ActiveBoutEnvelope, VariantCostEstimator, solve_rhythm_plan_stateless
 from ..state.psyche import local_day_key, resolve_validated_budgets
 from ..store.models import MemoryItem, UserProfile
 from .console_routes import build_console_events_payload, handle_console_action
@@ -432,6 +440,15 @@ class WebUIServer:
                 await self._write_json(
                     writer, 200, {"ok": True, **res, "state": self._build_config_state()}
                 )
+                return
+
+            if path == "/api/config/preview-plan":
+                try:
+                    preview = self._build_plan_preview_payload(payload)
+                except ValueError as exc:
+                    await self._write_json(writer, 400, {"error": str(exc)})
+                    return
+                await self._write_json(writer, 200, {"ok": True, **preview})
                 return
 
             if path == "/api/config/packs/apply":
@@ -1175,15 +1192,18 @@ class WebUIServer:
                     "dynamic_mid_max_mult": app.cfg.horizon.dynamic_mid_max_mult,
                 },
                 "energy_cfg": {
-                    "hourly_effective_budget": app.cfg.energy.hourly_effective_budget,
-                    "daily_effective_budget": app.cfg.energy.daily_effective_budget,
-                    "weekly_effective_budget": app.cfg.energy.weekly_effective_budget,
+                    "planner_enabled": app.cfg.energy.planner_enabled,
                     "monthly_effective_budget": app.cfg.energy.monthly_effective_budget,
+                    "weekend_budget_mult": app.cfg.energy.weekend_budget_mult,
+                    "rhythm_style": app.cfg.energy.rhythm_style,
+                    "target_active_bouts_per_day": app.cfg.energy.target_active_bouts_per_day,
+                    "target_active_bout_minutes": app.cfg.energy.target_active_bout_minutes,
+                    "evening_activity_weight": app.cfg.energy.evening_activity_weight,
+                    "morning_activity_weight": app.cfg.energy.morning_activity_weight,
+                    "auto_weights_from_pricing": app.cfg.energy.auto_weights_from_pricing,
                     "prompt_weight": app.cfg.energy.prompt_weight,
                     "cached_weight": app.cfg.energy.cached_weight,
                     "completion_weight": app.cfg.energy.completion_weight,
-                    "chatter_soft_msgs_15m": app.cfg.energy.chatter_soft_msgs_15m,
-                    "chatter_hard_msgs_15m": app.cfg.energy.chatter_hard_msgs_15m,
                 },
             },
             "counts": app.db.get_table_counts(),
@@ -1302,6 +1322,7 @@ class WebUIServer:
                     "recharge_enter_pct": e_cur.recharge_enter_pct,
                     "recharge_exit_pct": e_cur.recharge_exit_pct,
                     "recharge_effective_exit_pct": e_cur.recharge_effective_exit_pct,
+                    "plan": e_cur.plan.to_dict(now),
                 },
                 # 兼容字段别名，指向同源 energy 数据
                 "homeostasis": {
@@ -1312,6 +1333,7 @@ class WebUIServer:
                     "msgs_15m": e_cur.msgs_15m,
                 },
             },
+            "rhythm_plan": e_cur.plan.to_dict(now),
             "proactive": {
                 "enabled": pro_ev.enabled,
                 "eligible": pro_ev.eligible,
@@ -1758,6 +1780,7 @@ class WebUIServer:
             "models_file": cfg.llm.models_file,
             "config": snap,
             "calibration": cal_snap.to_dict(),
+            "plan_preview": self._build_plan_preview_payload({}),
             "sources": sources_sanitized,
             "pricing_catalog": list(catalog_map.values()),
             "packs": mgr.list_packs(),
@@ -1772,6 +1795,113 @@ class WebUIServer:
                 "warnings": b_warnings,
                 "unit_ref": unit_ref,
             },
+        }
+
+    def _build_plan_preview_payload(self, draft_patch: dict[str, Any]) -> dict[str, Any]:
+        """在不污染运行配置与数据库的前提下，用草稿参数实时推演今日剩余排期与全日基准分配。"""
+        app = self._app
+        now = time.time()
+        sim_cfg = copy.copy(app.cfg)
+        sim_cfg.energy = copy.deepcopy(app.cfg.energy)
+        sim_cfg.rhythm = copy.deepcopy(app.cfg.rhythm)
+        if draft_patch:
+            only_safe = {
+                k: draft_patch[k]
+                for k in ("energy", "rhythm")
+                if isinstance(draft_patch.get(k), dict)
+            }
+            if only_safe:
+                apply_sanitized_payload_to_config(sim_cfg, only_safe)
+
+        eng = app.state.psyche.energy_engine
+        planner = eng.planner
+        off = eng.get_console_month_offset()
+        used_m, fed_m, used_d, fed_d = planner._query_ledger(now, month_offset=off)
+        sim_est = VariantCostEstimator(
+            app.db,
+            full_cfg=sim_cfg,
+            prompts=app.prompts,
+            broker=app.broker,
+        )
+        static_tok, variants, rates = sim_est.snapshot_entries()
+        w_in, w_cache, w_out, w_src = sim_est.resolve_role_weights("main")
+        eff_weights = {
+            "prompt": round(w_in, 4),
+            "cached": round(w_cache, 4),
+            "completion": round(w_out, 4),
+            "source": w_src,
+        }
+        st = planner._load_runtime_state(now)
+        cur_bout = planner._parse_bout(st["bout"])
+
+        live_plan = solve_rhythm_plan_stateless(
+            now=now,
+            energy_cfg=sim_cfg.energy,
+            rhythm_cfg=sim_cfg.rhythm,
+            monthly_base_budget=sim_cfg.energy.monthly_effective_budget,
+            used_month=used_m,
+            fed_month=fed_m,
+            month_offset=off,
+            used_awake_day=used_d,
+            fed_awake_day=fed_d,
+            completed_bouts_today=st["completed_bouts"],
+            current_bout=cur_bout,
+            sleep_consolidation_needed=planner._sleep_consolidation_needed(now),
+            static_prefix_tokens=static_tok,
+            variants=variants,
+            rates=rates,
+            stored_next_active_at=0.0,
+            recompute_next_window=True,
+            effective_weights=eff_weights,
+        )
+
+        # 同时推演一个「标准完整白昼（月初工作日 / 周末清晨起点）」基准，方便用户在深夜调参时直观看到全日效果
+        base_dt = dt.datetime(2026, 6, 3, int(sim_cfg.rhythm.sleep_end_hour) % 24, 5, 0)  # 周三起床时刻
+        wknd_dt = dt.datetime(2026, 6, 6, int(sim_cfg.rhythm.sleep_end_hour) % 24, 5, 0)  # 周六起床时刻
+        weekday_full = solve_rhythm_plan_stateless(
+            now=base_dt.timestamp(),
+            energy_cfg=sim_cfg.energy,
+            rhythm_cfg=sim_cfg.rhythm,
+            monthly_base_budget=sim_cfg.energy.monthly_effective_budget,
+            used_month=0.0,
+            fed_month=0,
+            month_offset=0.0,
+            used_awake_day=0.0,
+            fed_awake_day=0,
+            completed_bouts_today=0,
+            current_bout=ActiveBoutEnvelope(),
+            sleep_consolidation_needed=(app.cfg.memory.consolidation_schedule == "sleep_nightly"),
+            static_prefix_tokens=static_tok,
+            variants=variants,
+            rates=rates,
+            recompute_next_window=True,
+            effective_weights=eff_weights,
+        )
+        weekend_full = solve_rhythm_plan_stateless(
+            now=wknd_dt.timestamp(),
+            energy_cfg=sim_cfg.energy,
+            rhythm_cfg=sim_cfg.rhythm,
+            monthly_base_budget=sim_cfg.energy.monthly_effective_budget,
+            used_month=0.0,
+            fed_month=0,
+            month_offset=0.0,
+            used_awake_day=0.0,
+            fed_awake_day=0,
+            completed_bouts_today=0,
+            current_bout=ActiveBoutEnvelope(),
+            sleep_consolidation_needed=(app.cfg.memory.consolidation_schedule == "sleep_nightly"),
+            static_prefix_tokens=static_tok,
+            variants=variants,
+            rates=rates,
+            recompute_next_window=True,
+            effective_weights=eff_weights,
+        )
+        unit_ref = sim_cfg.llm.estimate_effective_tokens_cost(1_000_000, sim_cfg.energy, role="main")
+        return {
+            "live_plan": live_plan.to_dict(now),
+            "weekday_full": weekday_full.to_dict(base_dt.timestamp()),
+            "weekend_full": weekend_full.to_dict(wknd_dt.timestamp()),
+            "unit_ref": unit_ref,
         }
 
     def _build_prompts_overview(self) -> dict[str, Any]:

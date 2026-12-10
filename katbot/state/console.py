@@ -814,11 +814,17 @@ class DeveloperConsoleManager:
         new_st = mapping[key]
         rhythm.state = new_st
         rhythm._one_shot_override_sec = None
+        planner = self._psyche.energy_engine.planner
+        st_bat = self._psyche.energy_engine._load_battery(ts)
         if new_st == RhythmState.ACTIVE:
             rhythm.active_since = ts
             rhythm.last_interaction_at = ts
+            if planner is not None:
+                planner.start_active_bout(ts, source="console", month_offset=st_bat.month_offset, force=True)
         else:
             rhythm.active_since = 0.0
+            if planner is not None:
+                planner.end_active_bout(ts, month_offset=st_bat.month_offset)
 
         changes = {"rhythm": {"before": before_state, "after": new_st.value}}
         msg = (console_message or "").strip()

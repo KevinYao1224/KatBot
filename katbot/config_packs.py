@@ -64,10 +64,23 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "energy": (
         "enabled",
+        "planner_enabled",
+        "auto_weights_from_pricing",
         "prompt_weight",
         "cached_weight",
         "completion_weight",
         "monthly_effective_budget",
+        "weekend_budget_mult",
+        "weekday_weights",
+        "rhythm_style",
+        "target_active_bouts_per_day",
+        "target_active_bout_minutes",
+        "evening_activity_weight",
+        "morning_activity_weight",
+        "max_active_duty_ratio",
+        "rest_patrol_per_chat_messages",
+        "rest_patrol_total_messages",
+        "rest_patrol_max_steps",
         "window_5h_budget",
         "window_5h_ratio",
         "window_5h_enter_pct",
@@ -114,6 +127,7 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "thinking_mode",
         "sample_waves",
         "calibrated_at",
+        "variants_json",
     ),
     "rhythm": (
         "active_tick_min_sec",
@@ -343,6 +357,10 @@ def _coerce_field_value(current: Any, new_val: Any) -> Any:
         return float(new_val)
     if isinstance(current, str):
         return str(new_val)
+    if isinstance(current, list):
+        if isinstance(new_val, (list, tuple)):
+            return [float(x) for x in new_val]
+        return list(current)
     return new_val
 
 
@@ -632,6 +650,30 @@ def apply_sanitized_payload_to_config(
                 "drain_per_10k_tokens",
             ):
                 coerced = max(0.0, min(30.0, float(coerced)))
+            elif sec == "energy" and f == "rhythm_style":
+                v = str(coerced).strip().lower()
+                coerced = v if v in ("balanced_waves", "long_deep", "frequent_short", "custom") else "balanced_waves"
+            elif sec == "energy" and f == "weekend_budget_mult":
+                coerced = max(0.3, min(4.0, float(coerced)))
+            elif sec == "energy" and f == "weekday_weights":
+                if isinstance(coerced, (list, tuple)) and len(coerced) == 7:
+                    coerced = [round(max(0.1, min(5.0, float(x))), 3) for x in coerced]
+                else:
+                    coerced = []
+            elif sec == "energy" and f == "target_active_bouts_per_day":
+                coerced = max(0, min(24, int(coerced)))
+            elif sec == "energy" and f == "target_active_bout_minutes":
+                coerced = max(1.0, min(180.0, float(coerced)))
+            elif sec == "energy" and f in ("evening_activity_weight", "morning_activity_weight"):
+                coerced = max(0.15, min(4.0, float(coerced)))
+            elif sec == "energy" and f == "max_active_duty_ratio":
+                coerced = max(0.10, min(0.60, float(coerced)))
+            elif sec == "energy" and f in ("rest_patrol_per_chat_messages", "rest_patrol_total_messages"):
+                coerced = max(0, min(12, int(coerced)))
+            elif sec == "energy" and f == "rest_patrol_max_steps":
+                coerced = max(2, min(15, int(coerced)))
+            elif sec == "calibration" and f == "variants_json":
+                coerced = str(coerced).strip()[:4000]
             elif sec == "calibration" and f in ("tokens_per_pt", "tokens_per_peek"):
                 coerced = max(0.0, min(500_000.0, float(coerced)))
             elif sec == "calibration" and f == "sample_waves":
@@ -654,10 +696,13 @@ def apply_sanitized_payload_to_config(
                 "handoff_tail_count",
                 "open_chat_latest_count",
                 "scroll_page_size",
+            ):
+                coerced = max(1, min(50, int(coerced)))
+            elif sec == "horizon" and f in (
                 "wake_preview_messages",
                 "wake_preview_active_messages",
             ):
-                coerced = max(1, min(50, int(coerced)))
+                coerced = max(0, min(50, int(coerced)))
             elif sec == "horizon" and f == "wake_preview_max_chats":
                 coerced = max(1, min(10, int(coerced)))
             elif sec == "horizon" and f in ("wake_preview_max_chars", "wake_preview_active_max_chars"):
@@ -788,8 +833,15 @@ def apply_sanitized_payload_to_config(
 
 
 def _extract_live_calibration_dict(cfg: KatBotConfig, db: Any = None) -> dict[str, Any] | None:
-    """从运行期 SQLite（或 cfg.calibration）提取可导出的零隐私单耗校准先验。"""
+    """从运行期 SQLite（或 cfg.calibration）提取可导出的零隐私单耗校准先验（含 5 类会话变体表）。"""
+    variants_json = ""
     if db is not None:
+        try:
+            from .state.planner import VariantCostEstimator
+
+            variants_json = VariantCostEstimator(db, full_cfg=cfg).export_compact_json()
+        except Exception:
+            variants_json = ""
         try:
             raw = db.get_state("energy_calibration")
             if isinstance(raw, dict):
@@ -797,8 +849,8 @@ def _extract_live_calibration_dict(cfg: KatBotConfig, db: Any = None) -> dict[st
                 ema_tok = float(raw.get("ema_tok") or 0.0)
                 waves = float(raw.get("sample_waves") or 0.0)
                 peek_tok = float(raw.get("peek_ema_tok") or 0.0)
-                if ema_pts > 1.0 and ema_tok > 0.0 and waves >= 0.5:
-                    tpp = round(ema_tok / ema_pts, 2)
+                if (ema_pts > 1.0 and ema_tok > 0.0 and waves >= 0.5) or variants_json:
+                    tpp = round(ema_tok / ema_pts, 2) if (ema_pts > 1.0 and ema_tok > 0.0) else 0.0
                     return {
                         "tokens_per_pt": tpp,
                         "tokens_per_peek": round(max(0.0, peek_tok), 1),
@@ -807,19 +859,21 @@ def _extract_live_calibration_dict(cfg: KatBotConfig, db: Any = None) -> dict[st
                         "thinking_mode": str(raw.get("thinking_mode") or "").strip(),
                         "sample_waves": round(waves, 2),
                         "calibrated_at": float(raw.get("updated_at") or time.time()),
+                        "variants_json": variants_json,
                     }
         except Exception:
             pass
     cal = cfg.calibration
-    if cal.tokens_per_pt > 0.0:
+    if cal.tokens_per_pt > 0.0 or variants_json or getattr(cal, "variants_json", ""):
         return {
             "tokens_per_pt": round(float(cal.tokens_per_pt), 2),
             "tokens_per_peek": round(max(0.0, float(cal.tokens_per_peek)), 1),
-            "source_model": str(cal.source_model or "").strip(),
-            "prompt_pack": str(cal.prompt_pack or "").strip(),
+            "source_model": str(cal.source_model or cfg.llm.route("main").model or "").strip(),
+            "prompt_pack": str(cal.prompt_pack or cfg.prompts.pack or "Basic").strip(),
             "thinking_mode": str(cal.thinking_mode or "").strip(),
             "sample_waves": round(max(0.0, float(cal.sample_waves)), 2),
-            "calibrated_at": float(cal.calibrated_at or 0.0),
+            "calibrated_at": float(cal.calibrated_at or time.time()),
+            "variants_json": variants_json or str(getattr(cal, "variants_json", "") or ""),
         }
     return None
 

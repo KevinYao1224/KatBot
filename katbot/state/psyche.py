@@ -177,9 +177,10 @@ class RhythmEngine:
         next_mode: str = "",
         next_wake_hint: str = "",
         allow_active: bool = True,
+        active_end_at: float | None = None,
         now: float | None = None,
     ) -> None:
-        """根据模型自主选择的 next_mode 与精力允许状态调整节律（与 sent_any 彻底解耦）。"""
+        """根据模型自主选择的 next_mode、波次截止时间与精力允许状态调整节律。"""
         _ = sent_any
         ts = now if now is not None else time.time()
         mode = self.resolve_next_mode(next_mode=next_mode, next_wake_hint=next_wake_hint)
@@ -188,13 +189,14 @@ class RhythmEngine:
             self.exit_active(ts)
             return
 
-        if (
-            self.state == RhythmState.ACTIVE
-            and self.active_since > 0
-            and (ts - self.active_since) >= self._cfg.active_max_duration_sec
-        ):
-            self.exit_active(ts)
-            return
+        if self.state == RhythmState.ACTIVE:
+            if active_end_at is not None and active_end_at > 0:
+                if ts >= active_end_at:
+                    self.exit_active(ts)
+                    return
+            elif self.active_since > 0 and (ts - self.active_since) >= self._cfg.active_max_duration_sec:
+                self.exit_active(ts)
+                return
 
         if self.state != RhythmState.ACTIVE:
             self.active_since = ts
@@ -208,14 +210,22 @@ class RhythmEngine:
         else:
             self._one_shot_override_sec = None
 
-    def maybe_decay(self, now: float | None = None) -> RhythmState:
+    def maybe_decay(
+        self,
+        now: float | None = None,
+        *,
+        active_end_at: float | None = None,
+    ) -> RhythmState:
         ts = now if now is not None else time.time()
         if self.state == RhythmState.ACTIVE:
             idle_expired = (ts - self.last_interaction_at) >= self._cfg.active_idle_decay_sec
-            max_active_expired = (
-                self.active_since > 0
-                and (ts - self.active_since) >= self._cfg.active_max_duration_sec
-            )
+            if active_end_at is not None and active_end_at > 0:
+                max_active_expired = ts >= active_end_at
+            else:
+                max_active_expired = (
+                    self.active_since > 0
+                    and (ts - self.active_since) >= self._cfg.active_max_duration_sec
+                )
             if idle_expired or max_active_expired:
                 self.exit_active(ts)
         elif self.state == RhythmState.RESTING and self.is_sleep_hour(ts):
@@ -676,6 +686,10 @@ class PsycheStateManager:
         session_effective_tokens: float = 0.0,
         was_active: bool = False,
         mood_score: float | None = None,
+        wake_reason: str = "",
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = now if now is not None else time.time()
@@ -687,6 +701,10 @@ class PsycheStateManager:
             session_effective_tokens=session_effective_tokens,
             was_active=was_active,
             mood_score=ms,
+            wake_reason=wake_reason,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
             now=ts,
         )
 
@@ -785,13 +803,28 @@ class PsycheStateManager:
         return "\n".join(lines)
 
     def maybe_decay(self, now: float | None = None) -> RhythmState:
-        return self.rhythm.maybe_decay(now)
+        ts = now if now is not None else time.time()
+        was_active = self.rhythm.state == RhythmState.ACTIVE
+        active_end_at: float | None = None
+        planner = self.energy_engine.planner
+        if (
+            was_active
+            and getattr(self._energy_cfg, "planner_enabled", True)
+            and planner is not None
+        ):
+            plan = planner.evaluate(ts)
+            if plan.current_bout.active:
+                active_end_at = plan.current_bout.planned_end_at
+        new_st = self.rhythm.maybe_decay(ts, active_end_at=active_end_at)
+        if was_active and new_st != RhythmState.ACTIVE and planner is not None:
+            planner.end_active_bout(ts)
+        return new_st
 
     def is_sleeping(self) -> bool:
         return self.rhythm.state == RhythmState.SLEEPING
 
     def should_ignore_at_during_sleep(self, now: float | None = None) -> bool:
-        self.rhythm.maybe_decay(now)
+        self.maybe_decay(now)
         return self._rhythm_cfg.ignore_at_during_sleep and self.rhythm.state == RhythmState.SLEEPING
 
     def compute_at_cooldown(self, now: float | None = None) -> float:
@@ -801,19 +834,49 @@ class PsycheStateManager:
     def compute_next_tick_delay(self, now: float | None = None) -> float:
         if self.rhythm.has_one_shot_override:
             return self.rhythm.next_tick_delay()
-        delay = self.rhythm.next_tick_delay()
         if self.rhythm.state == RhythmState.ACTIVE:
-            return delay
-        e_snap = self.energy_engine.evaluate(now)
+            return self.rhythm.next_tick_delay()
+        if self.rhythm.state == RhythmState.SLEEPING:
+            return self.rhythm.next_tick_delay()
+
+        ts = now if now is not None else time.time()
+        planner = self.energy_engine.planner
+        if (
+            self._energy_cfg.enabled
+            and getattr(self._energy_cfg, "planner_enabled", True)
+            and planner is not None
+        ):
+            plan = planner.evaluate(ts)
+            delay = plan.rest_tick_sec * random.uniform(0.85, 1.15)
+            # 若距离下一活跃排期窗口比当前休息心跳更近，准点唤醒进入 ACTIVE_ARMED 检查
+            if plan.next_active_window_at > ts:
+                to_win = plan.next_active_window_at - ts
+                if to_win < delay:
+                    delay = max(15.0, to_win + 2.0)
+            return max(30.0, delay)
+
+        delay = self.rhythm.next_tick_delay()
+        e_snap = self.energy_engine.evaluate(ts)
         return delay * e_snap.tick_multiplier * e_snap.idle_tick_mult
 
     def should_run_rest_maintenance(self, now: float | None = None) -> bool:
         return self.rhythm.should_run_rest_maintenance(now)
 
-    def enter_active(self, now: float | None = None) -> bool:
-        if not self.energy_engine.evaluate(now).allow_active:
+    def enter_active(self, now: float | None = None, *, source: str = "redeemed") -> bool:
+        ts = now if now is not None else time.time()
+        e_snap = self.energy_engine.evaluate(ts)
+        if not e_snap.allow_active:
             return False
-        self.rhythm.enter_active(now)
+        planner = self.energy_engine.planner
+        if (
+            self._energy_cfg.enabled
+            and getattr(self._energy_cfg, "planner_enabled", True)
+            and planner is not None
+        ):
+            bout = planner.start_active_bout(ts, source=source)
+            if bout is None:
+                return False
+        self.rhythm.enter_active(ts)
         return True
 
     def on_strong_wake(self, now: float | None = None) -> None:

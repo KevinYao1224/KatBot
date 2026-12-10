@@ -217,19 +217,33 @@ def resolve_session_policy(
     # 2. 统一发言配额：单发 send_message 与批量 send_message(messages=[...]) 共用同一对 (per_chat, total)
     base_msgs = int(e.effective_max_messages)
     default_rest_cap = int(s_cfg.max_messages_sent)
+    e_cfg = cfg.energy
+    is_manual_wake = bool((signal.meta or {}).get("manual_wake", False))
+    is_rest_patrol = (
+        (not is_active)
+        and (not is_manual_wake)
+        and mode == "resting"
+        and signal.reason == WakeReason.HEARTBEAT
+        and bool(e_cfg.enabled)
+        and bool(getattr(e_cfg, "planner_enabled", True))
+    )
     if base_msgs <= 0:
         per_chat_cap = 0
         total_cap = 0
     elif is_active:
         per_chat_cap = base_msgs
         total_cap = base_msgs
+    elif is_rest_patrol and int(getattr(e_cfg, "rest_patrol_per_chat_messages", 1) or 0) > 0:
+        # v1.16.0：收紧 RESTING 普通心跳职责（潜水扫视或随口接 1 句；想深聊则提前兑换一次 ACTIVE 波次）
+        patrol_per = min(base_msgs, int(e_cfg.rest_patrol_per_chat_messages))
+        patrol_tot = max(patrol_per, int(getattr(e_cfg, "rest_patrol_total_messages", 2) or patrol_per))
+        per_chat_cap = patrol_per
+        total_cap = min(max(base_msgs, int(s_cfg.rest_batch_max_messages or base_msgs)), patrol_tot)
     elif base_msgs < default_rest_cap:
-        # 疲惫 / 刷屏刹车 / 低电已压低配额时，严格服从刹车上限（单发与批发都不可绕过）
         per_chat_cap = base_msgs
         total_cap = base_msgs
     else:
         total_cap = max(base_msgs, int(s_cfg.rest_batch_max_messages or base_msgs))
-        # 私聊 1v1 在休息期自然匹配最多 3 条（避免 listen_chat 3 次却在第 3 句撞上 2 条配额墙）
         if is_private:
             per_chat_cap = min(total_cap, max(base_msgs, 3))
         else:
@@ -240,13 +254,21 @@ def resolve_session_policy(
     eff_extra_steps = 0 if blocked_low else max(0, int(extra_steps))
     eff_extra_dur = 0.0 if blocked_low else max(0.0, float(extra_duration_sec))
     base_dur = float(s_cfg.active_max_duration_sec if is_active else s_cfg.max_duration_sec)
-    max_steps = int(e.effective_max_steps) + eff_extra_steps
+    raw_base_steps = int(e.effective_max_steps)
+    if is_rest_patrol:
+        patrol_steps = max(2, int(getattr(e_cfg, "rest_patrol_max_steps", 4) or 4))
+        raw_base_steps = min(raw_base_steps, patrol_steps)
+    max_steps = raw_base_steps + eff_extra_steps
     max_duration = base_dur + eff_extra_dur
 
     active_tok_budget = max(0, int(s_cfg.active_window_token_budget or 0))
-    token_soft_budget = (
-        active_tok_budget if (is_active and not is_admin_wake and active_tok_budget > 0) else 0
-    )
+    if is_active and not is_admin_wake and e.plan is not None and e.plan.current_bout.active:
+        bout_cap = max(8_000, int(round(e.plan.current_bout.remaining_tokens())))
+        token_soft_budget = min(bout_cap, active_tok_budget) if active_tok_budget > 0 else bout_cap
+    else:
+        token_soft_budget = (
+            active_tok_budget if (is_active and not is_admin_wake and active_tok_budget > 0) else 0
+        )
 
     if is_admin_wake:
         max_listen_group: int | None = None

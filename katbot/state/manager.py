@@ -434,6 +434,15 @@ class BotState:
             archived = self.long_term.run_decay_maintenance()
             stats["promoted_before_sleep"] = promoted
             stats["archived_after_sleep"] = archived
+            planner = self.psyche.energy_engine.planner
+            eff_used = float(stats.get("effective_tokens") or 0.0)
+            if planner is not None and eff_used > 0:
+                planner.costs.record_observation(
+                    variant_key="sleep_consolidate",
+                    effective_tokens=eff_used,
+                    steps=1,
+                    now=ts,
+                )
         return stats
 
     # ------------------------------------------------------------------
@@ -493,9 +502,15 @@ class BotState:
 
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         e_snap = self.psyche.energy_engine.evaluate(ts, is_active=is_active)
+        planner = self.psyche.energy_engine.planner
+
+        def _rec_tick(woke: bool) -> None:
+            if not is_active and planner is not None:
+                planner.costs.record_rest_tick_check(woke_llm=woke)
 
         # 拟人休整与 5h 冷却只拦非管理员；月度账本已在上面独立检查。
         if e_snap.tier == "critical" or e_snap.recharging:
+            _rec_tick(False)
             if e_snap.window_5h_cooldown:
                 tag = f"window_5h_fuse({e_snap.window_5h_pct:.0f}%->{e_snap.window_5h_exit_pct:.0f}%)"
             elif e_snap.recharging:
@@ -510,6 +525,7 @@ class BotState:
             for u in unreads
         )
         if has_at or has_special_dm:
+            _rec_tick(True)
             return True, ("has_at" if has_at else "special_dm"), top_u
 
         total_unread = sum(u.unread_count for u in unreads)
@@ -521,37 +537,38 @@ class BotState:
         oldest_unread_age = max(0.0, ts - oldest_unread_ts)
         unread_timed_out = max_unread_age > 0.0 and oldest_unread_age >= max_unread_age
 
-        # 活跃态：立刻放行；充沛休息态：过滤单条零碎消息空转（已验证高 ROI 群与超时兜底一致放行，避免冷启动探索加成绕过 rest_min_unread）
         is_proven_high_roi = top_roi.samples >= 3.0 and top_roi.roi >= 0.65
         if is_active:
             return True, "abundant_or_active", top_u
         if e_snap.tier == "abundant":
             abundant_min = max(1, base_rest_min // 2) if is_proven_high_roi else base_rest_min
             if total_unread < abundant_min and not unread_timed_out:
+                _rec_tick(False)
                 return (
                     False,
                     f"rest_min_unread({total_unread}<{abundant_min})",
                     top_u,
                 )
+            _rec_tick(True)
             return True, "abundant_or_active", top_u
 
-        # 平稳/疲惫态：综合未读门槛与最佳未读群 ROI 预判
-        # 已验证高性价比好玩群可放宽未读门槛；低性价比水群在精力不足时直接跳过
         eff_min_unread = max(base_rest_min, e_snap.min_unread_to_wake)
         if is_proven_high_roi:
             eff_min_unread = max(1, eff_min_unread // 2)
         elif top_roi.roi < 0.35 and e_snap.energy < 0.50:
-            # 精力已过半且只有低 ROI 水群未读 -> 抬高门槛防止白烧 Token
             eff_min_unread = max(eff_min_unread, 8)
 
         if total_unread < eff_min_unread:
             if e_snap.tier == "normal" and unread_timed_out and top_roi.roi >= 0.35:
+                _rec_tick(True)
                 return True, f"rest_age_timeout({int(oldest_unread_age)}s)", top_u
+            _rec_tick(False)
             return (
                 False,
                 f"energy_{e_snap.tier}_unread({total_unread}<{eff_min_unread}, roi={top_roi.roi:.2f})",
                 top_u,
             )
+        _rec_tick(True)
         return True, f"roi_pass(roi={top_roi.roi:.2f})", top_u
 
     def rank_unreads_for_wake(
@@ -591,14 +608,26 @@ class BotState:
         rhythm = self.psyche.rhythm
         if rhythm.state != RhythmState.RESTING or rhythm.is_sleep_hour(ts):
             return False, "not_resting_awake", None
+        ranked = self.rank_unreads_for_wake(unreads, ts)
+        top_u = ranked[0][0]
+
+        planner = self.psyche.energy_engine.planner
+        if (
+            self._cfg.energy.enabled
+            and getattr(self._cfg.energy, "planner_enabled", True)
+            and planner is not None
+        ):
+            st = self.psyche.energy_engine._load_battery(ts)
+            ranked_only = [u for u, _ in ranked]
+            return planner.should_ignite_active_bout(
+                ranked_only, ts, month_offset=st.month_offset
+            )
+
         e_snap = self.psyche.energy_engine.evaluate(ts)
         if e_snap.recharging or e_snap.tier == "critical" or e_snap.month_exhausted or not e_snap.allow_active:
             return False, "recharging_or_low_energy", None
         if e_snap.battery_pct < float(rcfg.active_cycle_min_energy_pct):
             return False, f"battery_below_cycle_min({e_snap.battery_pct:.0f}%)", None
-
-        ranked = self.rank_unreads_for_wake(unreads, ts)
-        top_u = ranked[0][0]
 
         # 通道 A：单群短时热聊（如 10 分钟内新增 >= 6 条未读），像真人看到群里突然聊嗨了上线凑热闹
         hot_win_sec = max(60.0, float(rcfg.active_cycle_hot_window_min) * 60.0)
@@ -638,6 +667,14 @@ class BotState:
         self._db.prune_old_token_usage(min(ts - 30 * 86400.0, month_start))
         return True, archived
 
+    def on_active_cold_exit(self, now: float | None = None) -> None:
+        """活跃波次因连续无新消息冷场下线时，同步收口波次信封并把未用完额度归还今日池重排。"""
+        ts = now if now is not None else time.time()
+        planner = self.psyche.energy_engine.planner
+        if planner is not None:
+            st = self.psyche.energy_engine._load_battery(ts)
+            planner.end_active_bout(ts, month_offset=st.month_offset)
+
     def on_session_finished(
         self,
         *,
@@ -647,14 +684,41 @@ class BotState:
         now: float | None = None,
     ) -> None:
         ts = now if now is not None else time.time()
-        allow_active = self.psyche.energy_engine.evaluate(ts).allow_active
+        was_active = self.psyche.rhythm.state == RhythmState.ACTIVE
+        e_snap = self.psyche.energy_engine.evaluate(ts, is_active=was_active)
+        allow_active = e_snap.allow_active
+        planner = self.psyche.energy_engine.planner
+        active_end_at: float | None = None
+        if (
+            planner is not None
+            and self._cfg.energy.enabled
+            and getattr(self._cfg.energy, "planner_enabled", True)
+        ):
+            plan = e_snap.plan or planner.evaluate(ts)
+            if plan.current_bout.active:
+                active_end_at = plan.current_bout.planned_end_at
+
         self.psyche.rhythm.on_session_finished(
             sent_any=sent_any,
             next_mode=next_mode,
             next_wake_hint=next_wake_hint,
             allow_active=allow_active,
+            active_end_at=active_end_at,
             now=ts,
         )
+        now_active = self.psyche.rhythm.state == RhythmState.ACTIVE
+        if (
+            planner is not None
+            and self._cfg.energy.enabled
+            and getattr(self._cfg.energy, "planner_enabled", True)
+        ):
+            st = self.psyche.energy_engine._load_battery(ts)
+            if was_active and not now_active:
+                planner.end_active_bout(ts, month_offset=st.month_offset)
+            elif (not was_active) and now_active:
+                bout = planner.start_active_bout(ts, source="redeemed", month_offset=st.month_offset)
+                if bout is None:
+                    self.psyche.rhythm.exit_active(ts)
 
     # ------------------------------------------------------------------
     # 面向 WakeContextBuilder 与 AgentSessionRunner 的统一接口
@@ -773,8 +837,27 @@ class BotState:
 
     def begin_session(self, signal: WakeSignal, started_at: float) -> SessionBudget:
         """Session 启动时经由统一 SessionPolicy 裁定本轮视野、配额、步数、时长与默认退场节律。"""
+        planner = self.psyche.energy_engine.planner
         if signal.reason == WakeReason.ACTIVE_CYCLE:
             self.psyche.rhythm.mark_active_cycle_started(started_at)
+            if (
+                planner is not None
+                and self._cfg.energy.enabled
+                and getattr(self._cfg.energy, "planner_enabled", True)
+            ):
+                st = self.psyche.energy_engine._load_battery(started_at)
+                src = "hot_group" if "hot_group" in (signal.summary or "") else "scheduled"
+                planner.start_active_bout(started_at, source=src, month_offset=st.month_offset)
+        elif (
+            self.psyche.rhythm.state == RhythmState.ACTIVE
+            and planner is not None
+            and self._cfg.energy.enabled
+            and getattr(self._cfg.energy, "planner_enabled", True)
+        ):
+            # 确保通过外部/测试直接 enter_active 的状态也拥有配套波次信封
+            st = self.psyche.energy_engine._load_battery(started_at)
+            planner.start_active_bout(started_at, source="direct_active", month_offset=st.month_offset, force=True)
+
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         psyche_snap = self.psyche.evaluate(
             started_at,
@@ -837,6 +920,9 @@ class BotState:
         outbox_scheduled_count: int = 0,
         reported_messages_sent: int | None = None,
         was_active: bool = False,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
     ) -> tuple[HandoffState, LastWakeRecord]:
         """Session 结束时同步原子落盘：防刷屏 + 心情条 + 社交电量与单耗自校准 + ROI + 短期交接 + 上次唤醒。"""
         # 1. 登记近 15 分钟发言时间戳（极简防刷屏刹车）
@@ -854,15 +940,24 @@ class BotState:
             if reported_messages_sent is not None
             else (len(sent_messages) + int(outbox_scheduled_count or 0))
         )
-        self.psyche.record_session_activity(
+        act_res = self.psyche.record_session_activity(
             sent_count=actual_sent_cnt,
             steps=max(0, int(steps)),
             active_duration_sec=max(0.0, float(ended_at) - float(started_at)),
             session_effective_tokens=float(session_effective_tokens or 0.0),
             was_active=bool(was_active),
             mood_score=_mood_snap.score,
+            wake_reason=signal.reason.value,
+            prompt_tokens=int(prompt_tokens),
+            cached_tokens=int(cached_tokens),
+            completion_tokens=int(completion_tokens),
             now=ended_at,
         )
+        bout_exhausted = bool(act_res.get("bout_exhausted", False))
+        if not was_active and signal.reason == WakeReason.HEARTBEAT:
+            planner = self.psyche.energy_engine.planner
+            if planner is not None:
+                planner.costs.record_rest_tick_check(woke_llm=True, sent_reply=actual_sent_cnt > 0)
 
         # 3. 更新预期性价比 ROI 统计（用户维度 & 访问过的群维度）
         eff_cost = (
@@ -926,19 +1021,22 @@ class BotState:
             )
 
         mood_word = close_payload.get("mood") or prev_handoff.mood or "平静"
-        # v1.12.0：ACTIVE 正常收尾省略 next_mode 时默认维持 active，避免 1 轮误踢回 rest；
-        # 预算打满/超时/报错等强制退场仍安全回退 rest。
-        if close_reason == "model_closed" and was_active:
-            default_mode = "active"
-        elif close_reason == "model_closed" and self.psyche.rhythm.state == RhythmState.SLEEPING:
-            default_mode = "sleep"
+        # v1.12.0 / v1.16.0：ACTIVE 波次未耗尽且正常收尾省略 next_mode 时默认维持 active；
+        # 若单波预算/时长已到点（bout_exhausted）或超步/超限强退，则安全收敛回 rest。
+        if bout_exhausted:
+            resolved_mode = "rest"
         else:
-            default_mode = "rest"
-        resolved_mode = self.psyche.rhythm.resolve_next_mode(
-            next_mode=str(close_payload.get("next_mode") or ""),
-            next_wake_hint=str(close_payload.get("next_wake_hint") or ""),
-            default=default_mode,
-        )
+            if close_reason == "model_closed" and was_active:
+                default_mode = "active"
+            elif close_reason == "model_closed" and self.psyche.rhythm.state == RhythmState.SLEEPING:
+                default_mode = "sleep"
+            else:
+                default_mode = "rest"
+            resolved_mode = self.psyche.rhythm.resolve_next_mode(
+                next_mode=str(close_payload.get("next_mode") or ""),
+                next_wake_hint=str(close_payload.get("next_wake_hint") or ""),
+                default=default_mode,
+            )
 
         handoff = self.short_term.build_and_save_handoff(
             short_term_memo=memo,

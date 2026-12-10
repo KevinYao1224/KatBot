@@ -677,6 +677,31 @@
       background: rgba(11, 16, 27, 0.5);
       margin-bottom: 10px;
     }
+    details.adv-fold {
+      margin-top: 12px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: rgba(11, 16, 27, 0.45);
+      padding: 8px 12px;
+    }
+    details.adv-fold > summary {
+      cursor: pointer;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      user-select: none;
+      list-style: none;
+    }
+    details.adv-fold > summary::-webkit-details-marker { display: none; }
+    details.adv-fold > summary::before {
+      content: "▸ ";
+      color: var(--accent);
+    }
+    details.adv-fold[open] > summary {
+      margin-bottom: 10px;
+      color: var(--text);
+    }
+    details.adv-fold[open] > summary::before { content: "▾ "; }
   </style>
 </head>
 <body>
@@ -721,8 +746,8 @@
 
   <nav class="tabs" id="tabs-config" style="display:none">
     <button class="tab active" data-tab="cfg-models">模型选择与定价</button>
-    <button class="tab" data-tab="cfg-cost">成本控制 · 四池 ODE</button>
-    <button class="tab" data-tab="cfg-rhythm">活跃与节律指标</button>
+    <button class="tab" data-tab="cfg-cost">预算与活跃规划</button>
+    <button class="tab" data-tab="cfg-rhythm">对话行为 · 思考 · 记忆</button>
     <button class="tab" data-tab="cfg-packs">配置包管理 · 导出分享</button>
     <button class="tab" data-tab="cfg-backup">记忆与状态备份</button>
   </nav>
@@ -741,7 +766,7 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-title">
-            <span>拟人身心状态（Token 四池连续 ODE 精力 + 节律 + 心情）</span>
+            <span>预算规划 · 活跃排期与身心状态</span>
             <span id="ov-psyche-badge" class="badge b-blue"></span>
           </div>
           <div id="ov-psyche-body"></div>
@@ -984,28 +1009,40 @@
       </div>
     </section>
 
-    <!-- CFG TAB 2: Cost & 4-Pool ODE Energy -->
+    <!-- CFG TAB 2: Budget & Rhythm Planning -->
     <section class="panel" id="panel-cfg-cost">
       <div class="card" style="margin-bottom:14px">
         <div class="card-title">
-          <span>v1.10.0 拟人社交电量 + 5h/月弹性配额与在线成本自校准</span>
-          <span id="cfg-cost-check-badge" class="badge b-green">配置正常</span>
+          <span>月/日加权预算 · 活跃波次规划与变体单耗推演</span>
+          <span id="cfg-cost-check-badge" class="badge b-green">排期正常</span>
         </div>
-        <div id="cfg-cost-live-preview" class="kv-grid" style="margin-bottom:12px"></div>
-        <div id="cfg-cost-warnings-box" style="margin-bottom:10px"></div>
-        <div class="search-bar" style="margin-bottom:10px;flex-wrap:wrap">
-          <button class="btn" id="btn-cfg-apply-rec-ratio" style="padding:4px 10px;font-size:12px">将 5h 窗口设为自动推导 (0)</button>
-          <button class="btn" id="btn-cfg-scale-down" style="padding:4px 8px;font-size:12px">月预算 ×0.8</button>
-          <button class="btn" id="btn-cfg-scale-up" style="padding:4px 8px;font-size:12px">月预算 ×1.25</button>
+        <div class="muted" style="font-size:12.5px;margin-bottom:12px">
+          以自然月额度为总锚点，按工作日/周末权重自动切分日额度（安静天未花完的结余 100% 自动滚入剩余月池）。你只需选择期待的活跃风格或每日活跃次数与时长，系统将结合当前提示词/思考档位的实测单耗自动反推休息期巡检间隔，并在每次对话结束后动态重排后续窗口。
+        </div>
+
+        <div class="form-grid-3" id="cfg-energy-primary" style="margin-bottom:12px"></div>
+
+        <div class="search-bar" style="margin-bottom:12px;flex-wrap:wrap">
+          <button class="btn" id="btn-cfg-scale-down" style="padding:4px 9px;font-size:12px">月额度 ×0.8</button>
+          <button class="btn" id="btn-cfg-scale-up" style="padding:4px 9px;font-size:12px">月额度 ×1.25</button>
           <span id="cfg-ratio-display" class="muted mono" style="font-size:11.5px"></span>
         </div>
-        <div class="form-grid" id="cfg-energy-form"></div>
+
+        <div id="cfg-cost-warnings-box" style="margin-bottom:10px"></div>
+        <div id="cfg-cost-live-preview" class="kv-grid" style="margin-bottom:12px"></div>
+        <div id="cfg-variants-preview" style="margin-bottom:10px"></div>
+
+        <details class="adv-fold">
+          <summary>高级算法系数（Token 折算权重 · 休息轻巡检配额 · 心情死区 · 主动挑话题 · ROI，一般无需修改）</summary>
+          <div class="form-grid" id="cfg-energy-advanced"></div>
+        </details>
+
         <div class="sub-actions">
-          <span class="muted" style="font-size:12px">修改立即生效于 TokenEnergyEngine / MoodTracker / EnergyPaceController / ProactiveTopicManager，并持久化至 runtime_config.toml</span>
+          <span class="muted" style="font-size:12px">保存后立即重算今日剩余排期并持久化至 runtime_config.toml</span>
           <div class="row">
-            <button class="btn" id="btn-reset-adaptive">重置心情/精力自适应系数</button>
-            <button class="btn" id="btn-cfg-cost-reload">重置表单</button>
-            <button class="btn btn-primary" id="btn-cfg-cost-save">保存成本控制并热生效</button>
+            <button class="btn" id="btn-reset-adaptive">重置心情自适应系数</button>
+            <button class="btn" id="btn-cfg-cost-reload">放弃修改</button>
+            <button class="btn btn-primary" id="btn-cfg-cost-save">保存预算与活跃规划并热生效</button>
           </div>
         </div>
         <div id="toast-cfg-cost" class="feed-toast"></div>
@@ -1016,12 +1053,20 @@
     <section class="panel" id="panel-cfg-rhythm">
       <div class="grid-2">
         <div class="card">
-          <div class="card-title"><span>生物节律（Rhythm）</span><span class="badge b-amber">ACTIVE / REST / SLEEP</span></div>
+          <div class="card-title"><span>作息与蓄水触发门槛（Rhythm）</span><span class="badge b-amber">睡眠窗口 · 热聊点火</span></div>
           <div class="form-grid" id="cfg-rhythm-form"></div>
+          <details class="adv-fold">
+            <summary>高级心跳间隔上下界参数</summary>
+            <div class="form-grid" id="cfg-rhythm-adv-form"></div>
+          </details>
         </div>
         <div class="card">
-          <div class="card-title"><span>单轮对话预算（Session）</span><span class="badge b-blue">发言数 · 步数 · listen_chat</span></div>
+          <div class="card-title"><span>单轮对话上限与防过时（Session）</span><span class="badge b-blue">发言数 · 步数 · Compact</span></div>
           <div class="form-grid" id="cfg-session-form"></div>
+          <details class="adv-fold">
+            <summary>高级 listen_chat 等待与 Compact 参数</summary>
+            <div class="form-grid" id="cfg-session-adv-form"></div>
+          </details>
         </div>
       </div>
       <div class="card">
@@ -1031,25 +1076,33 @@
       </div>
       <div class="card">
         <div class="card-title"><span>思考档位策略（Thinking Tiers）</span><span class="badge b-purple">全量 low 基准 · 场景自动提/降档</span></div>
-        <div class="muted" style="font-size:12px;margin-bottom:10px">统一控制主对话与后台子任务的 CoT 思考量（自动映射到 Qwen thinking_budget 与 OpenAI/Claude/DS-v4 reasoning_effort）；提档场景与基础档位取更高者。</div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px">统一控制主对话与后台子任务的 CoT 思考量（切换档位将同步反映在预算规划器的单耗估算中）。</div>
         <div class="form-grid" id="cfg-thinking-form"></div>
+        <details class="adv-fold">
+          <summary>高级 thinking_budget Token 映射上限（Qwen / DeepSeek-v3）</summary>
+          <div class="form-grid" id="cfg-thinking-adv-form"></div>
+        </details>
       </div>
       <div class="grid-2">
         <div class="card">
-          <div class="card-title"><span>三层翻阅视野与动态扩界（Horizon）</span><span class="badge b-purple">近景 / 中景 / 动态倍率</span></div>
+          <div class="card-title"><span>聊天视野与醒来预览（Horizon）</span><span class="badge b-purple">首屏预览 · 翻页视野</span></div>
           <div class="form-grid" id="cfg-horizon-form"></div>
+          <details class="adv-fold">
+            <summary>高级近景/中景回溯边界与动态扩界倍率</summary>
+            <div class="form-grid" id="cfg-horizon-adv-form"></div>
+          </details>
         </div>
         <div class="card">
-          <div class="card-title"><span>@ 概率门控与长期记忆（Profiles & Memory）</span><span class="badge b-green">个体稳态 · 巩固 · 衰减</span></div>
+          <div class="card-title"><span>@ 概率门控与昼夜长期记忆（Profiles &amp; Memory）</span><span class="badge b-green">熟络倍率 · 睡眠整理</span></div>
           <div class="form-grid" id="cfg-profiles-memory-form"></div>
         </div>
       </div>
       <div class="card">
         <div class="sub-actions" style="margin-top:0;padding-top:0;border-top:none">
-          <span class="muted" style="font-size:12px">保存后将同步更新所有节律、会话上限、视野与 @ 概率参数并热生效</span>
+          <span class="muted" style="font-size:12px">保存后将同步更新所有对话行为、思考档位、视野与记忆参数并热生效</span>
           <div class="row">
-            <button class="btn" id="btn-cfg-rhythm-reload">重置</button>
-            <button class="btn btn-primary" id="btn-cfg-rhythm-save">保存活跃与节律配置并热生效</button>
+            <button class="btn" id="btn-cfg-rhythm-reload">放弃修改</button>
+            <button class="btn btn-primary" id="btn-cfg-rhythm-save">保存对话行为与记忆配置并热生效</button>
           </div>
         </div>
         <div id="toast-cfg-rhythm" class="feed-toast"></div>
@@ -1253,13 +1306,13 @@
           </div>
           <div class="form-grid-3" style="margin-bottom:10px">
             <div class="field">
-              <label>精力档位</label>
+              <label>精力与波次主观状态</label>
               <select id="ps-prev-energy">
-                <option value="abundant">abundant · 精力充沛 (88%)</option>
-                <option value="normal">normal · 状态平稳 (56%)</option>
-                <option value="tired">tired · 有些疲惫 (28%)</option>
-                <option value="critical">critical · 电量告急 (8%)</option>
-                <option value="live">使用当前真实精力快照</option>
+                <option value="bout_fresh">bout_fresh · 刚上线水群（精神饱满）</option>
+                <option value="bout_closing">bout_closing · 波次近尾声（准备收尾）</option>
+                <option value="rest_patrol">rest_patrol · 休息期顺道瞄一眼</option>
+                <option value="budget_tight">budget_tight · 今日预算紧凑（克制插话）</option>
+                <option value="live">使用当前真实状态快照</option>
               </select>
             </div>
             <div class="field">
@@ -1519,9 +1572,9 @@
           </div>
           <div class="form-grid" style="margin-bottom:10px">
             <label class="field-check"><input type="checkbox" id="imp-state-replace" /> <strong>覆盖还原</strong>（仅覆盖 v3 包声明且已勾选的范围；不勾选为增量导入）</label>
-            <label class="field-check"><input type="checkbox" id="imp-state-plans" checked /> 导入计划栈（Plans）</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-plans" checked /> 导入中期记忆笔记板与定时提醒（Plans &amp; Notes）</label>
             <label class="field-check"><input type="checkbox" id="imp-state-handoff" checked /> 导入短期交接与上次唤醒</label>
-            <label class="field-check"><input type="checkbox" id="imp-state-psyche" checked /> 导入心情条、社交电量与在线单耗自校准</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-psyche" checked /> 导入心情条、节律排期与变体单耗自校准</label>
             <label class="field-check"><input type="checkbox" id="imp-state-roi" checked /> 导入群/用户 ROI 统计</label>
             <label class="field-check"><input type="checkbox" id="imp-state-feeds" checked /> 导入投喂记录</label>
             <label class="field"><span>Token 用量（保留本月已有账目）</span>
@@ -1605,32 +1658,32 @@
 
       <div class="card">
         <div class="card-title">
-          <span>手动调整拟人社交电量、5h/月配额偏置与在线单耗自校准</span>
+          <span>活跃波次排期干预 · 变体单耗校准与月额度偏置</span>
           <span id="dbg-energy-cur" class="badge b-green">-</span>
         </div>
-        <div class="search-bar" style="margin-bottom:10px">
-          <select id="dbg-en-mode">
-            <option value="percent">按百分比设置 (0 ~ 100%)</option>
-            <option value="set">按绝对数值设置</option>
-            <option value="delta">按相对增减 delta (+/-)</option>
-          </select>
-          <button class="btn" id="btn-dbg-en-refill">一键满血 (100%)</button>
-          <button class="btn" id="btn-dbg-en-low">模拟低电 (电量=10%)</button>
-          <button class="btn" id="btn-dbg-en-unlock">解除充能/冷却锁</button>
-          <button class="btn" id="btn-dbg-en-lock">开启小憩充能锁</button>
-          <button class="btn" id="btn-dbg-en-reset-cal">重置单耗自校准</button>
-          <label class="toggle-label"><input type="checkbox" id="dbg-en-clear-chatter" /> 同时清空 15m 防刷屏计数</label>
+        <div class="search-bar" style="margin-bottom:10px;flex-wrap:wrap">
+          <button class="btn btn-primary" id="btn-dbg-bout-start">立即开启一次活跃波次</button>
+          <button class="btn" id="btn-dbg-bout-end">结束当前活跃波次</button>
+          <button class="btn" id="btn-dbg-replan">重新计算今日排期</button>
+          <button class="btn" id="btn-dbg-reset-variants">重置 5 类变体单耗校准</button>
+          <button class="btn" id="btn-dbg-en-refill">清空月额度手动扣减偏置</button>
         </div>
         <div class="form-grid" style="margin-bottom:10px">
-          <div class="field"><label>拟人社交电量 (0-100%，留空不改)</label><input type="number" id="dbg-en-battery" step="5" min="0" max="100" placeholder="例如 85" /></div>
-          <div class="field"><label>5h 弹性保险丝窗口 (留空不改)</label><input type="number" id="dbg-en-5h" step="any" placeholder="按所选模式输入" /></div>
-          <div class="field"><label>月预算余量（只能收紧原额度，留空不改）</label><input type="number" id="dbg-en-month" step="any" placeholder="按所选模式输入" /></div>
+          <div class="field">
+            <label>月额度余量模拟模式</label>
+            <select id="dbg-en-mode">
+              <option value="percent">按百分比设置月余量 (0 ~ 100%)</option>
+              <option value="set">按绝对等效 Token 设置月余量</option>
+              <option value="delta">按相对增减 delta (+/-)</option>
+            </select>
+          </div>
+          <div class="field"><label>月预算余量模拟（用于测试预算收紧，留空不改）</label><input type="number" id="dbg-en-month" step="any" placeholder="例如按百分比填 25 模拟月底额度紧张" /></div>
         </div>
         <div class="search-bar" style="margin-bottom:6px">
           <label class="toggle-label"><input type="checkbox" id="dbg-en-notify" /> 通知 AI（Console Message）</label>
           <label class="toggle-label"><input type="checkbox" id="dbg-en-wake" /> 立即唤醒</label>
           <input type="text" id="dbg-en-msg" class="grow" placeholder="可选自定义 Console Message" />
-          <button class="btn btn-primary" id="btn-dbg-en-apply">应用精力与额度变更</button>
+          <button class="btn btn-primary" id="btn-dbg-en-apply">应用月额度模拟</button>
         </div>
         <div id="toast-dbg-en" class="feed-toast"></div>
       </div>
@@ -1638,6 +1691,20 @@
 
     <!-- DBG TAB 2: Memory & User Profile Mutation -->
     <section class="panel" id="panel-dbg-memory">
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title">
+          <span>昼夜全局睡眠记忆整理（手动立即执行）</span>
+          <span class="badge b-purple">sleep_consolidate</span>
+        </div>
+        <div class="row" style="gap:10px;flex-wrap:wrap">
+          <span class="muted" style="font-size:12.5px">对已缓存但尚未整理的白天已观察对话片段执行一次全局长期记忆去重入库与人物印象融合（等同夜间进入 SLEEPING 时的自动整理）。</span>
+          <div class="row" style="gap:8px">
+            <label class="toggle-label"><input type="checkbox" id="dbg-sleep-cons-notify" /> 完成后通知 AI</label>
+            <button class="btn btn-primary" id="btn-dbg-sleep-consolidate">立即执行全局记忆整理</button>
+          </div>
+        </div>
+        <div id="toast-dbg-sleep-cons" class="feed-toast"></div>
+      </div>
       <div class="grid-2">
         <div class="card">
           <div class="card-title">
@@ -1881,7 +1948,9 @@
       const bc = pricing.budget_cost;
       const tc = pricing.today_cost || {};
 
-      // Top KPIs (v1.10.0 Social Battery + 5h Fuse + Progress-Normalized Monthly Budget)
+      // Top KPIs (v1.16.0 Weighted Daily Budget + RhythmPlanner + Mood + Token Ledger)
+      const plan = data.rhythm_plan || e.plan || {};
+      const bout = plan.current_bout || {};
       const fmtPoolBar = (label, pct, rightText) => `
         <div style="margin-top:5px">
           <div class="row kpi-sub" style="font-size:11.5px">
@@ -1891,35 +1960,54 @@
           <div class="bar-track" style="height:5px;margin:3px 0 0"><div class="bar-fill" style="width:${Math.max(0, Math.min(100, pct))}%;background:${energyColor(pct)}"></div></div>
         </div>
       `;
-      const batPct = e.battery_pct ?? e.energy_pct;
-      const win5hPct = e.window_5h_pct ?? e.day_energy_pct;
-      const mHealthPct = Math.round((e.month_health ?? 1) * 100);
-      const regimeBadge = e.operating_regime === 'budget_constrained'
-        ? '<span class="badge b-amber">预算降频</span>'
-        : '<span class="badge b-green">生理主导</span>';
-      let rechargePill = `<div class="kpi-sub" style="margin-top:5px">小憩锁 ≤ ${e.recharge_enter_pct ?? 15}% → ≥ ${e.recharge_exit_pct ?? 70}% · 5h保险丝 ≤ ${e.window_5h_enter_pct ?? 10}% → ≥ ${e.window_5h_exit_pct ?? 40}%</div>`;
+      const dayEff = Math.max(1, Number(plan.today_effective_budget ?? e.daily_effective_budget ?? 1));
+      const dayRem = Math.max(0, Number(plan.remaining_today ?? e.remaining_today ?? 0));
+      const dayRemPct = Math.max(0, Math.min(100, Math.round((dayRem / dayEff) * 100)));
+      const mHealthPct = Math.round((plan.month_health ?? e.month_health ?? 1) * 100);
+      const dayTypeTag = plan.is_weekend
+        ? `<span class="badge b-purple">周末 ×${plan.today_weight ?? 1.5}</span>`
+        : `<span class="badge b-blue">工作日 ×${plan.today_weight ?? 1.0}</span>`;
+      const completedBouts = Number(plan.completed_bouts_today ?? 0);
+      const totalBouts = Number(plan.planned_total_bouts_today ?? (completedBouts + Number(plan.remaining_bouts_today ?? 0)));
+
+      let statusHeadline = '';
+      let statusPill = '';
       if (e.month_exhausted) {
-        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(239,68,68,0.16);color:#f87171">⛔ 本月预算已用尽，暂停发起所有计费模型请求</div>`;
-      } else if (e.window_5h_cooldown) {
-        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.16);color:#fbbf24">⚡ 5h 保险丝冷却中：${win5hPct}% → ${e.window_5h_exit_pct}% 解锁（仅开发者可唤醒）</div>`;
-      } else if (e.recharging) {
-        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.14);color:#fbbf24">💤 小憩充能中：电量 ${batPct}% → ${e.recharge_exit_pct}% 满血出关（仅开发者可唤醒）</div>`;
+        statusHeadline = '月预算已耗尽';
+        statusPill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(239,68,68,0.16);color:#f87171">⛔ 本月额度已用完，暂停所有计费调用</div>`;
+      } else if (bout.active) {
+        const elapMin = Math.round((bout.elapsed_sec || 0) / 60);
+        const totMin = Math.max(1, Math.round((bout.planned_duration_sec || 1200) / 60));
+        statusHeadline = `活跃中 ${elapMin}/${totMin}m`;
+        statusPill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(52,211,153,0.14);color:#34d399">🔥 波次 #${bout.bout_id || 1} 水群中：已发 ${bout.messages_sent || 0} 句 (${bout.turns_count || 0} 轮) · 波次余量 ${Math.round(bout.remaining_tokens || 0).toLocaleString()} eff</div>`;
+      } else if (plan.is_sleeping_window) {
+        statusHeadline = '深夜休眠中';
+        statusPill = `<div class="kpi-sub" style="margin-top:6px;color:var(--muted)">🌙 睡眠静默时段 · 未花完的日结余自动滚入剩余月池</div>`;
+      } else if (plan.active_armed) {
+        statusHeadline = '蓄势待发';
+        statusPill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(96,165,250,0.15);color:#60a5fa">⚡ 已到计划活跃点（0-Token 待机）：群里有新消息即上线聊 ~${Math.round(plan.effective_bout_minutes || 25)}m</div>`;
+      } else if ((plan.remaining_bouts_today || 0) > 0 && (plan.next_active_window_at || 0) > 0) {
+        statusHeadline = `${Math.round(plan.next_active_in_min || 0)}m 后活跃`;
+        statusPill = `<div class="kpi-sub" style="margin-top:6px">⏱ 下次活跃窗口 <span class="mono">${fmtTime(plan.next_active_window_at).slice(0, 5)}</span> (~${Math.round(plan.effective_bout_minutes || 25)}m) · 休息轻巡检每 <span class="mono">${plan.rest_tick_min ?? '-'}m</span></div>`;
+      } else {
+        statusHeadline = '休息轻巡检';
+        statusPill = `<div class="kpi-sub" style="margin-top:6px">☕ 今日主动波次已跑完 (${completedBouts}/${totalBouts}) · 轻巡检每 <span class="mono">${plan.rest_tick_min ?? '-'}m</span>，遇 @/热聊仍正常响应</div>`;
       }
+
       $('kpi-row').innerHTML = `
         <div class="card">
-          <div class="kpi-label">拟人社交电量与 5h/月弹性配额（${esc(e.tier)}） ${regimeBadge}</div>
-          <div class="kpi-value" style="color:${energyColor(e.energy_pct)};margin-bottom:2px">${e.energy_pct}% <span style="font-size:12.5px;color:var(--muted)">约 ${e.sustainable_waves_per_day ?? '-'} 波/天</span></div>
-          ${fmtPoolBar('社交电量', batPct, `睡+${e.sleep_rate_per_hour ?? 0}%/h · 休+${e.rest_rate_per_hour ?? 0}%/h`)}
-          ${fmtPoolBar('5h 保险丝', win5hPct, `${Math.round(e.remaining_5h ?? e.remaining_hour).toLocaleString()} / ${Math.round(e.window_5h_budget ?? e.hourly_budget).toLocaleString()}${bc && bc.remaining_5h ? ` · ${esc(bc.remaining_5h.est_formatted)}` : ''}`)}
+          <div class="kpi-label">今日预算与活跃排期（${esc(plan.style_label || '均衡波次')}） ${dayTypeTag}</div>
+          <div class="kpi-value" style="color:${bout.active ? 'var(--green)' : (plan.active_armed ? 'var(--accent)' : energyColor(dayRemPct))};margin-bottom:2px">${esc(statusHeadline)} <span style="font-size:12.5px;color:var(--muted)">今日波次 ${completedBouts}/${totalBouts}</span></div>
+          ${fmtPoolBar('今日可用余量', dayRemPct, `${Math.round(dayRem).toLocaleString()} / ${Math.round(dayEff).toLocaleString()}${bc && bc.daily_effective_budget ? ` · ${esc(bc.daily_effective_budget.est_formatted)}` : ''}`)}
           ${fmtPoolBar(`月度硬额 (健康度 ${mHealthPct}%)`, e.month_energy_pct, `${Math.round(e.remaining_month).toLocaleString()} / ${Math.round(e.monthly_effective_budget).toLocaleString()}${bc && bc.remaining_month ? ` · ${esc(bc.remaining_month.est_formatted)}` : ''}`)}
-          ${rechargePill}
+          ${statusPill}
         </div>
         <div class="card">
           <div class="kpi-label">连续心情条（死区负反馈 · 零梯度区间保持个性）</div>
           <div class="kpi-value" style="color:${moodColor}">${mood.score} <span style="font-size:14px;color:var(--muted)">/ 100 · ${esc(mood.label)}</span></div>
           <div class="bar-track"><div class="bar-fill" style="width:${mood.score}%;background:${moodColor}"></div></div>
           <div class="kpi-sub">长期均值 <span class="mono">${mood.long_ema ?? 50}</span> <span class="badge ${mood.deadband_zone === 'normal' ? 'b-green' : 'b-amber'}">${mood.deadband_zone === 'normal' ? '死区内(零梯度)' : (mood.deadband_zone === 'high' ? '偏高负反馈' : '偏低负反馈')}</span> · 增益 +×${mood.pos_gain ?? 1} / -×${mood.neg_gain ?? 1} (${(mood.delta_bias ?? 0) >= 0 ? '+' : ''}${mood.delta_bias ?? 0})</div>
-          <div class="kpi-sub" style="margin-top:4px">最近反馈: <span class="mono">${esc(mood.last_vibe)}</span> · 15m 防刷屏: <span class="mono">${e.msgs_15m}</span> 句 ${e.chatter_throttled ? '<span class="badge b-amber">略克制</span>' : ''}</div>
+          <div class="kpi-sub" style="margin-top:4px">最近反馈: <span class="mono">${esc(mood.last_vibe)}</span> · 单波次规划 <span class="mono">${Math.round(plan.effective_bout_minutes || 0)}m / ${Math.round(plan.per_bout_token_budget || 0).toLocaleString()} eff</span></div>
         </div>
         <div class="card">
           <div class="kpi-label">今日等效 Token${tc.has_pricing && tc.total_formatted ? '与实时成本' : '与 KV Cache'}</div>
@@ -1931,31 +2019,55 @@
           <div class="kpi-label">记忆 · 用户 · 消息库</div>
           <div class="kpi-value">${counts.memories} <span style="font-size:14px;color:var(--muted)">条记忆</span></div>
           <div class="kpi-sub">用户 <span class="mono">${counts.user_profiles}</span> 人 · 会话 <span class="mono">${counts.chats}</span> · 消息 <span class="mono">${counts.messages}</span></div>
-          <div class="kpi-sub" style="margin-top:4px">当前 @ 冷却 <span class="mono">${data.runtime.current_at_cooldown_sec}s</span> · 巩固模式 <span class="mono">${esc(e.consolidation_mode)}</span></div>
+          <div class="kpi-sub" style="margin-top:4px">当前 @ 冷却 <span class="mono">${data.runtime.current_at_cooldown_sec}s</span> · 记忆调度 <span class="mono">${esc((data.sleep_consolidation && data.sleep_consolidation.schedule) || e.consolidation_mode)}</span></div>
         </div>
       `;
 
-      // Psyche detail + Online Cost Calibration + Proactive Topic
-      const ea = data.psyche.energy_adaptive || { energy_ema: 1.0, deadband_zone: 'budget_abundant', tick_pace_mult: 1, at_willingness_mult: 1, proactive_pace_mult: 1 };
-      const cal = e.calibration || {};
+      // Psyche detail + RhythmPlanner Breakdown + 5-Variant Cost Table
       const pro = data.proactive || { enabled: false, eligible: false, reason: 'disabled', target_per_day: 0, effective_per_day: 0, today_count: 0, hours_since_last: 0, candidates: [] };
-      const regimeLabel = e.operating_regime === 'budget_constrained' ? '预算约束(自动降频中)' : '预算宽裕(生理节律主导)';
+      const sc = data.sleep_consolidation || {};
       const proTop = (pro.candidates && pro.candidates.length)
         ? pro.candidates.slice(0, 3).map((c) => `${esc(c.chat_name)}(w=${c.weight}, 开${c.opens_7d}/@${c.ats_7d})`).join(' · ')
         : '暂无满足静默/防独白条件的候选群';
-      $('ov-psyche-badge').textContent = `${r.state.toUpperCase()} · ${e.tier.toUpperCase()}`;
+      const variantsObj = plan.variants || {};
+      const vOrder = ['rest_peek', 'rest_light', 'direct_call', 'active_turn', 'sleep_consolidate'];
+      const variantsRowsHtml = vOrder
+        .filter((vk) => variantsObj[vk])
+        .map((vk) => {
+          const v = variantsObj[vk];
+          return `<tr>
+            <td><strong>${esc(v.label || vk)}</strong> <span class="muted mono" style="font-size:11px">(${esc(vk)})</span></td>
+            <td class="mono"><strong>${Math.round(v.estimated_tokens || 0).toLocaleString()}</strong> eff</td>
+            <td class="mono">${Number(v.avg_steps || 1).toFixed(1)} 步</td>
+            <td class="mono" style="color:var(--green)">${Math.round((v.cache_hit_rate || 0) * 100)}%</td>
+            <td class="mono muted">×${Number(v.residual_mult || 1).toFixed(2)} (${Math.round(v.samples || 0)} 样)</td>
+          </tr>`;
+        })
+        .join('');
+      const planWarnHtml = (plan.warnings && plan.warnings.length)
+        ? `<div class="tail-item unread" style="margin-bottom:8px;font-size:12px">${plan.warnings.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
+        : '';
+      const feelTxt = plan.subjective_feel
+        ? `当前注入主观体感：「${plan.subjective_feel}」`
+        : '当前主观状态自然平稳（零疲劳冗余修饰，省 Token）';
+
+      $('ov-psyche-badge').textContent = `${r.state.toUpperCase()} · ${plan.active_armed ? 'ARMED' : (bout.active ? `BOUT #${bout.bout_id}` : `${completedBouts}/${totalBouts} 波`)}`;
       $('ov-psyche-body').innerHTML = `
-        <div style="margin-bottom:10px;color:#cbd8ee">${esc(e.state_label)}</div>
-        <div class="kv-grid">
-          <div class="kv"><div class="k">生物节律</div><div class="v">${esc(r.state_label)}</div></div>
-          <div class="kv"><div class="k">活跃允许 / 速览模型 / 记忆巩固</div><div class="v">${e.allow_active ? '允许ACTIVE' : '禁ACTIVE'} · ${e.allow_skim_llm ? '可速览' : '仅缓存'} · ${esc(e.consolidation_mode)}</div></div>
-          <div class="kv"><div class="k">PFM 自动推导（${esc(regimeLabel)}）</div><div class="v">睡 +${e.sleep_rate_per_hour ?? 0}%/h · 休 +${e.rest_rate_per_hour ?? 0}%/h · 巡检×${e.idle_tick_mult ?? 1} · 可持续 ${e.sustainable_waves_per_day ?? '-'} 波/天</div></div>
-          <div class="kv"><div class="k">在线成本自校准 (${esc(cal.seed_source || 'default')} · 指纹 ${esc(cal.fingerprint_match || '-')})</div><div class="v">${Math.round(cal.tokens_per_pt || 0).toLocaleString()} tok/点 (单波 ~${Math.round(cal.est_tokens_per_wave || 0).toLocaleString()}) · 巡检 ~${Math.round(cal.tokens_per_peek || 0).toLocaleString()} · ${cal.sample_waves ?? 0} 波</div></div>
-          <div class="kv"><div class="k">月度健康度 & 剩余日均可用额度</div><div class="v">${Math.round((e.month_health ?? 1) * 100)}% · B_day* = ${Math.round(e.daily_target_budget ?? 0).toLocaleString()}/天（剩余 ${e.month_remaining_days} 天）</div></div>
-          <div class="kv"><div class="k">主动挑起话题（软目标 ${pro.target_per_day}/天 · 今日 ${pro.today_count} 次）</div><div class="v">${pro.enabled ? `${pro.effective_per_day}/天 (${esc(pro.reason)}) · 距上次 ${pro.hours_since_last}h` : '已关闭'}</div></div>
-          <div class="kv"><div class="k">主动冒泡候选群（点入/回应@/ROI 正相关）</div><div class="v" style="font-size:12px">${proTop}</div></div>
-          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃) & 单轮配额</div><div class="v">${e.min_unread_to_wake_rest >= 9999 ? '冻结' : e.min_unread_to_wake_rest + ' 条'} / ${e.min_unread_to_wake_active} 条 · ${e.effective_max_messages_rest}/${e.effective_max_messages_active} 句 · 步数 ${e.effective_max_steps_rest}/${e.effective_max_steps_active}</div></div>
+        <div style="margin-bottom:8px;color:#cbd8ee;font-size:12.5px">${esc(feelTxt)}</div>
+        ${planWarnHtml}
+        <div class="kv-grid" style="margin-bottom:10px">
+          <div class="kv"><div class="k">今日有效额度 (${esc(plan.awake_day_key || '-')}${plan.fed_today > 0 ? ` · 含投喂+${Number(plan.fed_today).toLocaleString()}` : ''})</div><div class="v">${Math.round(dayEff).toLocaleString()} eff（已用 ${Math.round(plan.used_today || 0).toLocaleString()} · 剩 ${Math.round(dayRem).toLocaleString()}）</div></div>
+          <div class="kv"><div class="k">今日剩余预算四分池</div><div class="v" style="font-size:12px">活跃 ${Math.round(plan.planned_active_budget_tokens || 0).toLocaleString()} · 巡检 ${Math.round(plan.planned_rest_budget_tokens || 0).toLocaleString()} · @预留 ${Math.round(plan.reactive_reserve_tokens || 0).toLocaleString()} · 睡眠整理 ${Math.round(plan.sleep_reserve_tokens || 0).toLocaleString()}</div></div>
+          <div class="kv"><div class="k">单次活跃波次包络 & 休息巡检节拍</div><div class="v">${Math.round(plan.effective_bout_minutes || 0)} 分钟 (~${Math.round(plan.per_bout_token_budget || 0).toLocaleString()} eff) · 休息每 ${plan.rest_tick_min ?? '-'} 分钟巡检 (约剩 ${Math.round(plan.expected_rest_peeks_remaining || 0)} 次)</div></div>
+          <div class="kv"><div class="k">夜间睡眠整理 & 主动挑话题</div><div class="v" style="font-size:12px">待整理片段 ${sc.unconsolidated_count ?? 0} 条 · 主动话题 ${pro.enabled ? `今日 ${pro.today_count}/${pro.target_per_day} (${proTop})` : '已关闭'}</div></div>
         </div>
+        ${variantsRowsHtml ? `
+          <div class="kpi-label" style="margin-bottom:5px">5 类会话变体单耗估算表（静态提示词+工具底盘 ${plan.static_prefix_tokens || 0} tok · 随提示词/思考档位自动联动 + 实测 EMA 校准）</div>
+          <table>
+            <thead><tr><th>调用变体</th><th>单次预估等效耗额</th><th>均步数</th><th>Cache 命中</th><th>校准残差</th></tr></thead>
+            <tbody>${variantsRowsHtml}</tbody>
+          </table>
+        ` : ''}
       `;
 
       // Feeds panel
@@ -2103,19 +2215,21 @@
         if (!costObj) return base;
         return `${base} · 约 ${esc(costObj.est_formatted)} (上限 ${esc(costObj.max_formatted)})`;
       };
-      const budgetWarningsHtml = (e.budget_warnings && e.budget_warnings.length)
-        ? `<div class="tail-item unread" style="margin-bottom:10px;font-size:12px"><strong>阶梯预算自动修正提示：</strong><br/>${e.budget_warnings.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
+      const budgetWarningsHtml = (plan.warnings && plan.warnings.length)
+        ? `<div class="tail-item unread" style="margin-bottom:10px;font-size:12px"><strong>预算排期截断提示：</strong><br/>${plan.warnings.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
         : '';
+      const ew = plan.effective_weights || {};
+      const ewLabel = ew.prompt != null
+        ? `生效权重 入${ew.prompt} / 缓${ew.cached} / 出${ew.completion}${ew.source ? ` [${esc(ew.source)}]` : ''}`
+        : `权重 入${data.meta.energy_cfg.prompt_weight} / 缓${data.meta.energy_cfg.cached_weight} / 出${data.meta.energy_cfg.completion_weight}`;
       const budgetControlHtml = `
-        <div class="kpi-label" style="margin:12px 0 6px">5h/月弹性配额与在线成本自校准核算（${bc ? `按主模型 ${esc(bc.model)} · ` : ''}权重 入${data.meta.energy_cfg.prompt_weight} / 缓${data.meta.energy_cfg.cached_weight} / 出${data.meta.energy_cfg.completion_weight} · 非睡眠 ${e.awake_hours}h/天）</div>
+        <div class="kpi-label" style="margin:12px 0 6px">月/日加权预算与活跃排期核算（${bc ? `按主模型 ${esc(bc.model)} · ` : ''}${ewLabel} · 非睡眠 ${plan.awake_hours_total ?? e.awake_hours}h/天）</div>
         ${budgetWarningsHtml}
         <div class="kv-grid" style="margin-bottom:10px">
-          <div class="kv"><div class="k">5h 弹性保险丝窗口 (余 ${e.window_5h_pct}%)</div><div class="v">${fmtBudgetLine(e.window_5h_budget, bc && bc.window_5h_budget)}</div></div>
-          <div class="kv"><div class="k">本月剩余日均可用额度 (B_day* · 剩 ${e.month_remaining_days} 天)</div><div class="v">${fmtBudgetLine(e.daily_target_budget, bc && bc.daily_target_budget)}</div></div>
           <div class="kv"><div class="k">月度硬总额度 (monthly HARD${e.fed_month > 0 ? ` · 含本月投喂+${e.fed_month.toLocaleString()}` : ''})</div><div class="v" style="color:var(--amber)">${fmtBudgetLine(e.monthly_effective_budget, bc && bc.monthly_effective_budget)}</div></div>
-          <div class="kv"><div class="k">本月已用 / 剩余硬额度 (健康度 ${Math.round((e.month_health ?? 1) * 100)}%)</div><div class="v" style="color:var(--green)">已用 ${Math.round(e.used_month).toLocaleString()} · 剩 ${fmtBudgetLine(e.remaining_month, bc && bc.remaining_month)}</div></div>
-          <div class="kv"><div class="k">在线实测单耗 (模型 ${esc((e.calibration && e.calibration.source_model) || '-')})</div><div class="v">${Math.round((e.calibration && e.calibration.tokens_per_pt) || 0).toLocaleString()} tok/点 · 单波约 ${Math.round((e.calibration && e.calibration.est_tokens_per_wave) || 0).toLocaleString()} · 巡检约 ${Math.round((e.calibration && e.calibration.tokens_per_peek) || 0).toLocaleString()}</div></div>
-          <div class="kv"><div class="k">PFM 自适应输出</div><div class="v">睡 +${e.sleep_rate_per_hour}%/h · 休 +${e.rest_rate_per_hour}%/h · 巡检倍率 ×${e.idle_tick_mult} · 可持续 ${e.sustainable_waves_per_day} 波/天</div></div>
+          <div class="kv"><div class="k">本月已用 / 剩余硬额度 (剩 ${e.month_remaining_days} 天)</div><div class="v" style="color:var(--green)">已用 ${Math.round(e.used_month).toLocaleString()} · 剩 ${fmtBudgetLine(e.remaining_month, bc && bc.remaining_month)}</div></div>
+          <div class="kv"><div class="k">今日加权日额度 (权重 ×${plan.today_weight ?? 1.0})</div><div class="v">${fmtBudgetLine(plan.today_effective_budget ?? e.daily_effective_budget, bc && bc.daily_effective_budget)}</div></div>
+          <div class="kv"><div class="k">节奏风格 & 晚间黄金档权重</div><div class="v">${esc(plan.style_label || '-')} · 周末 ×${data.meta.energy_cfg.weekend_budget_mult ?? 1.5} · 晚间 ×${data.meta.energy_cfg.evening_activity_weight ?? 1.6}</div></div>
         </div>
       `;
       const pricingRows = (pricing.active_models || []);
@@ -2650,34 +2764,43 @@
       return out;
     }
 
-    const ENERGY_FIELDS = [
-      { k: 'enabled', label: '启用拟人社交电量与 5h 保险丝（不影响月预算）', type: 'bool' },
-      { k: 'monthly_effective_budget', label: '本地自然月额度（等效 Token）', type: 'int', step: 500000 },
-      { k: 'window_5h_budget', label: '5h 保险丝基准额度 (0=自动推导)', type: 'int', step: 50000 },
-      { k: 'window_5h_ratio', label: '5h 窗口自动推导占比 (×剩余日均)', type: 'float', step: 0.05 },
-      { k: 'window_5h_enter_pct', label: '5h 保险丝进冷却阈值 (%)', type: 'float', step: 5 },
-      { k: 'window_5h_exit_pct', label: '5h 保险丝解锁阈值 (%)', type: 'float', step: 5 },
-      { k: 'comfort_waves_per_day', label: '生理舒适上限 (满血波次/天)', type: 'float', step: 0.5 },
-      { k: 'idle_budget_share', label: '休息期空转巡检预算上限占比', type: 'float', step: 0.02 },
-      { k: 'drain_per_message', label: '每发送 1 句消耗社交电量', type: 'float', step: 0.5 },
-      { k: 'drain_per_active_min', label: '活跃水群每分钟消耗社交电量', type: 'float', step: 0.5 },
-      { k: 'drain_per_10k_tokens', label: '每 10k 等效 Token 轻度认知耗电', type: 'float', step: 0.2 },
-      { k: 'prompt_weight', label: '未命中输入权重', type: 'float', step: 0.1 },
-      { k: 'cached_weight', label: 'KV 缓存命中权重', type: 'float', step: 0.05 },
-      { k: 'completion_weight', label: '输出(含CoT)权重', type: 'float', step: 0.5 },
-      { k: 'abundant_threshold', label: '充沛档阈值 (0-1)', type: 'float', step: 0.05 },
-      { k: 'normal_threshold', label: '平稳档阈值 (0-1)', type: 'float', step: 0.05 },
-      { k: 'tired_threshold', label: '疲惫/告急分界阈值 (0-1)', type: 'float', step: 0.05 },
-      { k: 'recharge_enter_pct', label: '小憩充能进锁线 (社交电量%, 默认15)', type: 'float', step: 5 },
-      { k: 'recharge_exit_pct', label: '小憩充能出关线 (社交电量%, 默认70)', type: 'float', step: 5 },
-      { k: 'chatter_soft_msgs_15m', label: '15m 防刷屏软阈值(句)', type: 'int', step: 1 },
-      { k: 'chatter_hard_msgs_15m', label: '15m 防刷屏硬阈值(句)', type: 'int', step: 1 },
+    const RHYTHM_STYLE_OPTS = [
+      { v: 'balanced_waves', label: 'balanced_waves · 均衡波次（推荐：3 次 × 25 分钟）' },
+      { v: 'long_deep', label: 'long_deep · 长时沉浸水群（2 次 × 50 分钟）' },
+      { v: 'frequent_short', label: 'frequent_short · 高频短冒泡（6 次 × 12 分钟）' },
+      { v: 'custom', label: 'custom · 自定义次数与时长' },
+    ];
+    const STYLE_PRESET_MAP = {
+      balanced_waves: { bouts: 3, mins: 25 },
+      long_deep: { bouts: 2, mins: 50 },
+      frequent_short: { bouts: 6, mins: 12 },
+    };
+
+    const ENERGY_PRIMARY_FIELDS = [
+      { k: 'monthly_effective_budget', label: '自然月总额度（等效 Token）', type: 'int', step: 500000 },
+      { k: 'weekend_budget_mult', label: '周六/周日日额度倍率（工作日=1.0）', type: 'float', step: 0.1 },
+      { k: 'rhythm_style', label: '活跃节奏风格预设', type: 'select', options: RHYTHM_STYLE_OPTS },
+      { k: 'target_active_bouts_per_day', label: '期望每日活跃次数（次/天）', type: 'int', step: 1 },
+      { k: 'target_active_bout_minutes', label: '期望单次活跃时长（分钟）', type: 'float', step: 5 },
+      { k: 'evening_activity_weight', label: '晚间黄金档(18:00后)活跃权重', type: 'float', step: 0.1 },
+    ];
+
+    const ENERGY_ADV_FIELDS = [
+      { k: 'enabled', label: '启用节律预算软约束（关闭后仍受月硬限额保护）', type: 'bool' },
+      { k: 'auto_weights_from_pricing', label: '按当前模型真实定价比例自动特化缓存/输出权重（输入=1.0 基准）', type: 'bool' },
+      { k: 'morning_activity_weight', label: '清晨时段(起床–12:00)活跃权重', type: 'float', step: 0.05 },
+      { k: 'max_active_duty_ratio', label: '全天活跃时长最高占空比 (0.10-0.60)', type: 'float', step: 0.05 },
+      { k: 'idle_budget_share', label: '休息轻巡检预算参考占比', type: 'float', step: 0.02 },
+      { k: 'rest_patrol_per_chat_messages', label: '休息轻巡检单群最多发言数', type: 'int', step: 1 },
+      { k: 'rest_patrol_total_messages', label: '休息轻巡检跨群最多发言数', type: 'int', step: 1 },
+      { k: 'rest_patrol_max_steps', label: '休息轻巡检最大步数', type: 'int', step: 1 },
+      { k: 'prompt_weight', label: '未命中输入折算权重', type: 'float', step: 0.1 },
+      { k: 'cached_weight', label: 'KV 缓存命中折算权重', type: 'float', step: 0.05 },
+      { k: 'completion_weight', label: '输出(含CoT)折算权重', type: 'float', step: 0.5 },
       { k: 'mood_baseline', label: '心情回归基线 (0-100)', type: 'float', step: 5 },
       { k: 'mood_half_life_hours', label: '心情回归半衰期 (小时)', type: 'float', step: 0.5 },
-      { k: 'mood_deadband_low', label: '心情死区下限 (低于此启动负反馈)', type: 'float', step: 5 },
-      { k: 'mood_deadband_high', label: '心情死区上限 (高于此启动负反馈)', type: 'float', step: 5 },
-      { k: 'mood_ema_hours', label: '心情长期均值窗口 (小时)', type: 'float', step: 6 },
-      { k: 'mood_adapt_rate', label: '心情死区自适应学习率', type: 'float', step: 0.02 },
+      { k: 'mood_deadband_low', label: '心情死区下限', type: 'float', step: 5 },
+      { k: 'mood_deadband_high', label: '心情死区上限', type: 'float', step: 5 },
       { k: 'proactive_enabled', label: '启用主动挑起话题（休息期 0-Token 泊松触发）', type: 'bool' },
       { k: 'proactive_target_per_day', label: '主动挑话题软目标 (次/天)', type: 'float', step: 0.5 },
       { k: 'proactive_min_cooldown_hours', label: '两次主动挑话题最小间隔 (小时)', type: 'float', step: 0.5 },
@@ -2685,56 +2808,57 @@
       { k: 'proactive_self_monologue_cooldown_hours', label: '防自言自语独白冷却 (小时)', type: 'float', step: 1 },
       { k: 'roi_base_cost_tokens', label: 'ROI 基准单轮能耗', type: 'float', step: 1000 },
       { k: 'roi_decay', label: 'ROI 遗忘衰减因子', type: 'float', step: 0.05 },
-      { k: 'consolidation_batch_min_msgs', label: '平稳态记忆蓄水巩固条数', type: 'int', step: 2 },
     ];
+    const ENERGY_FIELDS = [...ENERGY_PRIMARY_FIELDS, ...ENERGY_ADV_FIELDS];
 
-    const RHYTHM_FIELDS = [
-      { k: 'active_tick_min_sec', label: 'ACTIVE 心跳最小间隔(s)', type: 'float', step: 1 },
-      { k: 'active_tick_max_sec', label: 'ACTIVE 心跳最大间隔(s)', type: 'float', step: 1 },
-      { k: 'active_brief_rest_min_sec', label: 'active_soon 短歇最小(s)', type: 'float', step: 1 },
-      { k: 'active_brief_rest_max_sec', label: 'active_soon 短歇最大(s)', type: 'float', step: 1 },
-      { k: 'rest_tick_min_sec', label: 'REST 休息巡检最小(s)', type: 'float', step: 30 },
-      { k: 'rest_tick_max_sec', label: 'REST 休息巡检最大(s)', type: 'float', step: 30 },
-      { k: 'rest_min_unread', label: '休息期无@最低未读蓄水门槛(条)', type: 'int', step: 1 },
-      { k: 'rest_max_unread_age_sec', label: '休息期单条未读超时兜底(s)', type: 'float', step: 60 },
-      { k: 'sleep_tick_min_sec', label: 'SLEEP 深夜巡检最小(s)', type: 'float', step: 60 },
-      { k: 'sleep_tick_max_sec', label: 'SLEEP 深夜巡检最大(s)', type: 'float', step: 60 },
-      { k: 'active_idle_decay_sec', label: 'ACTIVE 无互动冷却退回(s)', type: 'float', step: 10 },
-      { k: 'active_max_duration_sec', label: '单轮 ACTIVE 最长持续(s)', type: 'float', step: 30 },
-      { k: 'at_wake_cooldown_sec', label: '普通 @ 冷却基线(s)', type: 'float', step: 5 },
-      { k: 'message_debounce_sec', label: '普通群消息静默防抖(s)', type: 'float', step: 0.5 },
+    const RHYTHM_PRIMARY_FIELDS = [
       { k: 'sleep_start_hour', label: '睡眠开始小时 (0-23)', type: 'int', step: 1 },
       { k: 'sleep_end_hour', label: '睡眠结束小时 (0-23)', type: 'int', step: 1 },
       { k: 'ignore_at_during_sleep', label: '深夜睡眠忽略普通群友 @', type: 'bool' },
-      { k: 'active_cycle_enabled', label: '启用 RESTING⇄ACTIVE 周期上线水群', type: 'bool' },
-      { k: 'active_cycle_min_energy_pct', label: '水群周期最低社交电量(%)', type: 'float', step: 5 },
-      { k: 'active_cycle_min_interval_min', label: '自动水群最小间隔(分钟)', type: 'float', step: 15 },
-      { k: 'active_cycle_max_interval_min', label: '自动水群最大间隔(分钟)', type: 'float', step: 15 },
-      { k: 'active_cycle_hot_unread', label: '单群热聊触发水群未读条数', type: 'int', step: 1 },
+      { k: 'active_cycle_enabled', label: '启用计划活跃波次上线水群', type: 'bool' },
+      { k: 'rest_min_unread', label: '休息期最低未读蓄水门槛(条)', type: 'int', step: 1 },
+      { k: 'rest_max_unread_age_sec', label: '休息期单条未读超时兜底(s)', type: 'float', step: 60 },
+      { k: 'active_cycle_hot_unread', label: '单群热聊提前兑换波次未读条数', type: 'int', step: 1 },
       { k: 'active_cycle_hot_window_min', label: '热聊统计窗口(分钟)', type: 'float', step: 2 },
-      { k: 'active_idle_heartbeats_exit', label: 'ACTIVE 连续冷场心跳退出次数', type: 'int', step: 1 },
-      { k: 'active_batch_unread_trigger', label: 'ACTIVE 提前触发批处理未读数', type: 'int', step: 1 },
+      { k: 'active_idle_decay_sec', label: 'ACTIVE 无互动冷场容忍(s)', type: 'float', step: 30 },
+      { k: 'at_wake_cooldown_sec', label: '同群普通 @ 冷却基线(s)', type: 'float', step: 5 },
     ];
+    const RHYTHM_ADV_FIELDS = [
+      { k: 'active_tick_min_sec', label: 'ACTIVE 心跳最小间隔(s)', type: 'float', step: 1 },
+      { k: 'active_tick_max_sec', label: 'ACTIVE 心跳最大间隔(s)', type: 'float', step: 1 },
+      { k: 'rest_tick_min_sec', label: 'REST 休息巡检下界(s)', type: 'float', step: 30 },
+      { k: 'rest_tick_max_sec', label: 'REST 休息巡检上界(s)', type: 'float', step: 30 },
+      { k: 'sleep_tick_min_sec', label: 'SLEEP 深夜巡检最小(s)', type: 'float', step: 60 },
+      { k: 'sleep_tick_max_sec', label: 'SLEEP 深夜巡检最大(s)', type: 'float', step: 60 },
+      { k: 'active_max_duration_sec', label: '单次波次硬上限时长(s)', type: 'float', step: 60 },
+      { k: 'active_idle_heartbeats_exit', label: 'ACTIVE 连续冷场心跳退出次数', type: 'int', step: 1 },
+      { k: 'active_batch_unread_trigger', label: 'ACTIVE 提前批触发未读数', type: 'int', step: 1 },
+      { k: 'message_debounce_sec', label: '普通群消息静默防抖(s)', type: 'float', step: 0.5 },
+    ];
+    const RHYTHM_FIELDS = [...RHYTHM_PRIMARY_FIELDS, ...RHYTHM_ADV_FIELDS];
 
-    const SESSION_FIELDS = [
-      { k: 'max_messages_sent', label: '非活跃单群最大发言数', type: 'int', step: 1 },
+    const SESSION_PRIMARY_FIELDS = [
+      { k: 'max_messages_sent', label: '被@或私聊单群最大发言数', type: 'int', step: 1 },
       { k: 'rest_batch_max_messages', label: '非活跃跨群批处理总上限', type: 'int', step: 1 },
       { k: 'max_steps', label: '非活跃单轮最大思考步数', type: 'int', step: 1 },
-      { k: 'max_duration_sec', label: '非活跃单轮最长时长(s)', type: 'float', step: 10 },
       { k: 'active_max_messages_sent', label: 'ACTIVE 单轮最大发言数', type: 'int', step: 1 },
       { k: 'active_max_steps', label: 'ACTIVE 单轮最大思考步数', type: 'int', step: 1 },
+      { k: 'stale_check_threshold', label: '思考期刷屏过时提醒条数 (0=关闭)', type: 'int', step: 1 },
+      { k: 'rolling_compact_enabled', label: '启用滚动 Compact 定长循环 (O(N))', type: 'bool' },
+    ];
+    const SESSION_ADV_FIELDS = [
+      { k: 'max_duration_sec', label: '非活跃单轮最长时长(s)', type: 'float', step: 10 },
       { k: 'active_max_duration_sec', label: 'ACTIVE 单轮最长时长(s)', type: 'float', step: 10 },
       { k: 'default_listen_wait_sec', label: 'listen_chat 默认等待(s)', type: 'float', step: 1 },
       { k: 'max_listen_wait_sec', label: 'listen_chat 最大等待(s)', type: 'float', step: 1 },
       { k: 'max_listen_calls_group', label: '群聊单轮 listen_chat 上限', type: 'int', step: 1 },
       { k: 'max_listen_calls_private', label: '私聊/管理员单轮 listen_chat 上限', type: 'int', step: 1 },
       { k: 'soft_limit_ratio', label: '软收尾提醒触发比例', type: 'float', step: 0.05 },
-      { k: 'stale_check_threshold', label: '思考期刷屏过时提醒条数 (0=关闭, 默认35)', type: 'int', step: 1 },
-      { k: 'rolling_compact_enabled', label: '启用滚动 Compact 定长循环 (O(N))', type: 'bool' },
-      { k: 'compact_max_chars', label: '滚动工作记忆字数上限 (默认400)', type: 'int', step: 50 },
+      { k: 'compact_max_chars', label: '滚动工作记忆字数上限', type: 'int', step: 50 },
       { k: 'compact_breadcrumb_steps', label: '近期动作流水保留步数', type: 'int', step: 1 },
-      { k: 'active_window_token_budget', label: '单次 ACTIVE 窗口软预算 (eff Token)', type: 'int', step: 5000 },
+      { k: 'active_window_token_budget', label: '单次 ACTIVE 兜底预算 (eff Token)', type: 'int', step: 5000 },
     ];
+    const SESSION_FIELDS = [...SESSION_PRIMARY_FIELDS, ...SESSION_ADV_FIELDS];
 
     const TRANSPORT_FIELDS = [
       { k: 'outbox_extreme_stale_msgs', label: 'Outbox 延迟期极端刷屏取消条数 (0=关闭)', type: 'int', step: 1 },
@@ -2755,7 +2879,7 @@
       { v: '', label: '（继承 default 基准）' },
       ...THINKING_TIER_OPTS,
     ];
-    const THINKING_FIELDS = [
+    const THINKING_PRIMARY_FIELDS = [
       { k: 'default', label: '主对话全量基准档位', type: 'select', options: THINKING_TIER_OPTS },
       { k: 'resting_heartbeat', label: '休息期普通心跳巡检（可单独降档）', type: 'select', options: THINKING_OVERRIDE_OPTS },
       { k: 'direct_call', label: '群 @Bot / 私聊唤醒', type: 'select', options: THINKING_OVERRIDE_OPTS },
@@ -2767,31 +2891,35 @@
       { k: 'sleep_consolidate', label: '深夜全局睡眠记忆整理（每天≤1次）', type: 'select', options: THINKING_TIER_OPTS },
       { k: 'memory_consolidate', label: '日间/实时常规记忆巩固', type: 'select', options: THINKING_TIER_OPTS },
       { k: 'skim', label: '中景聊天速览压缩 (skim)', type: 'select', options: THINKING_TIER_OPTS },
+    ];
+    const THINKING_ADV_FIELDS = [
       { k: 'budget_minimal', label: 'Qwen/DS-v3 minimal 上限 (tok)', type: 'int', step: 64 },
       { k: 'budget_low', label: 'Qwen/DS-v3 low 上限 (tok)', type: 'int', step: 64 },
       { k: 'budget_medium', label: 'Qwen/DS-v3 medium 上限 (tok)', type: 'int', step: 128 },
       { k: 'budget_high', label: 'Qwen/DS-v3 high 上限 (tok)', type: 'int', step: 256 },
     ];
+    const THINKING_FIELDS = [...THINKING_PRIMARY_FIELDS, ...THINKING_ADV_FIELDS];
 
-    const HORIZON_FIELDS = [
-      { k: 'handoff_tail_count', label: '交接原话尾巴条数', type: 'int', step: 1 },
-      { k: 'open_chat_latest_count', label: '进群默认展示最新条数', type: 'int', step: 1 },
-      { k: 'wake_preview_enabled', label: '醒来自动内联首群最新消息预览', type: 'bool' },
-      { k: 'wake_preview_messages', label: '普通心跳预览条数 (0=关闭)', type: 'int', step: 1 },
-      { k: 'wake_preview_max_chars', label: '普通心跳预览字符软预算', type: 'int', step: 50 },
-      { k: 'wake_preview_active_messages', label: '高意向(@/活跃)预览条数', type: 'int', step: 1 },
-      { k: 'wake_preview_active_max_chars', label: '高意向(@/活跃)预览字符预算', type: 'int', step: 100 },
+    const HORIZON_PRIMARY_FIELDS = [
+      { k: 'wake_preview_enabled', label: '醒来自动展开最新消息预览', type: 'bool' },
+      { k: 'wake_preview_messages', label: '单群唤醒预览条数 (0=关闭)', type: 'int', step: 1 },
+      { k: 'wake_preview_max_chars', label: '单群唤醒预览字符预算', type: 'int', step: 50 },
       { k: 'wake_preview_max_chats', label: '多群并发唤醒最多展开会话数', type: 'int', step: 1 },
       { k: 'wake_preview_total_max_chars', label: '多群并发预览总字符硬预算', type: 'int', step: 100 },
+      { k: 'open_chat_latest_count', label: '手动 read_chat 默认展示条数', type: 'int', step: 1 },
       { k: 'scroll_page_size', label: '每次上翻条数', type: 'int', step: 2 },
+    ];
+    const HORIZON_ADV_FIELDS = [
+      { k: 'handoff_tail_count', label: '短期交接原话尾巴条数', type: 'int', step: 1 },
       { k: 'near_max_messages', label: '近景高清回溯基线(条)', type: 'int', step: 10 },
       { k: 'near_max_age_sec', label: '近景高清回溯基线(秒)', type: 'int', step: 1800 },
       { k: 'mid_max_messages', label: '中景速览回溯基线(条)', type: 'int', step: 50 },
       { k: 'mid_max_age_sec', label: '中景速览回溯基线(秒)', type: 'int', step: 86400 },
-      { k: 'dynamic_near_max_mult', label: '近景条数动态扩界上限倍率', type: 'float', step: 0.5 },
-      { k: 'dynamic_near_age_max_mult', label: '近景时间动态扩界上限倍率', type: 'float', step: 0.5 },
-      { k: 'dynamic_mid_max_mult', label: '中景动态扩界上限倍率', type: 'float', step: 0.5 },
+      { k: 'dynamic_near_max_mult', label: '近景条数动态扩界倍率', type: 'float', step: 0.5 },
+      { k: 'dynamic_near_age_max_mult', label: '近景时间动态扩界倍率', type: 'float', step: 0.5 },
+      { k: 'dynamic_mid_max_mult', label: '中景动态扩界倍率', type: 'float', step: 0.5 },
     ];
+    const HORIZON_FIELDS = [...HORIZON_PRIMARY_FIELDS, ...HORIZON_ADV_FIELDS];
 
     const PROFILE_FIELDS = [
       { k: 'enabled', label: '启用个体 @ 概率门控与画像', type: 'bool' },
@@ -2806,12 +2934,18 @@
       { k: 'private_at_prob_mult', label: '普通私聊相对群@门控权重倍率', type: 'float', step: 0.1 },
     ];
 
+    const CONSOLIDATION_SCHED_OPTS = [
+      { v: 'sleep_nightly', label: 'sleep_nightly（推荐：夜间睡眠全局单次整理）' },
+      { v: 'realtime', label: 'realtime（每次退场实时后台巩固）' },
+      { v: 'off', label: 'off（关闭后台自动巩固）' },
+    ];
     const MEMORY_FIELDS = [
-      { k: 'enable_background_consolidation', label: '启用后台长期记忆巩固', type: 'bool' },
-      { k: 'consolidation_two_stage', label: '启用两阶段 Mem0 精确巩固', type: 'bool' },
+      { k: 'enable_background_consolidation', label: '启用长期记忆整理入库', type: 'bool' },
+      { k: 'consolidation_schedule', label: '长期记忆整理时机', type: 'select', options: CONSOLIDATION_SCHED_OPTS },
+      { k: 'consolidation_two_stage', label: '实时巩固采用两阶段 Mem0 管线', type: 'bool' },
       { k: 'serendipity_count', label: '唤醒随机联想条数', type: 'int', step: 1 },
       { k: 'recall_default_top_k', label: '默认 RAG 召回 Top-K', type: 'int', step: 1 },
-      { k: 'wake_rag_enabled', label: '启用醒来混合 RAG 高阈值预注入', type: 'bool' },
+      { k: 'wake_rag_enabled', label: '启用醒来混合 RAG 预注入', type: 'bool' },
       { k: 'wake_rag_top_k', label: '醒来预注入 RAG 最多条数', type: 'int', step: 1 },
       { k: 'wake_rag_min_vec_sim', label: '预注入向量余弦相似度门槛', type: 'float', step: 0.05 },
       { k: 'wake_rag_max_chars', label: '预注入记忆最大总字数', type: 'int', step: 20 },
@@ -2821,63 +2955,88 @@
       { k: 'board_max_item_chars', label: '中期笔记板单条上限字数', type: 'int', step: 10 },
     ];
 
-    function updateCostLivePreview() {
-      if (!state.configState) return;
-      const bv = state.configState.budget_validation || {};
-      const cal = state.configState.calibration || {};
-      const awakeH = bv.awake_hours || 17;
-      const unitRef = bv.unit_ref;
-      const bm = Math.max(10000, parseInt($('ce-monthly_effective_budget')?.value || '12000000', 10) || 12000000);
-      const raw5h = Math.max(0, parseInt($('ce-window_5h_budget')?.value || '0', 10) || 0);
-      const ratio5h = Math.max(0.15, Math.min(2.0, parseFloat($('ce-window_5h_ratio')?.value || '0.55') || 0.55));
-      const comfortWaves = Math.max(1.0, Math.min(12.0, parseFloat($('ce-comfort_waves_per_day')?.value || '4.5') || 4.5));
-      const idleShare = Math.max(0.05, Math.min(0.5, parseFloat($('ce-idle_budget_share')?.value || '0.22') || 0.22));
+    let _planPreviewTimer = null;
 
-      const plannedDaily = Math.round(bm / 30);
-      const eff5h = raw5h > 0 ? Math.min(bm, raw5h) : Math.min(bm, Math.max(10000, Math.round(plannedDaily * ratio5h)));
-      const tpp = Math.max(50, Number(cal.tokens_per_pt || 1000));
-      const estWaveTok = tpp * 70;
-      const estWavesByBudget = (plannedDaily * (1 - idleShare)) / estWaveTok;
-      const effWaves = Math.min(comfortWaves, estWavesByBudget);
-
-      const warns = [];
-      if (raw5h > bm) warns.push(`5h 窗口额度(${raw5h.toLocaleString()}) 超过月硬总额度(${bm.toLocaleString()})`);
-
-      const badge = $('cfg-cost-check-badge');
-      badge.className = warns.length ? 'badge b-amber' : 'badge b-green';
-      badge.textContent = warns.length ? `${warns.length} 项配置需注意` : `预计支撑 ${effWaves.toFixed(1)} 波/天 (非睡眠 ${awakeH}h)`;
-
-      $('cfg-cost-warnings-box').innerHTML = warns.length
-        ? `<div class="tail-item unread" style="font-size:12px">${warns.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
-        : '';
-
-      const ratioEl = $('cfg-ratio-display');
-      if (ratioEl) {
-        ratioEl.textContent = `计划日均 ${plannedDaily.toLocaleString()} eff · 当前单耗 ${Math.round(tpp).toLocaleString()} tok/点 (${esc(cal.source_model || '-')}, ${cal.sample_waves ?? 0}波)`;
-      }
+    function renderPlanPreviewBox(previewPayload) {
+      if (!previewPayload) return;
+      const live = previewPayload.live_plan || {};
+      const wkday = previewPayload.weekday_full || live;
+      const wknd = previewPayload.weekend_full || live;
+      const unitRef = previewPayload.unit_ref || (state.configState && state.configState.budget_validation && state.configState.budget_validation.unit_ref);
 
       const fmtCostCell = (toks) => {
-        const base = `${Math.round(toks).toLocaleString()} eff`;
+        const base = `${Math.round(toks || 0).toLocaleString()} eff`;
         if (!unitRef) return base;
-        const est = (toks / 1e6) * unitRef.est_per_1m_eff;
-        const cap = (toks / 1e6) * unitRef.max_per_1m_eff;
-        return `${base} · 约 ${fmtMoney(est, unitRef.symbol)} (上限 ${fmtMoney(cap, unitRef.symbol)})`;
+        const est = ((toks || 0) / 1e6) * unitRef.est_per_1m_eff;
+        return `${base} (约 ${fmtMoney(est, unitRef.symbol)})`;
       };
-      $('cfg-cost-live-preview').innerHTML = `
-        <div class="kv"><div class="k">月度硬总额度（HARD 月上限）</div><div class="v" style="color:var(--amber)">${esc(fmtCostCell(bm))}</div></div>
-        <div class="kv"><div class="k">计划日均额度 (月÷30)</div><div class="v">${esc(fmtCostCell(plannedDaily))}</div></div>
-        <div class="kv"><div class="k">5h 弹性保险丝窗口 (${raw5h > 0 ? '手动基准' : `自动 ×${ratio5h}`})</div><div class="v">${esc(fmtCostCell(eff5h))}</div></div>
-        <div class="kv"><div class="k">按当前实测单耗预估节奏</div><div class="v">${effWaves.toFixed(1)} 满血波/天 (${estWavesByBudget >= comfortWaves ? '预算宽裕·生理主导' : '预算约束·自动降频'})</div></div>
-      `;
+
+      const warns = (wkday.warnings && wkday.warnings.length) ? wkday.warnings : (live.warnings || []);
+      const badge = $('cfg-cost-check-badge');
+      if (badge) {
+        badge.className = warns.length ? 'badge b-amber' : 'badge b-green';
+        badge.textContent = warns.length
+          ? `自动截断提示 (${warns.length})`
+          : `工作日 ${wkday.planned_total_bouts_today}×${Math.round(wkday.effective_bout_minutes)}m · 周末 ${wknd.planned_total_bouts_today}×${Math.round(wknd.effective_bout_minutes)}m`;
+      }
+
+      if ($('cfg-cost-warnings-box')) {
+        $('cfg-cost-warnings-box').innerHTML = warns.length
+          ? `<div class="tail-item unread" style="font-size:12.5px"><strong>排期边界保护已介入：</strong><br/>${warns.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
+          : '';
+      }
+
+      if ($('cfg-ratio-display')) {
+        const ew = live.effective_weights || {};
+        const ewTxt = ew.prompt != null ? ` · 折算权重 入${ew.prompt}/缓${ew.cached}/出${ew.completion} (${ew.source || 'auto'})` : '';
+        $('cfg-ratio-display').textContent = `静态底盘 ${live.static_prefix_tokens || 0} tok · 单波次预计 ~${Math.round(wkday.expected_bout_cost_tokens || 0).toLocaleString()} eff${ewTxt}`;
+      }
+
+      if ($('cfg-cost-live-preview')) {
+        $('cfg-cost-live-preview').innerHTML = `
+          <div class="kv"><div class="k">工作日标准全日推演 (×${wkday.today_weight ?? 1.0})</div><div class="v">${esc(fmtCostCell(wkday.today_effective_budget))} · <strong>${wkday.planned_total_bouts_today} 次 × ${Math.round(wkday.effective_bout_minutes)}m</strong> · 休息巡检每 <strong>${wkday.rest_tick_min}m</strong></div></div>
+          <div class="kv"><div class="k">周六/周日标准全日推演 (×${wknd.today_weight ?? 1.5})</div><div class="v" style="color:var(--purple)">${esc(fmtCostCell(wknd.today_effective_budget))} · <strong>${wknd.planned_total_bouts_today} 次 × ${Math.round(wknd.effective_bout_minutes)}m</strong> · 休息巡检每 <strong>${wknd.rest_tick_min}m</strong></div></div>
+          <div class="kv"><div class="k">今日剩余时段实时滚动排期 (${esc(live.awake_day_key || '-')})</div><div class="v" style="color:var(--green)">余 ${esc(fmtCostCell(live.remaining_today))} · 还剩 <strong>${live.remaining_bouts_today}</strong> 次活跃波次 · 当前巡检每 <strong>${live.rest_tick_min}m</strong></div></div>
+          <div class="kv"><div class="k">工作日全日预算切分明细</div><div class="v" style="font-size:12px">活跃水群 ${Math.round(wkday.planned_active_budget_tokens || 0).toLocaleString()} · 休息巡检 ${Math.round(wkday.planned_rest_budget_tokens || 0).toLocaleString()} · @与私聊预留 ${Math.round(wkday.reactive_reserve_tokens || 0).toLocaleString()} · 夜间睡眠整理 ${Math.round(wkday.sleep_reserve_tokens || 0).toLocaleString()}</div></div>
+        `;
+      }
+
+      const vBox = $('cfg-variants-preview');
+      if (vBox && live.variants) {
+        const vOrder = ['rest_peek', 'rest_light', 'direct_call', 'active_turn', 'sleep_consolidate'];
+        vBox.innerHTML = `
+          <div class="kpi-label" style="margin-bottom:5px">当前 5 类变体单耗表（修改提示词或思考档位后自动重测静态底盘，运行后在线微调）</div>
+          <table>
+            <thead><tr><th>变体</th><th>单次预估等效 Token</th><th>均步数</th><th>Cache 命中</th><th>在线校准</th></tr></thead>
+            <tbody>${vOrder.filter((k) => live.variants[k]).map((k) => {
+              const v = live.variants[k];
+              return `<tr><td><strong>${esc(v.label || k)}</strong></td><td class="mono">${Math.round(v.estimated_tokens || 0).toLocaleString()} eff</td><td class="mono">${Number(v.avg_steps || 1).toFixed(1)}</td><td class="mono" style="color:var(--green)">${Math.round((v.cache_hit_rate || 0) * 100)}%</td><td class="mono muted">×${Number(v.residual_mult || 1).toFixed(2)} (${Math.round(v.samples || 0)}样)</td></tr>`;
+            }).join('')}</tbody>
+          </table>
+        `;
+      }
+    }
+
+    function scheduleCostLivePreview() {
+      if (!state.configState) return;
+      if (_planPreviewTimer) clearTimeout(_planPreviewTimer);
+      _planPreviewTimer = setTimeout(async () => {
+        try {
+          const energyDraft = collectFormFields('ce', ENERGY_FIELDS);
+          const rhythmDraft = collectFormFields('cr', RHYTHM_FIELDS);
+          const res = await postJson('/api/config/preview-plan', {
+            energy: energyDraft,
+            rhythm: rhythmDraft,
+          });
+          renderPlanPreviewBox(res);
+        } catch (err) {
+          console.warn('preview-plan failed:', err);
+        }
+      }, 140);
     }
 
     function roundToStep(val, step, minVal) {
       return Math.max(minVal, Math.round(val / step) * step);
-    }
-
-    function applyRecommendedRatioFromMonth() {
-      if ($('ce-window_5h_budget')) $('ce-window_5h_budget').value = '0';
-      updateCostLivePreview();
     }
 
     function scaleAllBudgets(mult) {
@@ -2887,32 +3046,75 @@
       if (cur > 0) {
         el.value = String(roundToStep(cur * mult, 100000, 100000));
       }
-      updateCostLivePreview();
+      scheduleCostLivePreview();
     }
 
     function renderConfigCost(data) {
       const energyObj = (data.config && data.config.energy) || {};
-      renderFormFields('cfg-energy-form', 'ce', ENERGY_FIELDS, energyObj);
-      ['monthly_effective_budget', 'window_5h_budget', 'window_5h_ratio', 'comfort_waves_per_day', 'idle_budget_share'].forEach((k) => {
-        const el = $(`ce-${k}`);
+      renderFormFields('cfg-energy-primary', 'ce', ENERGY_PRIMARY_FIELDS, energyObj);
+      renderFormFields('cfg-energy-advanced', 'ce', ENERGY_ADV_FIELDS, energyObj);
+
+      const styleEl = $('ce-rhythm_style');
+      const boutsEl = $('ce-target_active_bouts_per_day');
+      const minsEl = $('ce-target_active_bout_minutes');
+      if (styleEl) {
+        styleEl.onchange = () => {
+          const preset = STYLE_PRESET_MAP[styleEl.value];
+          if (preset) {
+            if (boutsEl) boutsEl.value = String(preset.bouts);
+            if (minsEl) minsEl.value = String(preset.mins);
+          }
+          scheduleCostLivePreview();
+        };
+      }
+      [boutsEl, minsEl].forEach((el) => {
+        if (!el) return;
+        const onManualChange = () => {
+          if (styleEl && STYLE_PRESET_MAP[styleEl.value]) {
+            const p = STYLE_PRESET_MAP[styleEl.value];
+            const curB = parseInt(boutsEl?.value || '0', 10);
+            const curM = parseFloat(minsEl?.value || '0');
+            if (curB !== p.bouts || Math.abs(curM - p.mins) > 0.1) {
+              styleEl.value = 'custom';
+            }
+          }
+          scheduleCostLivePreview();
+        };
+        el.oninput = onManualChange;
+        el.onchange = onManualChange;
+      });
+
+      ENERGY_FIELDS.forEach((f) => {
+        if (['rhythm_style', 'target_active_bouts_per_day', 'target_active_bout_minutes'].includes(f.k)) return;
+        const el = $(`ce-${f.k}`);
         if (el) {
-          el.oninput = updateCostLivePreview;
-          el.onchange = updateCostLivePreview;
+          el.oninput = scheduleCostLivePreview;
+          el.onchange = scheduleCostLivePreview;
         }
       });
-      if ($('btn-cfg-apply-rec-ratio')) $('btn-cfg-apply-rec-ratio').onclick = applyRecommendedRatioFromMonth;
+
       if ($('btn-cfg-scale-down')) $('btn-cfg-scale-down').onclick = () => scaleAllBudgets(0.8);
       if ($('btn-cfg-scale-up')) $('btn-cfg-scale-up').onclick = () => scaleAllBudgets(1.25);
-      updateCostLivePreview();
+
+      if (data.plan_preview) {
+        renderPlanPreviewBox(data.plan_preview);
+      } else {
+        scheduleCostLivePreview();
+      }
     }
 
     function renderConfigRhythm(data) {
       const cfg = data.config || {};
-      renderFormFields('cfg-rhythm-form', 'cr', RHYTHM_FIELDS, cfg.rhythm || {});
-      renderFormFields('cfg-session-form', 'cs', SESSION_FIELDS, cfg.session || {});
+      renderFormFields('cfg-rhythm-form', 'cr', RHYTHM_PRIMARY_FIELDS, cfg.rhythm || {});
+      renderFormFields('cfg-rhythm-adv-form', 'cr', RHYTHM_ADV_FIELDS, cfg.rhythm || {});
+      renderFormFields('cfg-session-form', 'cs', SESSION_PRIMARY_FIELDS, cfg.session || {});
+      renderFormFields('cfg-session-adv-form', 'cs', SESSION_ADV_FIELDS, cfg.session || {});
       renderFormFields('cfg-transport-form', 'ctr', TRANSPORT_FIELDS, cfg.transport || {});
-      renderFormFields('cfg-thinking-form', 'ct', THINKING_FIELDS, cfg.thinking || {});
-      renderFormFields('cfg-horizon-form', 'ch', HORIZON_FIELDS, cfg.horizon || {});
+      renderFormFields('cfg-thinking-form', 'ct', THINKING_PRIMARY_FIELDS, cfg.thinking || {});
+      renderFormFields('cfg-thinking-adv-form', 'ct', THINKING_ADV_FIELDS, cfg.thinking || {});
+      renderFormFields('cfg-horizon-form', 'ch', HORIZON_PRIMARY_FIELDS, cfg.horizon || {});
+      renderFormFields('cfg-horizon-adv-form', 'ch', HORIZON_ADV_FIELDS, cfg.horizon || {});
+
       const pmBox = $('cfg-profiles-memory-form');
       pmBox.innerHTML = '';
       const combined = [
@@ -2923,6 +3125,11 @@
         const val = f._obj[f.k];
         if (f.type === 'bool') {
           return `<label class="field-check"><input type="checkbox" id="${f._p}-${f.k}" ${val ? 'checked' : ''} /> ${esc(f.label)}</label>`;
+        }
+        if (f.type === 'select') {
+          const cur = String(val ?? '');
+          const opts = (f.options || []).map((o) => `<option value="${esc(o.v)}" ${cur === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+          return `<div class="field"><label><span>${esc(f.label)}</span><span class="mono muted">${esc(f.k)}</span></label><select id="${f._p}-${f.k}">${opts}</select></div>`;
         }
         return `<div class="field"><label><span>${esc(f.label)}</span><span class="mono muted">${esc(f.k)}</span></label><input type="number" step="${f.step || 'any'}" id="${f._p}-${f.k}" value="${val ?? ''}" /></div>`;
       }).join('');
@@ -4025,9 +4232,15 @@
       const m = ov.psyche.mood;
       const e = ov.psyche.energy;
       const r = ov.psyche.rhythm;
+      const p = ov.rhythm_plan || e.plan || {};
       if ($('dbg-mood-cur')) $('dbg-mood-cur').textContent = `${m.score}/100 (${m.label}) · EMA ${m.long_ema ?? 50}`;
       if ($('dbg-rhythm-cur')) $('dbg-rhythm-cur').textContent = r.state.toUpperCase();
-      if ($('dbg-energy-cur')) $('dbg-energy-cur').textContent = `电量 ${e.battery_pct ?? e.energy_pct}% · 5h窗口 ${e.window_5h_pct ?? e.day_energy_pct}% · 月健康度 ${Math.round((e.month_health ?? 1) * 100)}%`;
+      if ($('dbg-energy-cur')) {
+        const boutTag = (p.current_bout && p.current_bout.active)
+          ? `波次 #${p.current_bout.bout_id} 进行中`
+          : (p.active_armed ? 'ACTIVE_ARMED 待发' : `今日波次 ${p.completed_bouts_today ?? 0}/${p.planned_total_bouts_today ?? 0}`);
+        $('dbg-energy-cur').textContent = `${boutTag} · 日余 ${Math.round(p.remaining_today ?? 0).toLocaleString()} · 月余 ${e.month_energy_pct}%`;
+      }
     }
 
     function renderDebugMemoryPicklist(items) {
@@ -4385,8 +4598,9 @@
         const res = await postJson('/api/config', { energy: collectFormFields('ce', ENERGY_FIELDS) });
         state.configState = res.state;
         renderConfigCost(res.state);
-        const warnTxt = (res.budget_warnings && res.budget_warnings.length) ? `（自动校验提示：${res.budget_warnings.join('；')}）` : '';
-        showToast('toast-cfg-cost', true, `成本与四池 ODE 参数已热生效并持久化！${warnTxt}`);
+        const pWarn = res.state?.plan_preview?.weekday_full?.warnings || [];
+        const warnTxt = pWarn.length ? `（排期提示：${pWarn.join('；')}）` : '';
+        showToast('toast-cfg-cost', true, `预算与活跃规划已热生效并重排今日窗口！${warnTxt}`);
       } catch (e) {
         showToast('toast-cfg-cost', false, `保存失败：${e.message}`);
       }
@@ -4395,19 +4609,26 @@
     $('btn-cfg-rhythm-reload').onclick = loadConfigConsole;
     $('btn-cfg-rhythm-save').onclick = async () => {
       try {
+        const horizonOut = collectFormFields('ch', HORIZON_FIELDS);
+        if (horizonOut.wake_preview_messages != null) {
+          horizonOut.wake_preview_active_messages = horizonOut.wake_preview_messages;
+        }
+        if (horizonOut.wake_preview_max_chars != null) {
+          horizonOut.wake_preview_active_max_chars = horizonOut.wake_preview_max_chars;
+        }
         const res = await postJson('/api/config', {
           rhythm: collectFormFields('cr', RHYTHM_FIELDS),
           session: collectFormFields('cs', SESSION_FIELDS),
           transport: collectFormFields('ctr', TRANSPORT_FIELDS),
           thinking: collectFormFields('ct', THINKING_FIELDS),
-          horizon: collectFormFields('ch', HORIZON_FIELDS),
+          horizon: horizonOut,
           profiles: collectFormFields('cp', PROFILE_FIELDS),
           memory: collectFormFields('cm', MEMORY_FIELDS),
         });
         state.configState = res.state;
         renderConfigRhythm(res.state);
         renderConfigCost(res.state);
-        showToast('toast-cfg-rhythm', true, '节律、思考档位策略、单轮预算、视野与 @ 门控配置已热生效并持久化！');
+        showToast('toast-cfg-rhythm', true, '作息门槛、思考档位、单轮配额、视野与记忆配置已热生效并持久化！');
       } catch (e) {
         showToast('toast-cfg-rhythm', false, `保存失败：${e.message}`);
       }
@@ -4919,16 +5140,31 @@
         const res = await postJson('/api/console/action', {
           action: 'energy_adjust',
           mode: $('dbg-en-mode').value,
-          battery_pct: $('dbg-en-battery')?.value ?? '',
-          window_5h_val: $('dbg-en-5h')?.value ?? '',
           month_val: $('dbg-en-month')?.value ?? '',
-          clear_chatter: $('dbg-en-clear-chatter').checked,
           notify_ai: $('dbg-en-notify').checked || Boolean($('dbg-en-msg').value.trim()),
           console_message: $('dbg-en-msg').value.trim(),
           wake_now: $('dbg-en-wake').checked,
           ...extraPayload,
         });
-        showToast('toast-dbg-en', true, `精力已调整：社交电量 ${res.energy.battery_pct}% / 5h窗口 ${res.energy.window_5h_pct}% / 月健康度 ${Math.round((res.energy.month_health ?? 1) * 100)}%`);
+        showToast('toast-dbg-en', true, `月额度模拟已更新：本月余量 ${res.energy.month_energy_pct}% · 今日余量 ${Math.round(res.energy.remaining_today || 0).toLocaleString()} eff`);
+        $('dbg-en-msg').value = '';
+        await refreshActiveTab(false);
+        await loadDebugConsole();
+      } catch (e) {
+        showToast('toast-dbg-en', false, e.message);
+      }
+    }
+    async function submitDebugPlanner(subAction, label) {
+      try {
+        const res = await postJson('/api/console/action', {
+          action: 'planner_action',
+          sub_action: subAction,
+          notify_ai: $('dbg-en-notify').checked || Boolean($('dbg-en-msg').value.trim()),
+          console_message: $('dbg-en-msg').value.trim(),
+          wake_now: $('dbg-en-wake').checked,
+        });
+        const p = res.plan || {};
+        showToast('toast-dbg-en', true, `${label}成功：节律 ${String(res.rhythm_state || '').toUpperCase()} · 今日剩余波次 ${p.remaining_bouts_today ?? 0} · 休息巡检每 ${p.rest_tick_min ?? '-'}m`);
         $('dbg-en-msg').value = '';
         await refreshActiveTab(false);
         await loadDebugConsole();
@@ -4938,10 +5174,31 @@
     }
     $('btn-dbg-en-apply').onclick = () => submitDebugEnergy({});
     $('btn-dbg-en-refill').onclick = () => submitDebugEnergy({ refill_all: true });
-    $('btn-dbg-en-low').onclick = () => submitDebugEnergy({ mode: 'percent', battery_pct: 10, window_5h_val: '', month_val: '' });
-    if ($('btn-dbg-en-unlock')) $('btn-dbg-en-unlock').onclick = () => submitDebugEnergy({ recharging: false, window_cooldown: false });
-    if ($('btn-dbg-en-lock')) $('btn-dbg-en-lock').onclick = () => submitDebugEnergy({ recharging: true });
-    if ($('btn-dbg-en-reset-cal')) $('btn-dbg-en-reset-cal').onclick = () => submitDebugEnergy({ reset_calibration: true });
+    if ($('btn-dbg-bout-start')) $('btn-dbg-bout-start').onclick = () => submitDebugPlanner('start_bout', '开启活跃波次');
+    if ($('btn-dbg-bout-end')) $('btn-dbg-bout-end').onclick = () => submitDebugPlanner('end_bout', '结束当前活跃波次');
+    if ($('btn-dbg-replan')) $('btn-dbg-replan').onclick = () => submitDebugPlanner('replan', '重算今日排期');
+    if ($('btn-dbg-reset-variants')) $('btn-dbg-reset-variants').onclick = () => submitDebugPlanner('reset_variants', '重置变体单耗校准');
+    if ($('btn-dbg-sleep-consolidate')) {
+      $('btn-dbg-sleep-consolidate').onclick = async () => {
+        const btn = $('btn-dbg-sleep-consolidate');
+        btn.disabled = true;
+        try {
+          const res = await postJson('/api/console/action', {
+            action: 'sleep_consolidate',
+            force: true,
+            notify_ai: $('dbg-sleep-cons-notify')?.checked || false,
+          });
+          const st = res.stats || {};
+          showToast('toast-dbg-sleep-cons', true, `全局睡眠记忆整理完成：处理观察片段 ${st.observations ?? 0} 条，新增/更新记忆 ${st.applied ?? 0} 条，更新人物档案 ${st.profiles_updated ?? 0} 人（reason=${st.reason || 'ok'}）`);
+          await refreshActiveTab(false);
+          await loadDebugConsole();
+        } catch (e) {
+          showToast('toast-dbg-sleep-cons', false, `睡眠整理失败：${e.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
     if ($('btn-an-24h')) $('btn-an-24h').onclick = () => loadAnalytics(24);
     if ($('btn-an-7d')) $('btn-an-7d').onclick = () => loadAnalytics(168);
 

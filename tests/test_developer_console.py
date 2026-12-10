@@ -129,29 +129,33 @@ class DeveloperConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(r_mood.json()["mood"]["score"], 88.5, places=1)
                 self.assertAlmostEqual(app.state.psyche.mood.evaluate().pos_gain, 0.9, places=2)
 
-                # 3. 手动按百分比调整四池精力，并静默生效（notify_ai=False）
+                # 3. 手动按百分比收紧当月额度余量，并测试节律规划器动作与重置恢复（notify_ai=False）
                 r_en = await client.post(
                     "/api/console/action",
                     json={
                         "action": "energy_adjust",
                         "mode": "percent",
-                        "hour_val": 40,
-                        "day_val": 50,
-                        "clear_chatter": True,
+                        "month_val": 40,
                         "notify_ai": False,
                     },
                 )
                 self.assertEqual(r_en.status_code, 200)
-                self.assertAlmostEqual(r_en.json()["energy"]["hour_energy_pct"], 40.0, delta=1.5)
-                self.assertAlmostEqual(r_en.json()["energy"]["day_energy_pct"], 50.0, delta=1.5)
+                self.assertAlmostEqual(r_en.json()["energy"]["month_energy_pct"], 40.0, delta=1.5)
 
-                # 再一键满电回充
+                r_plan = await client.post(
+                    "/api/console/action",
+                    json={"action": "planner_action", "sub_action": "replan", "notify_ai": False},
+                )
+                self.assertEqual(r_plan.status_code, 200)
+                self.assertIn("rest_tick_min", r_plan.json()["plan"])
+
+                # 再一键清空月额度偏置
                 r_refill = await client.post(
                     "/api/console/action",
                     json={"action": "energy_adjust", "refill_all": True, "notify_ai": False},
                 )
                 self.assertEqual(r_refill.status_code, 200)
-                self.assertGreaterEqual(r_refill.json()["energy"]["energy_pct"], 99.0)
+                self.assertGreaterEqual(r_refill.json()["energy"]["month_energy_pct"], 99.0)
 
                 # 4. 记忆直接增 / 改 / 软删
                 r_madd = await client.post(

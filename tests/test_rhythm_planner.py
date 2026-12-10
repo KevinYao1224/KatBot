@@ -1,0 +1,639 @@
+"""KatBot v1.16.0 第一性原理变体单耗估算 + 加权日预算 + 会话后滚动节律规划器（RhythmPlanner）专项测试。
+
+覆盖核心契约：
+1. 两层因子化变体单耗表（5 类变体静态结构先验随提示词/思考档位自动联动 + 在线 Winsorize EMA 残差校准 + 换模型阻尼回退）；
+2. 配置包 `[calibration]` 导出/导入（含 `variants_json` 5 类变体先验、`extends` 继承与成熟实例防覆盖）；
+3. 加权日额度切分（工作日 1.0× vs 周末 1.5×、安静日未花完额度 100% 自动滚入剩余月池、月末匀速消费健康度 ≈ 1.0）；
+4. 昼夜分时段活跃密度（晚间 18:00 后黄金档波次更密集）与会话后滚动重规划 `replan()`（投喂/突发 @ 后动态伸缩后续间隔）；
+5. 超额预算与生理防刷屏硬边界自动截断及量化告警；
+6. `ActiveBoutEnvelope` 波次与单轮 `Turn` 解耦、`ACTIVE_ARMED` 0-Token 蓄势点火、冷场假启动不扣波次，以及 `RESTING` 轻巡检（1/2 句）+ `enter_active` 提前兑换波次；
+7. WebUI `/api/overview`、`POST /api/config/preview-plan` 草稿无副作用实时推演与调试台 `planner_action`。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import httpx
+
+from katbot.app import KatBotApp
+from katbot.config import KatBotConfig
+from katbot.config_packs import ConfigPackManager
+from katbot.llm.base import LLMResponse, ToolCall
+from katbot.llm.mock_llm import MockLLMClient
+from katbot.state.planner import (
+    ActiveBoutEnvelope,
+    solve_rhythm_plan_stateless,
+)
+from katbot.state.psyche import RhythmState
+from katbot.store.models import Message, WakeReason, WakeSignal
+from katbot.transport.mock import MockTransport
+
+
+def _make_planner_cfg(tmp_dir: Path, repo_root: Path) -> KatBotConfig:
+    cfg = KatBotConfig()
+    cfg.data_dir = tmp_dir
+    cfg.skills_dir = repo_root / "skills"
+    cfg.configs_dir = tmp_dir / "configs"
+    cfg.prompts.base_dir = repo_root / "prompts"
+    cfg.prompts.pack = "Basic"
+    cfg.transport.mode = "mock"
+    cfg.transport.send_interval_min_sec = 0.0
+    cfg.transport.send_interval_max_sec = 0.0
+    cfg.transport.outbox_same_chat_min_sec = 0.0
+    cfg.transport.outbox_same_chat_max_sec = 0.0
+    cfg.llm.provider = "mock"
+    cfg.llm.main.model = "qwen3.8-flash"
+    cfg.webui.enabled = False
+    cfg.bot.name = "Kat"
+    cfg.bot.self_id = "900001"
+    cfg.bot.admin_ids = ["10000"]
+    cfg.rhythm.sleep_start_hour = 1
+    cfg.rhythm.sleep_end_hour = 8
+    cfg.energy.monthly_effective_budget = 15_000_000
+    cfg.energy.weekend_budget_mult = 1.5
+    cfg.energy.rhythm_style = "balanced_waves"
+    cfg.energy.target_active_bouts_per_day = 3
+    cfg.energy.target_active_bout_minutes = 25.0
+    return cfg
+
+
+class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._repo_root = Path(__file__).resolve().parents[1]
+        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_planner_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    async def test_1_five_variants_structural_prior_online_ema_and_pack_export(self) -> None:
+        """验证 5 类变体结构化单耗随思考档位/提示词自动联动、在线 Winsorize EMA 收敛及配置包往返。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "t1", self._repo_root)
+        cfg.thinking.default = "low"
+        cfg.thinking.active = "medium"
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            est = app.state.psyche.energy_engine.planner.costs
+            static_tok, base_vars, _ = est.snapshot_entries()
+            self.assertGreater(static_tok, 800)
+            self.assertEqual(
+                set(base_vars.keys()),
+                {"rest_peek", "rest_light", "direct_call", "active_turn", "sleep_consolidate"},
+            )
+            # active_turn > direct_call >= rest_light > rest_peek
+            self.assertGreater(base_vars["active_turn"].estimated_tokens, base_vars["rest_light"].estimated_tokens)
+            self.assertGreater(base_vars["rest_light"].estimated_tokens, base_vars["rest_peek"].estimated_tokens)
+
+            # 调高 ACTIVE 思考档位到 high -> 结构先验立即自动上调，无需等慢吞吞的采样
+            cfg.thinking.active = "high"
+            est.bind_runtime(full_cfg=cfg)
+            _, high_vars, _ = est.snapshot_entries()
+            self.assertGreater(
+                high_vars["active_turn"].structural_prior_tokens,
+                base_vars["active_turn"].structural_prior_tokens,
+            )
+
+            # 在线观测真实消耗（偏高 1.6x + 一次极端 10x 异常值被 Winsorize 限幅）
+            prior = high_vars["active_turn"].structural_prior_tokens
+            for _ in range(4):
+                est.observe_session(
+                    wake_reason=WakeReason.ACTIVE_CYCLE.value,
+                    was_active=True,
+                    sent_count=3,
+                    steps=3,
+                    effective_tokens=prior * 1.6,
+                    prompt_tokens=6000,
+                    cached_tokens=4200,
+                )
+            est.observe_session(
+                wake_reason=WakeReason.ACTIVE_CYCLE.value,
+                was_active=True,
+                sent_count=2,
+                steps=3,
+                effective_tokens=prior * 10.0,
+                prompt_tokens=6000,
+                cached_tokens=4000,
+            )
+            _, cal_vars, _ = est.snapshot_entries()
+            self.assertGreater(cal_vars["active_turn"].residual_mult, 1.25)
+            self.assertLessEqual(cal_vars["active_turn"].residual_mult, 2.5)
+            self.assertGreaterEqual(cal_vars["active_turn"].samples, 4.5)
+
+            # 配置包导出携带 variants_json，新实例导入即可冷启动继承 5 类变体校准
+            mgr = ConfigPackManager(cfg, db=app.db)
+            exported_toml, _ = mgr.export_pack_text(fmt="toml", name="CalPack")
+            self.assertIn("variants_json", exported_toml)
+        finally:
+            await app.stop()
+
+        cfg_new = _make_planner_cfg(self._tmp_dir / "t1_new", self._repo_root)
+        app_new = KatBotApp(cfg_new, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            mgr_new = ConfigPackManager(cfg_new, db=app_new.db)
+            mgr_new.import_pack_text(
+                exported_toml,
+                fmt="toml",
+                apply_now=True,
+                prompt_manager=app_new.prompts,
+                psyche=app_new.state.psyche,
+            )
+            _, imported_vars, _ = app_new.state.psyche.energy_engine.planner.costs.snapshot_entries()
+            self.assertGreater(imported_vars["active_turn"].residual_mult, 1.20)
+        finally:
+            await app_new.stop()
+
+    async def test_2_weekend_weighting_quiet_day_rollover_and_month_end_pacing(self) -> None:
+        """验证周六日 1.5× 日额度加权、安静日未用额度 100% 滚入剩余月池、以及月末 26 号匀速消费不萎靡。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "t2", self._repo_root)
+        cfg.energy.monthly_effective_budget = 12_000_000
+        cfg.energy.weekend_budget_mult = 1.5
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            # 2026-06-03 周三 vs 2026-06-06 周六（同样月初 0 消耗起点）
+            wed_ts = dt.datetime(2026, 6, 3, 9, 0, 0).timestamp()
+            sat_ts = dt.datetime(2026, 6, 6, 9, 0, 0).timestamp()
+            _, variants, rates = planner.costs.snapshot_entries()
+
+            p_wed = solve_rhythm_plan_stateless(
+                now=wed_ts,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=12_000_000,
+                used_month=0.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=0,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=True,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+                recompute_next_window=True,
+            )
+            p_sat = solve_rhythm_plan_stateless(
+                now=sat_ts,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=12_000_000,
+                used_month=0.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=0,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=True,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+                recompute_next_window=True,
+            )
+            self.assertFalse(p_wed.is_weekend)
+            self.assertTrue(p_sat.is_weekend)
+            # 周六基础日额度应约为工作日的 1.5 倍（扣除跨过 3 天分母微减影响后 > 1.35×）
+            self.assertGreater(p_sat.today_base_budget / p_wed.today_base_budget, 1.35)
+
+            # 安静日自动结转：前 10 天群里冷清一分没花（used_month=0）vs 花了 4M，未花完部分自动抬高后续每日额度
+            jun11_ts = dt.datetime(2026, 6, 11, 9, 0, 0).timestamp()
+            p_quiet_rollover = solve_rhythm_plan_stateless(
+                now=jun11_ts,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=12_000_000,
+                used_month=500_000.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=0,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=True,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+            )
+            p_normal_spend = solve_rhythm_plan_stateless(
+                now=jun11_ts,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=12_000_000,
+                used_month=4_000_000.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=0,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=True,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+            )
+            self.assertGreater(p_quiet_rollover.today_base_budget, p_normal_spend.today_base_budget * 1.3)
+
+            # 月末 26 号匀速花掉 83% 月预算 -> month_health 仍接近 1.0，照常排满波次绝不瘫痪
+            jun26_ts = dt.datetime(2026, 6, 26, 10, 0, 0).timestamp()
+            p_end = solve_rhythm_plan_stateless(
+                now=jun26_ts,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=18_000_000,
+                used_month=15_000_000.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=0,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=True,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+            )
+            self.assertGreater(p_end.month_health, 0.85)
+            self.assertEqual(p_end.remaining_bouts_today, 3)
+        finally:
+            await app.stop()
+
+    async def test_3_diurnal_evening_density_overbudget_clamping_and_post_session_replan(self) -> None:
+        """验证晚间黄金档间隔更紧凑、预算不足/硬上限时自动截断告警、以及突发消耗后滚动重算间隔。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "t3", self._repo_root)
+        cfg.energy.evening_activity_weight = 2.0
+        cfg.energy.morning_activity_weight = 0.5
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            planner = app.state.psyche.energy_engine.planner
+            _, variants, rates = planner.costs.snapshot_entries()
+
+            # 1. 清晨 08:30 vs 傍晚 18:30 同样剩余 2 次活跃波次时，晚间黄金档的下一波等待间隔更紧凑
+            t_morn = dt.datetime(2026, 6, 4, 8, 30, 0).timestamp()
+            t_eve = dt.datetime(2026, 6, 4, 18, 30, 0).timestamp()
+            p_morn = solve_rhythm_plan_stateless(
+                now=t_morn,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=18_000_000,
+                used_month=0.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=1,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=False,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+                recompute_next_window=True,
+            )
+            p_eve = solve_rhythm_plan_stateless(
+                now=t_eve,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=18_000_000,
+                used_month=0.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=1,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=False,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+                recompute_next_window=True,
+            )
+            self.assertLess(p_eve.next_active_window_at - t_eve, p_morn.next_active_window_at - t_morn)
+
+            # 2. 用户要求过高（如极低月预算 1.2M 却要求每天 8 次 × 45 分钟活跃）-> 自动截断并给出量化警告
+            cfg.energy.rhythm_style = "custom"
+            cfg.energy.target_active_bouts_per_day = 8
+            cfg.energy.target_active_bout_minutes = 45.0
+            p_clamped = solve_rhythm_plan_stateless(
+                now=t_morn,
+                energy_cfg=cfg.energy,
+                rhythm_cfg=cfg.rhythm,
+                monthly_base_budget=1_200_000,
+                used_month=0.0,
+                fed_month=0,
+                month_offset=0.0,
+                used_awake_day=0.0,
+                fed_awake_day=0,
+                completed_bouts_today=0,
+                current_bout=ActiveBoutEnvelope(),
+                sleep_consolidation_needed=True,
+                static_prefix_tokens=2000,
+                variants=variants,
+                rates=rates,
+                recompute_next_window=True,
+            )
+            self.assertTrue(p_clamped.clamped_by_budget or p_clamped.clamped_by_hard_limit)
+            self.assertGreaterEqual(len(p_clamped.warnings), 1)
+            self.assertLess(p_clamped.remaining_bouts_today, 8)
+
+            # 3. 突发开发者/群友 @ 消耗了大量今日预算后，replan() 自动拉长休息巡检间隔平滑兜底
+            cfg.energy.monthly_effective_budget = 6_000_000
+            cfg.energy.rhythm_style = "balanced_waves"
+            p_before = planner.replan(now=t_morn)
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="qwen3.8-flash",
+                prompt_tokens=130_000,
+                now=t_morn + 60,
+            )
+            p_after = planner.replan(now=t_morn + 120)
+            self.assertGreaterEqual(p_after.rest_tick_sec, p_before.rest_tick_sec)
+        finally:
+            await app.stop()
+
+    async def test_4_bout_envelope_armed_ignition_false_start_and_early_redemption(self) -> None:
+        """验证 ActiveBoutEnvelope 与单轮 Turn 解耦、ACTIVE_ARMED 点火、空转假启动不扣波次及 RESTING 提前兑换波次。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "t4", self._repo_root)
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        cfg.memory.enable_background_consolidation = False
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                # 轮次 1：ACTIVE_ARMED 点火进入波次 #1，聊 1 句并默认保持 active（Turn 结束但 Bout 不断）
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "b1",
+                            "send_message",
+                            {"chat_id": "group:701", "text": "来水一会儿[表情:笑哭]", "and_close": True},
+                        )
+                    ],
+                    usage={"prompt_tokens": 2200, "cached_tokens": 1200, "completion_tokens": 90},
+                ),
+                # 轮次 2：波次内第二次接话，显式传 next_mode="rest" 主动结束本次活跃波次
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "b2",
+                            "send_message",
+                            {
+                                "chat_id": "group:701",
+                                "text": "先溜去歇会儿",
+                                "and_close": True,
+                                "next_mode": "rest",
+                            },
+                        )
+                    ],
+                    usage={"prompt_tokens": 2300, "cached_tokens": 1600, "completion_tokens": 80},
+                ),
+                # 轮次 3：RESTING 期间被 @，模型觉得话题投缘传 next_mode="active" 提前兑换下一波次
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "b3",
+                            "send_message",
+                            {
+                                "chat_id": "group:701",
+                                "text": "这个话题我来劲了，展开聊聊",
+                                "and_close": True,
+                                "next_mode": "active",
+                            },
+                        )
+                    ],
+                    usage={"prompt_tokens": 2400, "cached_tokens": 1500, "completion_tokens": 100},
+                ),
+            ]
+        )
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        try:
+            import time as _time
+
+            wall_now = _time.time()
+            planner = app.state.psyche.energy_engine.planner
+            plan0 = planner.replan(now=wall_now)
+            self.assertGreater(plan0.next_active_window_at, wall_now)
+
+            # 1. 将同一天的 next_active_window_at 拨到 10 秒前以模拟已到计划活跃点，但群里 0 未读 -> ACTIVE_ARMED 0-Token 待机
+            st_armed = planner._load_runtime_state(wall_now)
+            st_armed["next_active_window_at"] = wall_now - 10.0
+            planner._save_runtime_state(st_armed)
+            plan_armed = planner.evaluate(wall_now)
+            self.assertTrue(plan_armed.active_armed)
+            should_go, _, _ = planner.should_ignite_active_bout([], now=wall_now)
+            self.assertFalse(should_go)
+
+            # 2. 群里来了 2 条新消息 -> 立即点火开启波次 #1 并运行轮次 1
+            for i in range(2):
+                app.db.append_message(
+                    Message(
+                        chat_id="group:701",
+                        chat_type="group",
+                        sender_id=f"u{i}",
+                        sender_name=f"群友{i}",
+                        content=f"下午好呀 {i}",
+                        created_at=wall_now - 5 + i,
+                    ),
+                    chat_name="水群",
+                )
+            out1 = await app.scheduler._handle_heartbeat_tick()
+            self.assertIsNotNone(out1)
+            self.assertEqual(app.rhythm.state, RhythmState.ACTIVE)
+            cur_plan = planner.evaluate()
+            self.assertTrue(cur_plan.current_bout.active)
+            self.assertEqual(cur_plan.current_bout.turns_count, 1)
+
+            # 3. 波次内再来新消息 -> 仍在同一个波次 #1 内累计第 2 轮，显式 next_mode="rest" 后结算 completed_bouts=1
+            app.db.append_message(
+                Message(
+                    chat_id="group:701",
+                    chat_type="group",
+                    sender_id="u1",
+                    sender_name="群友1",
+                    content="接着聊",
+                ),
+                chat_name="水群",
+            )
+            out2 = await app.scheduler.run_session_once(
+                WakeSignal(reason=WakeReason.HEARTBEAT, priority=20, chat_id="group:701")
+            )
+            self.assertEqual(out2.messages_sent, 1)
+            self.assertEqual(app.rhythm.state, RhythmState.RESTING)
+            after_bout1 = planner.evaluate()
+            self.assertFalse(after_bout1.current_bout.active)
+            self.assertEqual(after_bout1.completed_bouts_today, 1)
+
+            # 4. 验证假启动保护：开启一个波次但 0 发言就立刻冷场结束 -> 不扣减今日波次计数！
+            fake_bout = planner.start_active_bout(source="test_false_start", force=True)
+            self.assertIsNotNone(fake_bout)
+            after_fake = planner.end_active_bout()
+            self.assertEqual(after_fake.completed_bouts_today, 1)
+
+            # 5. RESTING 期间被 @，模型传 next_mode="active" -> 自动开启新 ActiveBoutEnvelope！
+            app.db.append_message(
+                Message(
+                    chat_id="group:701",
+                    chat_type="group",
+                    sender_id="u2",
+                    sender_name="群友2",
+                    content="@Kat 聊聊独立游戏开发",
+                    is_at_bot=True,
+                ),
+                chat_name="水群",
+            )
+            await app.scheduler.run_session_once(
+                WakeSignal(reason=WakeReason.AT_BOT, priority=50, chat_id="group:701")
+            )
+            self.assertEqual(app.rhythm.state, RhythmState.ACTIVE)
+            self.assertTrue(planner.evaluate().current_bout.active)
+        finally:
+            await app.stop()
+
+    async def test_5_webui_preview_plan_and_console_planner_actions(self) -> None:
+        """验证 WebUI /api/overview、POST /api/config/preview-plan 草稿无副作用推演与调试台 planner_action。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "t5", self._repo_root)
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        await app.start()
+        try:
+            assert app.webui is not None
+            async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
+                ov = (await client.get("/api/overview")).json()
+                self.assertIn("rhythm_plan", ov)
+                self.assertIn("variants", ov["rhythm_plan"])
+
+                # 草稿预览：传入极小月预算与超高波次 -> 返回截断警告，但不污染实际运行配置
+                r_prev = await client.post(
+                    "/api/config/preview-plan",
+                    json={
+                        "energy": {
+                            "monthly_effective_budget": 1_000_000,
+                            "rhythm_style": "custom",
+                            "target_active_bouts_per_day": 9,
+                            "target_active_bout_minutes": 40,
+                        }
+                    },
+                )
+                self.assertEqual(r_prev.status_code, 200)
+                p_body = r_prev.json()
+                self.assertTrue(p_body["ok"])
+                self.assertGreaterEqual(len(p_body["weekday_full"]["warnings"]), 1)
+                self.assertEqual(app.cfg.energy.monthly_effective_budget, 15_000_000)
+
+                # 调试台一键开启波次 -> 结束波次 -> 重置变体校准
+                r_start = await client.post(
+                    "/api/console/action",
+                    json={"action": "planner_action", "sub_action": "start_bout"},
+                )
+                self.assertEqual(r_start.status_code, 200)
+                self.assertEqual(r_start.json()["rhythm_state"], "active")
+                self.assertTrue(r_start.json()["plan"]["current_bout"]["active"])
+
+                r_end = await client.post(
+                    "/api/console/action",
+                    json={"action": "planner_action", "sub_action": "end_bout"},
+                )
+                self.assertEqual(r_end.status_code, 200)
+                self.assertEqual(r_end.json()["rhythm_state"], "resting")
+                self.assertFalse(r_end.json()["plan"]["current_bout"]["active"])
+
+                r_rst = await client.post(
+                    "/api/console/action",
+                    json={"action": "planner_action", "sub_action": "reset_variants"},
+                )
+                self.assertEqual(r_rst.status_code, 200)
+                self.assertTrue(r_rst.json()["ok"])
+        finally:
+            await app.stop()
+
+    async def test_6_model_specialized_token_weights_and_io_profile(self) -> None:
+        """验证以主模型输入=1 为基准的定价比例权重自动特化、跨角色相对折算、模型族回退及在线每步输出量校准。"""
+        from katbot.config import EmbeddingRouteConfig, LLMRouteConfig, ModelPricingConfig
+
+        cfg = _make_planner_cfg(self._tmp_dir / "t6", self._repo_root)
+        cfg.llm.provider = "openai"
+        cfg.llm.main = LLMRouteConfig(model="qwen3.8-flash")
+        cfg.llm.skim = LLMRouteConfig(model="deepseek-v4.1-flash")
+        cfg.llm.embedding = EmbeddingRouteConfig(enabled=True, model="BAAI/bge-m3")
+        cfg.llm.pricing["qwen3.8-flash"] = ModelPricingConfig(
+            currency="USD", input_per_1m=0.15, cached_input_per_1m=0.016, output_per_1m=0.47
+        )
+        cfg.llm.pricing["deepseek-v4.1-flash"] = ModelPricingConfig(
+            currency="USD", input_per_1m=0.30, cached_input_per_1m=0.006, output_per_1m=1.20
+        )
+        cfg.llm.pricing["BAAI/bge-m3"] = ModelPricingConfig(
+            currency="USD", input_per_1m=0.0, cached_input_per_1m=0.0, output_per_1m=0.0
+        )
+
+        # 1. 主模型按真实价格比归一化：输入=1.0, 缓存=0.016/0.15=0.106667, 输出=0.47/0.15=3.133333
+        w_in, w_cache, w_out, src = cfg.llm.resolve_token_weights(cfg.energy, role="main")
+        self.assertAlmostEqual(w_in, 1.0, places=5)
+        self.assertAlmostEqual(w_cache, 0.016 / 0.15, places=5)
+        self.assertAlmostEqual(w_out, 0.47 / 0.15, places=5)
+        self.assertIn("pricing:qwen3.8-flash", src)
+
+        # 子模型相对主模型输入单价折算：输入=0.30/0.15=2.0, 缓存=0.006/0.15=0.04, 输出=1.20/0.15=8.0
+        sk_in, sk_cache, sk_out, _ = cfg.llm.resolve_token_weights(cfg.energy, role="skim")
+        self.assertAlmostEqual(sk_in, 2.0, places=5)
+        self.assertAlmostEqual(sk_cache, 0.04, places=5)
+        self.assertAlmostEqual(sk_out, 8.0, places=5)
+
+        # 免费 Embedding 权重为 0，不虚扣主对话预算
+        em_in, em_cache, em_out, _ = cfg.llm.resolve_token_weights(cfg.energy, role="embedding")
+        self.assertEqual((em_in, em_cache, em_out), (0.0, 0.0, 0.0))
+
+        # 金额折算实现 1:1 零误差（est_cost == max_cost == $1.50 / 10M eff）
+        cost_10m = cfg.llm.estimate_effective_tokens_cost(10_000_000, cfg.energy, role="main")
+        self.assertIsNotNone(cost_10m)
+        self.assertAlmostEqual(cost_10m["est_cost"], 1.50, places=4)
+        self.assertAlmostEqual(cost_10m["max_cost"], 1.50, places=4)
+
+        # 2. 未填 [pricing] 时自动按模型族特征特化（如 claude -> 1 : 0.1 : 5.0）；关闭开关则回退手动配置
+        cfg.llm.pricing.clear()
+        cfg.llm.main.model = "claude-haiku-5-5"
+        f_in, f_cache, f_out, f_src = cfg.llm.resolve_token_weights(cfg.energy, role="main")
+        self.assertEqual((f_in, f_cache, f_out), (1.0, 0.1, 5.0))
+        self.assertEqual(f_src, "family:claude")
+
+        cfg.energy.auto_weights_from_pricing = False
+        m_in, m_cache, m_out, m_src = cfg.llm.resolve_token_weights(cfg.energy, role="main")
+        self.assertEqual((m_in, m_cache, m_out, m_src), (1.0, 0.2, 3.0, "manual"))
+        cfg.energy.auto_weights_from_pricing = True
+
+        # 3. VariantCostEstimator 随模型权重 + 在线实测 completion_tokens/step 同步演化，换模型自动清空旧模型输出偏移
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            est = app.state.psyche.energy_engine.planner.costs
+            est.observe_session(
+                wake_reason=WakeReason.ACTIVE_CYCLE.value,
+                was_active=True,
+                sent_count=3,
+                steps=2,
+                effective_tokens=22_000.0,
+                prompt_tokens=6_000,
+                cached_tokens=4_500,
+                completion_tokens=1_600,  # 800 out/step
+            )
+            _, v_claude, _ = est.snapshot_entries()
+            self.assertAlmostEqual(v_claude["active_turn"].avg_out_per_step, 800.0, places=1)
+
+            cfg.llm.main.model = "qwen3.8-flash"
+            est.bind_runtime(full_cfg=cfg)
+            _, v_qwen, _ = est.snapshot_entries()
+            self.assertEqual(v_qwen["active_turn"].avg_out_per_step, 0.0)
+            self.assertLess(
+                v_qwen["active_turn"].structural_prior_tokens,
+                v_claude["active_turn"].structural_prior_tokens,
+            )
+        finally:
+            await app.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

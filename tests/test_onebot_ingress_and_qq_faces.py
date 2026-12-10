@@ -252,3 +252,72 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await fetch(message_type="group", group_id=900, message_id=121))
         socket.disconnect()
         await asyncio.wait_for(connection, 2)
+
+    async def test_outbound_qq_yellow_faces_segments_and_240_face_react_resolution(self) -> None:
+        """验证出站文本中的 [表情:名称] / [表情-别名] / [表情#ID] 自动拆分为 OneBot face 段，且贴表情支持全量 240+ 小黄脸。"""
+        from katbot.tools.builtin_chat import _resolve_quick_emoji_id
+        from katbot.transport.qq_faces import parse_text_with_qq_faces, resolve_qq_face_id
+
+        # 1. 名称与口语同义词双向解析（未知商城表情包保持 None 不误转）
+        self.assertEqual(resolve_qq_face_id("笑哭"), 182)
+        self.assertEqual(resolve_qq_face_id("破涕为笑"), 182)
+        self.assertEqual(resolve_qq_face_id("doge"), 179)
+        self.assertEqual(resolve_qq_face_id("狗头"), 179)
+        self.assertEqual(resolve_qq_face_id("捂脸"), 264)
+        self.assertEqual(resolve_qq_face_id("斜眼笑"), 178)
+        self.assertIsNone(resolve_qq_face_id("龙图不存在"))
+
+        segs = parse_text_with_qq_faces("笑死[表情:笑哭]真的离谱[表情-狗头][表情:未知大表情][表情#277]")
+        self.assertEqual(
+            segs,
+            [
+                {"type": "text", "data": {"text": "笑死"}},
+                {"type": "face", "data": {"id": "182"}},
+                {"type": "text", "data": {"text": "真的离谱"}},
+                {"type": "face", "data": {"id": "179"}},
+                {"type": "text", "data": {"text": "[表情:未知大表情]"}},
+                {"type": "face", "data": {"id": "277"}},
+            ],
+        )
+
+        # 2. OneBot WS 真实发送报文（带 reply_to + 混合文字与 face 段）
+        transport = OneBotReverseWSTransport(self.cfg.transport, self.cfg.bot)
+        socket = _Socket()
+        self.addAsyncCleanup(transport.stop)
+        connection = asyncio.create_task(transport._handle_connection(socket))
+        await socket.next_action("get_group_list")
+
+        send_task = asyncio.create_task(
+            transport.send_message(
+                "group:900",
+                "绝了[表情:笑哭]早点睡[表情:月亮]",
+                reply_platform_msg_id="8801",
+            )
+        )
+        sent_action = await socket.next_action("send_group_msg")
+        self.assertEqual(
+            sent_action["params"]["message"],
+            [
+                {"type": "reply", "data": {"id": "8801"}},
+                {"type": "text", "data": {"text": "绝了"}},
+                {"type": "face", "data": {"id": "182"}},
+                {"type": "text", "data": {"text": "早点睡"}},
+                {"type": "face", "data": {"id": "75"}},
+            ],
+        )
+        socket.echo(sent_action, data={"message_id": 9901})
+        self.assertEqual(await asyncio.wait_for(send_task, 2), "9901")
+
+        # 3. 贴表情全量小黄脸解析（含已有快捷映射、全量 240+ 小黄脸、误拼 ":target" 后缀容错与 Unicode Emoji）
+        self.assertEqual(_resolve_quick_emoji_id("笑哭"), "128514")
+        self.assertEqual(_resolve_quick_emoji_id("斜眼笑"), "178")
+        self.assertEqual(_resolve_quick_emoji_id("加油"), "315")
+        self.assertEqual(_resolve_quick_emoji_id("加油:Regas"), "315")
+        self.assertEqual(_resolve_quick_emoji_id("[表情:捂脸]"), "264")
+        self.assertEqual(_resolve_quick_emoji_id("玫瑰"), "63")
+        self.assertEqual(_resolve_quick_emoji_id("赞"), "128077")
+        self.assertEqual(_resolve_quick_emoji_id("👍"), "128077")
+        self.assertEqual(_resolve_quick_emoji_id("🔥"), "128293")
+
+        socket.disconnect()
+        await asyncio.wait_for(connection, 2)

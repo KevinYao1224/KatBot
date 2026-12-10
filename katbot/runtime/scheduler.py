@@ -311,7 +311,8 @@ class CognitiveScheduler:
             if self._state.psyche.rhythm.state.value == "active":
                 exited = self._state.psyche.rhythm.on_active_heartbeat_check(has_unread=False, now=now)
                 if exited:
-                    logger.info("活跃期连续心跳无新消息（冷场），自然下线切回 RESTING 蓄电")
+                    self._state.on_active_cold_exit(now)
+                    logger.info("活跃期连续心跳无新消息（冷场），自然下线切回 RESTING 并重排今日剩余额度")
                 return None
             if self._state.psyche.rhythm.state.value == "resting":
                 e_snap = self._state.psyche.energy_engine.evaluate(now)

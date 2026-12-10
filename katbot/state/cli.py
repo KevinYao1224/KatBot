@@ -34,7 +34,7 @@ _STATE_BUNDLE_VERSION = 3
 _STATE_LIST_SECTIONS = ("memories", "plans", "user_profiles", "roi_stats", "token_feeds", "chat_interactions")
 _PSYCHE_KEYS = (
     "mood", "social_battery", "energy_calibration", "energy_reservoirs", "energy_adaptive",
-    "energy_recharging", "chatter_brake", "proactive_state",
+    "energy_recharging", "chatter_brake", "proactive_state", "cost_variants", "rhythm_planner",
 )
 _USAGE_FIELDS = (
     "ts", "day_key", "role", "model", "prompt_tokens", "cached_tokens",
@@ -549,6 +549,8 @@ def _validate_psyche(cfg: KatBotConfig, conn: KatBotDB, now: float) -> PsycheSta
         psyche.mood.evaluate(now)
         psyche.energy_engine._load_battery(now)
         psyche.energy_engine.calibrator.snapshot(now)
+        if psyche.energy_engine.planner is not None:
+            psyche.energy_engine.planner.evaluate(now)
         ProactiveTopicManager(conn, cfg.energy, cfg.rhythm)._load()
     except (TypeError, ValueError, AttributeError, OverflowError) as exc:
         raise ValueError(f"身心状态无法初始化: {exc}") from exc

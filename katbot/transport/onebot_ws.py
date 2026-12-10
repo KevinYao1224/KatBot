@@ -23,6 +23,7 @@ from .base import BaseTransport
 from .qq_faces import (
     format_image_segment,
     format_mface_segment,
+    parse_text_with_qq_faces,
     resolve_emoji_like,
     resolve_qq_face,
 )
@@ -637,7 +638,7 @@ class OneBotReverseWSTransport(BaseTransport):
         segments: list[dict[str, Any]] = []
         if reply_platform_msg_id:
             segments.append({"type": "reply", "data": {"id": reply_platform_msg_id}})
-        segments.append({"type": "text", "data": {"text": text}})
+        segments.extend(parse_text_with_qq_faces(text))
 
         if chat_type == "group":
             res = await self._call_api(

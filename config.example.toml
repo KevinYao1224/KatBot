@@ -121,10 +121,11 @@ rest_max_unread_age_sec = 900.0
 # 深夜睡眠期极低频巡检（秒）
 sleep_tick_min_sec = 1200.0
 sleep_tick_max_sec = 3000.0
-# 活跃期连续超过 120 秒无互动即滑回休息期
-active_idle_decay_sec = 120.0
-# 单轮活跃期累计最长 420 秒（7 分钟），到点自动冷却回休息期（防止连环话痨）
-active_max_duration_sec = 420.0
+# 活跃波次内连续超过 420 秒（7 分钟）无互动才判定冷场退回休息期
+active_idle_decay_sec = 420.0
+active_idle_heartbeats_exit = 10
+# 单次活跃波次兜底时长上限（规划器启用时按波次信封动态控制）
+active_max_duration_sec = 1800.0
 # 非管理员 @Bot 的强唤醒冷却时间（秒，冷却期内普通 @ 降级进未读池，防恶意连环 @）
 at_wake_cooldown_sec = 45.0
 # 深夜睡眠时段忽略普通群友 @ 强唤醒（仅管理员可半夜叫醒）
@@ -136,36 +137,33 @@ sleep_end_hour = 8
 rest_maintenance_interval_sec = 600.0
 
 [energy]
-# v1.10.0 拟人社交电量 + 在线成本自校准 + 5h/月弹性配额 + 心情条与 ROI 配置
-# 只关闭拟人电量与 5h 调节；不关闭月预算。
+# v1.16.0 第一性原理分类单耗 + 星期/时段加权日预算 + 会话后滚动节律规划配置
+# 关闭后仅停用动态节律规划，自然月硬限额始终生效。
 enabled = true
-# 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
+planner_enabled = true
+# 以主模型未命中输入 Token = 1.0 为基准单位，自动按 models.toml 定价表或主流模型族官方价格比动态特化缓存/输出权重
+auto_weights_from_pricing = true
+# 未配置定价且非已知模型族（或关闭 auto_weights_from_pricing）时的兜底等效 Token 权重
 prompt_weight = 1.0
 cached_weight = 0.2
 completion_weight = 3.0
-# 本地自然月等效 Token 上限（配置值 + 本月投喂）；不是供应商金额上限。
-# 已入账用量触顶后不再发起模型调用，已发出的请求无法撤销。
+# 本地自然月等效 Token 硬上限（配置值 + 本月投喂）；触顶后暂停发起所有计费模型请求。
 monthly_effective_budget = 12000000
-window_5h_budget = 0
-window_5h_ratio = 0.55
-window_5h_enter_pct = 10.0
-window_5h_exit_pct = 40.0
-# 拟人社交电量与 PFM 占空比参数（Layer 2：在线自校准自动匹配换模型/改架构后的真实单耗）
-comfort_waves_per_day = 4.5
-idle_budget_share = 0.22
-drain_per_message = 5.0
-drain_per_active_min = 2.5
-drain_per_10k_tokens = 0.8
-# 四级社交电量阈值：>=0.70 充沛 / 0.35-0.70 平稳 / 0.15-0.35 疲惫 / <0.15 告急休整
-abundant_threshold = 0.70
-normal_threshold = 0.35
-tired_threshold = 0.15
-# 社交电量滞回小憩充能锁（<=15% 进小憩 -> >=70% 满血出关）
-recharge_enter_pct = 15.0
-recharge_exit_pct = 70.0
-# 极简 15 分钟防刷屏刹车（与社交电量正交，仅限短时发言密度）
-chatter_soft_msgs_15m = 6
-chatter_hard_msgs_15m = 10
+
+# 星期与日内时段权重：周末日额度倍率默认 1.5x；冷清日未用完额度自动滚入本月后续天数池子
+weekend_budget_mult = 1.5
+# 节律风格预设："balanced_waves"(默认均衡波次) | "long_deep"(长驻深聊) | "frequent_short"(高频短冒头) | "custom"(自定义)
+rhythm_style = "balanced_waves"
+target_active_bouts_per_day = 3
+target_active_bout_minutes = 20.0
+evening_activity_weight = 1.6
+morning_activity_weight = 0.65
+max_active_duty_ratio = 0.40
+# 休息期普通心跳轻巡检上限（鼓励潜水或随口接 1 句；撞见想深聊的热闹话题可直接提前兑换一次 ACTIVE 波次）
+rest_patrol_per_chat_messages = 1
+rest_patrol_total_messages = 2
+rest_patrol_max_steps = 4
+
 # 心情条基线、回归半衰期与长期死区负反馈（均值落在 [30, 70] 内零梯度不干涉，超出才动态调节增减增益）
 mood_baseline = 50.0
 mood_half_life_hours = 4.0
@@ -173,7 +171,7 @@ mood_deadband_low = 30.0
 mood_deadband_high = 70.0
 mood_ema_hours = 48.0
 mood_adapt_rate = 0.08
-# 主动挑起话题（0-Token 非齐次泊松触发，与精力/心情/群点入及@频次/ROI 正相关，软目标约每天 1.5 次）
+# 主动挑起话题（0-Token 非齐次泊松触发，软目标约每天 1.5 次）
 proactive_enabled = true
 proactive_target_per_day = 1.5
 proactive_min_cooldown_hours = 3.0
@@ -188,8 +186,6 @@ roi_exploration_weight = 0.12
 # 开发者每投喂 1 万等效 Token 增加的心情值及单次上限
 feed_mood_per_10k = 1.5
 feed_mood_max_bonus = 12.0
-# 精力处于平稳段时后台记忆巩固的蓄水最小消息数
-consolidation_batch_min_msgs = 16
 
 # [calibration]
 # 在线单耗自校准先验（零隐私；由配置包导出时自动生成，供同模型新实例免磨合冷启动）

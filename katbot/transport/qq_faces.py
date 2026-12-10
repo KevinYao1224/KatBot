@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # QQ / NTQQ 常见系统小黄脸 ID -> 简短自然中文名
@@ -355,3 +356,122 @@ def format_image_segment(data: dict[str, Any]) -> str:
     if summary and summary != "图片":
         return f"[图片:{summary}]"
     return "[图片]"
+
+
+# ----------------------------------------------------------------------
+# 反向映射与出站小黄脸分段解析（0 Token 成本双向打通接收与发送/贴表情）
+# ----------------------------------------------------------------------
+
+def _build_face_name_to_id() -> dict[str, int]:
+    mapping: dict[str, int] = {}
+    # 较小 ID 常见经典表情优先，同名时保留较常用项
+    for fid, name in QQ_FACE_NAMES.items():
+        key = name.strip().lower()
+        if key and key not in mapping:
+            mapping[key] = fid
+    # 补充口语高频同义词
+    synonyms: dict[str, int] = {
+        "狗头": 179,
+        "旺柴": 277,
+        "柴犬": 277,
+        "破涕为笑": 182,
+        "苦笑": 182,
+        "问号": 268,
+        "疑惑": 32,
+        "思考": 314,
+        "强": 76,
+        "大拇指": 76,
+        "心": 66,
+        "红心": 66,
+        "呲牙笑": 13,
+        "龇牙": 13,
+        "哭笑": 182,
+        "流泪哭": 5,
+        "尴尬笑": 10,
+        "打call": 311,
+        "酸q": 342,
+        "no": 123,
+        "ok": 124,
+        "emm": 270,
+        "emmm": 270,
+    }
+    for alias, fid in synonyms.items():
+        mapping[alias.lower()] = fid
+    return mapping
+
+
+QQ_FACE_NAME_TO_ID: dict[str, int] = _build_face_name_to_id()
+
+_OUTBOUND_FACE_TAG_RE = re.compile(
+    r"\[(?:表情\s*[:：\-]\s*(?P<name>[^\[\]\n]{1,16})|表情#(?P<num>\d{1,4})|CQ:face,id=(?P<cq>\d{1,4}))\]",
+    re.IGNORECASE,
+)
+
+
+def resolve_qq_face_id(name_or_id: str) -> int | None:
+    """将小黄脸中文名、同义词、`[表情:xxx]` 或 `#182` 解析为整数 face_id；未知返回 None。"""
+    s = (name_or_id or "").strip()
+    if not s:
+        return None
+    if s.startswith("[") and s.endswith("]") and len(s) >= 2:
+        s = s[1:-1].strip()
+    for prefix in ("表情:", "表情：", "表情-", "表情#", "/"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):].strip()
+            break
+    if s.startswith("#"):
+        s = s[1:].strip()
+    if s.isascii() and s.isdecimal():
+        val = int(s)
+        if val in QQ_FACE_NAMES:
+            return val
+        return None
+    return QQ_FACE_NAME_TO_ID.get(s.lower())
+
+
+def parse_text_with_qq_faces(text: str) -> list[dict[str, Any]]:
+    """将出站文本中的 `[表情:笑哭]` / `[表情-doge]` / `[表情#182]` / `[CQ:face,id=182]` 拆分为 OneBot v11 消息段。
+
+    无法识别的括号文本原样保留在 text 段中，绝不吞字。
+    """
+    if not text:
+        return [{"type": "text", "data": {"text": ""}}]
+    if "[" not in text:
+        return [{"type": "text", "data": {"text": text}}]
+
+    segments: list[dict[str, Any]] = []
+    text_buf: list[str] = []
+    pos = 0
+
+    def _flush_text() -> None:
+        if text_buf:
+            combined = "".join(text_buf)
+            text_buf.clear()
+            if combined:
+                segments.append({"type": "text", "data": {"text": combined}})
+
+    for m in _OUTBOUND_FACE_TAG_RE.finditer(text):
+        start, end = m.span()
+        if start > pos:
+            text_buf.append(text[pos:start])
+        fid: int | None = None
+        num_s = m.group("num") or m.group("cq")
+        if num_s:
+            cand = int(num_s)
+            if 0 <= cand <= 600:
+                fid = cand
+        else:
+            fid = resolve_qq_face_id(m.group("name") or "")
+
+        if fid is not None:
+            _flush_text()
+            segments.append({"type": "face", "data": {"id": str(fid)}})
+        else:
+            text_buf.append(m.group(0))
+        pos = end
+
+    if pos < len(text):
+        text_buf.append(text[pos:])
+    _flush_text()
+
+    return segments or [{"type": "text", "data": {"text": text}}]

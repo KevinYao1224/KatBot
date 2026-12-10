@@ -144,6 +144,9 @@ class AgentSessionRunner:
         focus_chat_id: str | None = None
         next_wake_hint = "rest"
         turn_eff_tokens = 0.0
+        turn_prompt_tokens = 0
+        turn_cached_tokens = 0
+        turn_completion_tokens = 0
         cancelled = False
         any_llm_succeeded = False
         preview_committed = False
@@ -243,10 +246,17 @@ class AgentSessionRunner:
                             if vp.chat_type == "group":
                                 self._state.record_chat_visit(vp.chat_id)
                 if resp.usage:
+                    p_tok = int(resp.usage.get("prompt_tokens") or 0)
+                    c_tok = int(resp.usage.get("cached_tokens") or 0)
+                    o_tok = int(resp.usage.get("completion_tokens") or 0)
+                    turn_prompt_tokens += p_tok
+                    turn_cached_tokens += c_tok
+                    turn_completion_tokens += o_tok
                     turn_eff_tokens += self._state.psyche.energy_engine.compute_effective_tokens(
-                        prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
-                        cached_tokens=int(resp.usage.get("cached_tokens") or 0),
-                        completion_tokens=int(resp.usage.get("completion_tokens") or 0),
+                        prompt_tokens=p_tok,
+                        cached_tokens=c_tok,
+                        completion_tokens=o_tok,
+                        role="main",
                     )
 
                 if resp.reasoning_content:
@@ -498,6 +508,9 @@ class AgentSessionRunner:
                 outbox_scheduled_count=ctx.outbox_scheduled_count,
                 reported_messages_sent=ctx.messages_sent_count,
                 was_active=bool(ctx.session_active_mode),
+                prompt_tokens=turn_prompt_tokens,
+                cached_tokens=turn_cached_tokens,
+                completion_tokens=turn_completion_tokens,
             )
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint
