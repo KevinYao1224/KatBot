@@ -36,6 +36,7 @@ from .transport.outbox import PacedOutbox
 from .webui.server import WebUIServer, WebUITraceBuffer
 
 logger = logging.getLogger(__name__)
+_CAPABILITY_MESSAGE_LIMIT = 64
 
 
 class KatBotApp:
@@ -69,6 +70,7 @@ class KatBotApp:
         self.skills = SkillManager(cfg.skills_dir)
         self.broker = ToolBroker()
         self.capabilities: list[Capability] = []
+        self._cap_message_tasks: set[asyncio.Task[None]] = set()
 
         # 独立统一状态模块：收口短期截断、上次唤醒、计划栈、长期记忆、人物档案与身心/社交电量
         self.state = BotState(
@@ -234,12 +236,20 @@ class KatBotApp:
             msg.content = f"[给你的消息「{snippet}」贴了表情 {emoji_like.get('emojis', '')}]"
             msg.reply_to_seq = target_msg.seq
 
+        if msg.chat_type == "group" and not chat_name:
+            chat_name = self._known_group_name(msg.chat_id)
         saved = self.db.append_message(msg, chat_name=chat_name)
         self.bus.notify_chat_message(saved)
 
         for cap in self.capabilities:
-            asyncio.create_task(self._safe_cap_on_message(cap, saved))
-
+            if type(cap).on_message is Capability.on_message:
+                continue
+            if len(self._cap_message_tasks) >= _CAPABILITY_MESSAGE_LIMIT:
+                logger.warning("Capability 消息钩子积压，跳过本条的剩余钩子: seq=%s", saved.seq)
+                break
+            task = asyncio.create_task(self._safe_cap_on_message(cap, saved))
+            self._cap_message_tasks.add(task)
+            task.add_done_callback(self._cap_message_tasks.discard)
         is_admin = self.cfg.bot.is_admin(saved.sender_id)
         is_special = saved.sender_id in self.cfg.bot.special_private_ids
         is_direct_call = (saved.chat_type == "private") or saved.is_at_bot
@@ -407,11 +417,16 @@ class KatBotApp:
             res["marked_left"],
         )
 
+    def _known_group_name(self, chat_id: str) -> str:
+        chat = self.db.get_chat(chat_id)
+        return chat.name if chat else f"群{chat_id.removeprefix('group:')}"
+
     async def _handle_group_event(
         self, event_type: str, chat_id: str, chat_name: str, detail: str
     ) -> None:
         """处理机器人自身的进群与退群/被踢通知。"""
         if event_type == "joined":
+            chat_name = chat_name or self._known_group_name(chat_id)
             self.db.upsert_chat(chat_id, "group", chat_name, status="active")
             notice_msg = Message(
                 chat_id=chat_id,
@@ -440,6 +455,8 @@ class KatBotApp:
             logger.info("感知到已离开/被移出群: %s (%s, %s)", label, chat_id, detail)
             if self.scheduler.is_session_active:
                 self.bus.push_notice(f"你已退出或被移出群【{label}】({chat_id})", interrupt_listen=False)
+        elif event_type == "renamed":
+            self.db.update_chat_name(chat_id, chat_name)
 
     async def _safe_cap_on_message(self, cap: Capability, msg: Message) -> None:
         try:
@@ -472,11 +489,15 @@ class KatBotApp:
         await self.scheduler.start()
 
     async def stop(self) -> None:
+        # 先停止收包并落盘已接纳的入站事件，再关停其下游。
+        await self.transport.stop()
+        for task in self._cap_message_tasks:
+            task.cancel()
+        await asyncio.gather(*self._cap_message_tasks, return_exceptions=True)
         await self.scheduler.stop()
         await self.outbox.stop()
         if self.webui is not None:
             await self.webui.stop()
-        await self.transport.stop()
         await self.bus.wait_background_tasks(timeout=5.0)
         await self.llm.close()
         self.db.close()

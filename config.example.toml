@@ -129,12 +129,14 @@ rest_maintenance_interval_sec = 600.0
 
 [energy]
 # v1.10.0 拟人社交电量 + 在线成本自校准 + 5h/月弹性配额 + 心情条与 ROI 配置
+# 只关闭拟人电量与 5h 调节；不关闭月预算。
 enabled = true
 # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
 prompt_weight = 1.0
 cached_weight = 0.2
 completion_weight = 3.0
-# 核心财务配额（Layer 1）：月度硬性总额度 + 5h 弹性保险丝窗口（0 表示自动推导为 剩余日均可用 × window_5h_ratio）
+# 本地自然月等效 Token 上限（配置值 + 本月投喂）；不是供应商金额上限。
+# 已入账用量触顶后不再发起模型调用，已发出的请求无法撤销。
 monthly_effective_budget = 12000000
 window_5h_budget = 0
 window_5h_ratio = 0.55

@@ -17,6 +17,13 @@
      异常截断与模型/提示词/思考模式环境指纹；
    - 自动前馈推算白天回血速率与 `RESTING` 巡检倍率，换模型、改架构、缓存命中波动都能零静差收敛；
    - 收敛先验可随配置包 `[calibration]` 脱敏导出并在同指纹新实例上免磨合冷启动。
+
+付费请求在发出前按本地自然月已入账的等效 Token 裁定，不受拟人开关或管理员身份影响。
+上限为配置月额度（至少 10,000）加本月投喂；调试月偏置只能收紧，不能追加额度。
+按供应商返回的用量及收账时的本地月份计入，不是金额上限。已提交给 HTTP 客户端的请求
+（含连接池排队）无法在此撤回；未返回用量也无法预扣，供应商账单可能超出本地账本。
+本地账本触顶后不再向 HTTP 客户端提交新请求。
+未命中输入、缓存输入和输出分别按配置权重入账；推理 Token 已含在输出，不重复累加。
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..config import CalibrationConfig, EnergyConfig, RhythmConfig, SessionConfig
+from ..llm.base import BaseLLMClient, LLMBudgetExhausted
 from ..store.db import KatBotDB
 
 if TYPE_CHECKING:
@@ -736,7 +744,7 @@ class TokenEnergyEngine:
         raw_upd = float(raw.get("updated_at", ts))
         if raw_upd <= 0.0 or raw_upd > ts + 3600.0:
             raw_upd = ts
-        m_off = float(raw.get("month_offset", 0.0)) if stored_m == m_key else 0.0
+        m_off = min(0.0, float(raw.get("month_offset", 0.0))) if stored_m == m_key else 0.0
         w_off = float(raw.get("window_5h_offset", 0.0)) if stored_m == m_key else 0.0
         return _SocialBatteryState(
             battery=max(0.0, min(100.0, float(raw.get("battery", 100.0)))),
@@ -799,6 +807,57 @@ class TokenEnergyEngine:
             + comp * self._cfg.completion_weight
         )
 
+    def _monthly_ledger(
+        self,
+        month_key: str,
+        month_start: float,
+        month_end: float,
+        base_budget: int,
+        month_offset: float,
+    ) -> tuple[float, int, float]:
+        used = self._db.sum_effective_tokens_since(month_start, until_ts=month_end)
+        fed = self._db.sum_month_token_feeds(month_key)
+        remaining = max(0.0, base_budget + max(0, fed) - used + month_offset)
+        return used, fed, remaining
+
+    def is_month_budget_exhausted(self, now: float | None = None) -> bool:
+        """仅检查账本，不推进社交电量、节律或 5h 冷却。"""
+        ts = now if now is not None else time.time()
+        key, start, end, _days = local_month_bounds(ts)
+        base = max(10_000, int(self._cfg.monthly_effective_budget))
+        _, _, remaining = self._monthly_ledger(key, start, end, base, self._load_battery(ts).month_offset)
+        return remaining <= 0.0
+
+    def _require_month_budget(self) -> None:
+        if self.is_month_budget_exhausted():
+            raise LLMBudgetExhausted("本月等效 Token 预算已耗尽")
+
+    def bind_client(self, client: BaseLLMClient) -> None:
+        """接入真实请求的发出前检查与返回后记账。"""
+        client.set_request_guard(self._require_month_budget)
+        client.set_on_usage(self._record_provider_usage)
+
+    def _record_provider_usage(
+        self,
+        role: str,
+        model: str,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        reasoning_tokens: int,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        self.record_usage(
+            role=role,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            meta=meta,
+        )
+
     def _compute_layer1_budget(
         self,
         ts: float,
@@ -814,25 +873,21 @@ class TokenEnergyEngine:
         day_key = local_day_key(ts)
         rem_days = max(1.0, (m_end - ts) / 86400.0)
 
-        used_month = self._db.sum_effective_tokens_since(m_start)
+        used_month, fed_month, rem_month = self._monthly_ledger(m_key, m_start, m_end, b_m, month_offset)
         used_5h = self._db.sum_effective_tokens_since(ts - 5.0 * 3600.0)
         used_60m = self._db.sum_effective_tokens_since(ts - 3600.0)
         used_today = float(self._db.get_day_token_summary(day_key)["effective_tokens"])
 
-        fed_month = self._db.sum_month_token_feeds(m_key)
         fed_today = self._db.sum_day_token_feeds(day_key)
         fed_5h = self._db.sum_token_feeds_since(ts - 5.0 * 3600.0)
 
         monthly_eff = b_m + max(0, fed_month)
-        rem_month = max(0.0, float(monthly_eff) - used_month + month_offset)
 
         actual_planned_daily = float(b_m) / max(1.0, float(days_in_month))
         daily_target = rem_month / rem_days
         month_health = daily_target / max(1.0, actual_planned_daily)
 
-        # 月度真见底才硬熔断（<0.5% 且 <5k），绝不在月末匀速消费时误杀
-        month_exhaust_floor = min(5_000.0, float(b_m) * 0.005)
-        month_exhausted = rem_month <= month_exhaust_floor
+        month_exhausted = rem_month <= 0.0
 
         # 5h 弹性保险丝窗口：手动设置时随月度健康度弹性缩放，设为 0 时直接由 B_day* 自动推导
         raw_5h = int(getattr(self._cfg, "window_5h_budget", 0) or 0)
@@ -1216,9 +1271,9 @@ class TokenEnergyEngine:
             st.battery = 100.0
             st.recharging = False
             st.window_cooldown = False
-            # 将 5h 窗口与月度余量补回 100%（不篡改历史账单，仅通过偏置量对齐）
+            # 回满社交电量和 5h 窗口，解除月度调试收紧，但不退还月度已消耗的额度。
             st.window_5h_offset = float(b1["used_5h"])
-            st.month_offset = float(b1["used_month"])
+            st.month_offset = 0.0
         else:
             if battery_pct is not None:
                 v = float(battery_pct)
@@ -1235,7 +1290,7 @@ class TokenEnergyEngine:
                     target_rem = max(0.0, b1["rem_month"] + v)
                 else:
                     target_rem = max(0.0, v)
-                st.month_offset = target_rem - (cap_m - b1["used_month"])
+                st.month_offset = min(0.0, target_rem - (cap_m - b1["used_month"]))
             if window_5h_val is not None:
                 v = float(window_5h_val)
                 cap_5h = float(b1["window_5h_budget"])
@@ -1342,11 +1397,11 @@ class TokenEnergyEngine:
                 monthly_base_budget=b1["monthly_base"],
                 fed_month=b1["fed_month"],
                 monthly_effective_budget=b1["monthly_eff"],
-                remaining_month=round(float(b1["monthly_eff"]), 1),
+                remaining_month=round(b1["rem_month"], 1),
                 month_remaining_days=round(b1["rem_days"], 2),
-                month_health=1.0,
+                month_health=1.0,  # 拟人节律停用时保持中性的自适应乘子。
                 daily_target_budget=round(b1["daily_target"], 1),
-                month_exhausted=False,
+                month_exhausted=b1["month_exhausted"],
                 calibration=cal,
                 hour_energy=1.0,
                 hour_energy_pct=100.0,
@@ -1354,8 +1409,8 @@ class TokenEnergyEngine:
                 day_energy_pct=100.0,
                 week_energy=1.0,
                 week_energy_pct=100.0,
-                month_energy=1.0,
-                month_energy_pct=100.0,
+                month_energy=round(b1["rem_month"] / b1["monthly_eff"], 4),
+                month_energy_pct=round(b1["rem_month"] * 100.0 / b1["monthly_eff"], 1),
                 used_60m=round(b1["used_60m"], 1),
                 hourly_budget=b1["window_5h_budget"],
                 remaining_hour=round(float(b1["window_5h_budget"]), 1),
@@ -1373,16 +1428,16 @@ class TokenEnergyEngine:
                 budget_warnings=list(b1["warnings"]),
                 msgs_15m=msgs_15m,
                 chatter_throttled=False,
-                state_label="100%（精力充沛）",
+                state_label="本月预算已耗尽（暂停所有计费模型）" if b1["month_exhausted"] else "100%（精力充沛）",
                 min_unread_to_wake=1,
                 tick_multiplier=1.0,
                 at_cooldown_multiplier=1.0,
                 at_energy_multiplier=1.0,
-                allow_active=True,
-                allow_skim_llm=True,
-                consolidation_mode="normal",
-                effective_max_messages=base_max_msgs,
-                effective_max_steps=base_max_steps,
+                allow_active=not b1["month_exhausted"],
+                allow_skim_llm=not b1["month_exhausted"],
+                consolidation_mode="paused" if b1["month_exhausted"] else "normal",
+                effective_max_messages=0 if b1["month_exhausted"] else base_max_msgs,
+                effective_max_steps=0 if b1["month_exhausted"] else base_max_steps,
             )
 
         evolved = self._evolve_battery(
@@ -1448,9 +1503,9 @@ class TokenEnergyEngine:
             allow_active = False
             allow_skim = False
             cons_mode = "paused"
-            eff_msgs = 2 if is_admin_wake else 0
-            eff_steps = 5 if is_admin_wake else 4
-            tier_desc = "本月预算已耗尽（仅响应开发者私聊或群内@）"
+            eff_msgs = 0
+            eff_steps = 0
+            tier_desc = "本月预算已耗尽（暂停所有计费模型）"
         elif win_cooldown:
             tier = "tired" if battery_norm >= self._cfg.tired_threshold else "critical"
             min_unread = 9999
@@ -1531,11 +1586,11 @@ class TokenEnergyEngine:
 
         # 15 分钟极简防刷屏刹车（与社交电量正交）
         chatter_throttled = False
-        if msgs_15m >= self._cfg.chatter_hard_msgs_15m:
+        if not month_exhausted and msgs_15m >= self._cfg.chatter_hard_msgs_15m:
             chatter_throttled = True
             cap = 3 if is_active else 1
             eff_msgs = min(eff_msgs, max(1 if is_admin_wake else 0, cap))
-        elif msgs_15m >= self._cfg.chatter_soft_msgs_15m:
+        elif not month_exhausted and msgs_15m >= self._cfg.chatter_soft_msgs_15m:
             chatter_throttled = True
             eff_msgs = max(1 if is_admin_wake else 0, eff_msgs - 1)
 

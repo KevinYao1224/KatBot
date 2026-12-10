@@ -104,7 +104,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("-n", "--limit", type=int, default=30, help="最多显示条数（默认 30）")
 
     # memory export
-    p_export = mem_sub.add_parser("export", parents=[cfg_parent], help="导出全量记忆与状态（v2 无损包，支持热导出）")
+    p_export = mem_sub.add_parser("export", parents=[cfg_parent], help="导出记忆与状态快照（v3 JSON 或 Markdown，不含原始消息）")
     p_export.add_argument("-o", "--output", required=True, help="导出文件路径（如 backup.json 或 backup.md）")
     p_export.add_argument(
         "-f",
@@ -121,20 +121,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_export.add_argument(
         "--no-usage",
         action="store_true",
-        help="导出时不包含近 30 天 Token 用量明细账本",
+        help="不导出 Token 用量账本（默认导出全部账目）",
     )
 
     # memory import
-    p_import = mem_sub.add_parser("import", parents=[cfg_parent], help="从 JSON 备份导入全量记忆与状态（兼容 v1/v2）")
+    p_import = mem_sub.add_parser("import", parents=[cfg_parent], help="导入 JSON 状态包（v1/v2 仅支持增量导入）")
     p_import.add_argument("input", help="JSON 备份文件路径")
-    p_import.add_argument("--replace", action="store_true", help="先清空现有状态再覆盖导入")
+    p_import.add_argument("--replace", action="store_true", help="按 v3 状态包声明的范围覆盖；保留本月已有用量")
     p_import.add_argument("--reembed", action="store_true", help="导入时调用当前配置的 Embedding API 重新计算向量")
     p_import.add_argument("--no-plans", action="store_true", help="不导入计划栈")
     p_import.add_argument("--no-handoff", action="store_true", help="不覆盖短期交接与上次唤醒")
     p_import.add_argument("--no-psyche", action="store_true", help="不导入心情与四池 ODE 精力状态")
     p_import.add_argument("--no-roi", action="store_true", help="不导入 ROI 统计")
     p_import.add_argument("--no-feeds", action="store_true", help="不导入投喂记录")
-    p_import.add_argument("--include-usage", action="store_true", help="同时导入历史 Token 用量账本")
+    usage = p_import.add_mutually_exclusive_group()
+    usage.add_argument("--include-usage", action="store_true", default=None, help="导入包内用量（覆盖时默认启用）")
+    usage.add_argument("--no-usage", dest="include_usage", action="store_false", help="不导入或替换用量")
 
     # memory profiles
     p_prof = mem_sub.add_parser("profiles", parents=[cfg_parent], help="查看群成员个人印象档案、好感与实时@响应概率")
@@ -150,29 +152,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_clear.add_argument("--yes", action="store_true", help="确认执行清空（不加仅预览统计）")
 
-    # state 子命令：与 memory 共享全量状态打包导入导出入口（语义更直观）
+    # state 与 memory 共享导入导出入口
     state_parser = subparsers.add_parser(
         "state",
         parents=[cfg_parent],
-        help="整机记忆与状态打包导出 / 导入（与 WebUI 完全同源，支持 v2 全量无损备份）",
+        help="导出 / 导入指定范围的记忆与状态（不含原始消息、会话游标与缓存）",
     )
     state_sub = state_parser.add_subparsers(dest="mem_action")
-    s_export = state_sub.add_parser("export", parents=[cfg_parent], help="一键打包导出全部记忆、档案、心情、四池、ROI 与计划")
+    s_export = state_sub.add_parser("export", parents=[cfg_parent], help="导出记忆、档案、心情、精力、ROI、计划和账本")
     s_export.add_argument("-o", "--output", required=True, help="导出文件路径（如 katbot_state.json 或 report.md）")
     s_export.add_argument("-f", "--format", default="", choices=["", "json", "md"], help="导出格式（默认按后缀）")
     s_export.add_argument("--include-inactive", action="store_true", help="包含归档/失效记忆与历史计划")
-    s_export.add_argument("--no-usage", action="store_true", help="不包含近 30 天 Token 用量账本")
+    s_export.add_argument("--no-usage", action="store_true", help="不导出 Token 用量账本（默认导出全部账目）")
 
-    s_import = state_sub.add_parser("import", parents=[cfg_parent], help="一键导入全量记忆与状态包（支持增量合并或覆盖还原）")
+    s_import = state_sub.add_parser("import", parents=[cfg_parent], help="增量导入状态包，或按 v3 包的范围覆盖还原")
     s_import.add_argument("input", help="JSON 状态备份文件路径")
-    s_import.add_argument("--replace", action="store_true", help="先清空现有状态再覆盖导入")
+    s_import.add_argument("--replace", action="store_true", help="按 v3 状态包声明的范围覆盖；保留本月已有用量")
     s_import.add_argument("--reembed", action="store_true", help="导入时重算向量")
     s_import.add_argument("--no-plans", action="store_true", help="不导入计划栈")
     s_import.add_argument("--no-handoff", action="store_true", help="不覆盖短期交接")
     s_import.add_argument("--no-psyche", action="store_true", help="不导入心情与四池 ODE 状态")
     s_import.add_argument("--no-roi", action="store_true", help="不导入 ROI 统计")
     s_import.add_argument("--no-feeds", action="store_true", help="不导入投喂记录")
-    s_import.add_argument("--include-usage", action="store_true", help="同时导入 Token 用量账本")
+    usage = s_import.add_mutually_exclusive_group()
+    usage.add_argument("--include-usage", action="store_true", default=None, help="导入包内用量（覆盖时默认启用）")
+    usage.add_argument("--no-usage", dest="include_usage", action="store_false", help="不导入或替换用量")
 
     # config 子命令：配置包管理（list / apply / export / import，与 WebUI 配置台同源，严格零密钥）
     cfg_cmd = subparsers.add_parser(

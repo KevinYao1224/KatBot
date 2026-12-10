@@ -13,10 +13,11 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+import unicodedata
 from typing import TYPE_CHECKING, Any
 
 from ..bus import AsyncEventBus
-from ..config import KatBotConfig
+from ..config import HorizonConfig, KatBotConfig
 from ..llm.base import BaseLLMClient
 from ..store.db import KatBotDB
 from ..store.models import Message
@@ -40,6 +41,8 @@ _SKIM_SUBAGENT_PROMPT = """你是一个刚快速划过一段 QQ 聊天记录的�
 """
 
 _FAR_HORIZON_REPLY = "太往前了，划了半天翻不到，也想不起来当时具体说过啥了。"
+_SKIM_REFUSED = "现在精力实在不太够，懒得细扫前面那一大堆记录了，等缓过来再看吧。"
+_SKIM_FAILED = "这次速览没能生成印象，可以稍后再试。"
 
 
 _QUICK_EMOJI_ALIASES: dict[str, str] = {
@@ -67,20 +70,54 @@ _QUICK_EMOJI_ALIASES: dict[str, str] = {
 }
 
 
-def _resolve_quick_emoji_id(raw: str) -> str:
+def _resolve_quick_emoji_id(raw: str) -> str | None:
     """将常见表情别名、单个 Emoji 字符或数字 ID 解析为 OneBot emoji_id。"""
-    cleaned = (raw or "").strip()
-    if not cleaned:
-        return "128077"
-    if cleaned.isdigit():
+    cleaned = raw.strip()
+    if cleaned.isascii() and cleaned.isdecimal():
         return cleaned
-    mapped = _QUICK_EMOJI_ALIASES.get(cleaned.lower()) or _QUICK_EMOJI_ALIASES.get(cleaned)
+    mapped = _QUICK_EMOJI_ALIASES.get(cleaned.lower())
     if mapped:
         return mapped
-    first_cp = ord(cleaned[0])
-    if first_cp >= 0x2600:
-        return str(first_cp)
-    return "128077"
+    emoji = cleaned.removesuffix("\ufe0f")
+    if len(emoji) == 1 and ord(emoji) >= 0x2600 and unicodedata.category(emoji) == "So":
+        return str(ord(emoji))
+    return None
+
+
+def _get_local_quote(db: KatBotDB, source: Message) -> Message | None:
+    """仅接受能在同一会话消息流中定位、且确实早于回复的引用。"""
+    meta = source.raw.get("_katbot_meta") if isinstance(source.raw, dict) else None
+    pid = str(meta.get("reply_to_pid") or "").strip() if isinstance(meta, dict) else ""
+    if source.reply_to_seq is not None:
+        quoted = db.get_message_by_seq(source.chat_id, source.reply_to_seq)
+    elif pid:
+        quoted = db.get_message_by_platform_id(source.chat_id, pid)
+    else:
+        return None
+    if (
+        quoted is None
+        or quoted.chat_id != source.chat_id
+        or quoted.seq >= source.seq
+        or not 0 < quoted.created_at <= source.created_at
+        or (pid and quoted.platform_msg_id != pid)
+    ):
+        return None
+    return quoted
+
+
+def _within_quote_horizon(
+    db: KatBotDB, message: Message, now: float, max_messages: int, max_age: float
+) -> bool:
+    return (
+        0 <= now - message.created_at <= max_age
+        and message.seq >= db.get_seq_offset_from_latest(message.chat_id, max_messages)
+    )
+
+
+def _poke_target_name(raw_react: str) -> tuple[bool, str | None]:
+    action, sep, name = raw_react.replace("：", ":", 1).partition(":")
+    is_poke = action.strip().lower() in ("poke", "戳")
+    return is_poke, name.strip() if is_poke and sep else None
 
 
 def format_messages_verbatim(
@@ -94,6 +131,7 @@ def format_messages_verbatim(
     highlight_seq: int | None = None,
     now: float | None = None,
     include_msg_handles: bool = False,
+    horizon: HorizonConfig | None = None,
 ) -> str:
     """将消息格式化为贴近真实 QQ 屏幕阅读感的原文行（不暴露内部 ID，支持引用预览与合并转发句柄）。"""
     current = now if now is not None else time.time()
@@ -126,23 +164,18 @@ def format_messages_verbatim(
         reply_pid = str(meta.get("reply_to_pid") or "").strip()
         if not is_emoji_like and (m.reply_to_seq is not None or reply_pid):
             quoted: Message | None = None
-            if db is not None:
-                if m.reply_to_seq is not None:
-                    quoted = db.get_message_by_seq(m.chat_id, m.reply_to_seq)
-                elif reply_pid:
-                    quoted = db.get_message_by_platform_id(m.chat_id, reply_pid)
+            if db is not None and horizon is not None:
+                candidate = _get_local_quote(db, m)
+                if candidate is not None and _within_quote_horizon(
+                    db, candidate, current, horizon.mid_max_messages, horizon.mid_max_age_sec
+                ):
+                    quoted = candidate
             handle_part = ""
             if ctx is not None:
-                dedup = f"{m.chat_id}:{m.reply_to_seq or reply_pid}"
                 h = ctx.register_ref(
                     "reply",
-                    dedup,
-                    {
-                        "chat_id": m.chat_id,
-                        "chat_type": m.chat_type,
-                        "target_seq": quoted.seq if quoted is not None else m.reply_to_seq,
-                        "target_pid": reply_pid or (quoted.platform_msg_id if quoted else ""),
-                    },
+                    f"{m.chat_id}:{m.seq}",
+                    {"chat_id": m.chat_id, "source_seq": m.seq},
                 )
                 handle_part = f" | #{h}"
             if quoted is not None:
@@ -189,15 +222,7 @@ def format_messages_verbatim(
             mh = ctx.register_ref(
                 "msg",
                 f"{m.chat_id}:{m.seq}",
-                {
-                    "chat_id": m.chat_id,
-                    "chat_type": m.chat_type,
-                    "seq": m.seq,
-                    "platform_msg_id": m.platform_msg_id,
-                    "sender_id": m.sender_id,
-                    "sender_name": m.sender_name,
-                    "content": m.content,
-                },
+                {"chat_id": m.chat_id, "seq": m.seq},
             )
             msg_handle_tag = f"[{mh}] "
 
@@ -297,20 +322,7 @@ def register_chat_tools(
         ctx.max_duration_override = upgraded.max_duration
         return f"（已主动进入 ACTIVE 活跃连聊模式，本轮连续发言上限升级为 {upgraded.max_messages} 条）"
 
-    async def _skim_messages_with_subagent(
-        chat_id: str, chat_name: str, msgs: list[Message]
-    ) -> str:
-        """调用独立轻量 Skim Subagent 生成模糊印象，并按 (chat_id, start_seq, end_seq) 缓存。"""
-        if not msgs:
-            return "那段时间内好像没什么聊天记录。"
-        start_seq, end_seq = msgs[0].seq, msgs[-1].seq
-        cached = db.get_skim_cache(chat_id, start_seq, end_seq)
-        if cached:
-            return cached
-        if state is not None and not state.allow_skim_llm():
-            return "现在精力实在不太够，懒得细扫前面那一大堆记录了，等缓过来再看吧。"
-
-        raw_transcript = _format_messages_verbatim(msgs, bot_cfg=cfg.bot, state=state, profiles=people_mgr)
+    async def _skim_transcript(text: str, ctx: ToolExecutionContext) -> tuple[str | None, str]:
         skim_system = (
             prompts.render("skim_subagent", {"bot_name": cfg.bot.name})
             if prompts is not None
@@ -319,18 +331,34 @@ def register_chat_tools(
         resp = await llm.chat_safe(
             [
                 {"role": "system", "content": skim_system},
-                {
-                    "role": "user",
-                    "content": f"以下是【{chat_name}】的一段历史聊天记录（共 {len(msgs)} 条）：\n\n{raw_transcript}",
-                },
+                {"role": "user", "content": text},
             ],
             role="skim",
             temperature=0.4,
             max_tokens=300,
+            usage_meta={"session_id": ctx.session_id},
         )
-        impression = (resp.content or "").strip() or "扫了一眼，大概就是些日常闲聊，没留下太深印象。"
-        db.set_skim_cache(chat_id, start_seq, end_seq, impression)
-        return impression
+        impression = (resp.content or "").strip()
+        if not impression or resp.finish_reason != "stop" or resp.tool_calls:
+            return None, _SKIM_FAILED
+        return impression, ""
+
+    async def _skim_messages_with_subagent(
+        chat_id: str, chat_name: str, msgs: list[Message], ctx: ToolExecutionContext
+    ) -> tuple[str | None, str]:
+        start_seq, end_seq = msgs[0].seq, msgs[-1].seq
+        cached = db.get_skim_cache(chat_id, start_seq, end_seq)
+        if cached:
+            return cached, ""
+        if state is not None and not state.allow_skim_llm():
+            return None, _SKIM_REFUSED
+        raw_transcript = _format_messages_verbatim(msgs, bot_cfg=cfg.bot, state=state, profiles=people_mgr)
+        impression, reason = await _skim_transcript(
+            f"以下是【{chat_name}】的一段历史聊天记录（共 {len(msgs)} 条）：\n\n{raw_transcript}", ctx
+        )
+        if impression is not None:
+            db.set_skim_cache(chat_id, start_seq, end_seq, impression)
+        return impression, reason
 
     # ------------------------------------------------------------------
     # Tool 1: open_chat —— 进入群聊/私聊，默认只看底部最新 5-10 条原文
@@ -417,6 +445,7 @@ def register_chat_tools(
             db=db,
             ctx=ctx,
             include_msg_handles=True,
+            horizon=cfg.horizon,
         )
         briefs = ""
         if people_mgr is not None:
@@ -470,7 +499,7 @@ def register_chat_tools(
         vp.top_seq = older[0].seq
         vp.wake_previewed = False
         ctx.record_observed(chat_id, vp.chat_type, older[0].seq, older[-1].seq, mode="verbatim")
-        return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, now=now, include_msg_handles=True)}"
+        return f"往上翻了一屏（{len(older)} 条更早消息）：\n{_format_messages_verbatim(older, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, now=now, include_msg_handles=True, horizon=cfg.horizon)}"
 
     # ------------------------------------------------------------------
     # Tool 3: skim_chat —— Skim Subagent 模糊速览（积压未读 或 相对时间锚点）
@@ -492,7 +521,7 @@ def register_chat_tools(
             chat_id, ctx, now
         )
 
-        msgs: list[Message] = []
+        vp = None
         if target in ("earlier_unread", "unread", "前面未读", "更早未读"):
             vp = ctx.viewports.get(chat_id)
             if vp is None:
@@ -506,10 +535,6 @@ def register_chat_tools(
             msgs = [m for m in msgs if (now - m.created_at) <= eff_mid_age]
             if not msgs:
                 return _FAR_HORIZON_REPLY
-            # 清空待速览标记，避免重复提示
-            vp.earlier_unread_start_seq = 0
-            vp.earlier_unread_end_seq = 0
-            vp.wake_previewed = False
         else:
             anchor_ts = parse_relative_time_anchor(target, now)
             if anchor_ts is None:
@@ -523,7 +548,13 @@ def register_chat_tools(
             if distance > eff_mid_msgs:
                 return _FAR_HORIZON_REPLY
 
-        impression = await _skim_messages_with_subagent(chat_id, chat_name, msgs)
+        impression, reason = await _skim_messages_with_subagent(chat_id, chat_name, msgs, ctx)
+        if impression is None:
+            return reason
+        if vp is not None:
+            vp.earlier_unread_start_seq = 0
+            vp.earlier_unread_end_seq = 0
+            vp.wake_previewed = False
         ctx.record_observed(chat_id, chat_type, msgs[0].seq, msgs[-1].seq, mode="skim")
         span_time = format_relative_time(msgs[0].created_at, now)
         return f"【快速扫过 {chat_name} ({span_time} 附近，约 {len(msgs)} 条) 的大概印象】\n{impression}"
@@ -554,42 +585,101 @@ def register_chat_tools(
     # ------------------------------------------------------------------
     # Tool 5: send_message —— 单条或跨群/跨支线批量发消息（支持 #m 精确引用、PacedOutbox 延时错峰与 and_close）
     # ------------------------------------------------------------------
-    def _check_reply_handle_mismatch(
-        chat_id: str, reply_to: str, ctx: ToolExecutionContext
-    ) -> str | None:
-        ref_key = (reply_to or "").strip().lstrip("#")
-        if not ref_key or ref_key.lower() == "latest":
-            return None
-        entry = ctx.ref_handles.get(ref_key)
-        if isinstance(entry, dict) and entry.get("chat_id") and entry["chat_id"] != chat_id:
-            return f"引用句柄 #{ref_key} 属于其他会话（{entry['chat_id']}），与目标会话不匹配"
-        return None
-
-    def _resolve_reply_handle(
-        chat_id: str,
-        reply_to: str,
-        reply_to_latest: bool,
-        ctx: ToolExecutionContext,
-    ) -> tuple[str | None, str, str, str]:
-        """解析引用目标，返回 (platform_msg_id, target_uid, target_name, target_snippet)。"""
-        ref_key = (reply_to or "").strip().lstrip("#")
-        if ref_key and ref_key.lower() != "latest":
+    def _resolve_outbound_chat(
+        chat_ref: str, reply_to: str, ctx: ToolExecutionContext
+    ) -> tuple[str | None, str]:
+        handle_chat = ""
+        ref_key = reply_to.removeprefix("#")
+        if reply_to and ref_key.lower() != "latest":
             entry = ctx.ref_handles.get(ref_key)
-            if isinstance(entry, dict) and (
-                not entry.get("chat_id") or entry.get("chat_id") == chat_id
-            ):
-                pid = str(entry.get("platform_msg_id") or entry.get("target_pid") or "").strip() or None
-                t_uid = str(entry.get("sender_id") or "").strip()
-                t_name = str(entry.get("sender_name") or "").strip()
-                t_snip = str(entry.get("content") or "").strip()
-                return pid, t_uid, t_name, t_snip
-        if reply_to_latest or ref_key.lower() == "latest":
-            recent = db.get_latest_messages(chat_id, 8)
-            non_self = [m for m in recent if not m.is_self and m.sender_id != "system" and m.platform_msg_id]
-            if non_self:
-                m = non_self[-1]
-                return m.platform_msg_id, m.sender_id, m.sender_name, m.content
-        return None, "", "", ""
+            if entry is None or entry.get("kind") not in ("msg", "reply") or not entry.get("chat_id"):
+                return None, f"无效的消息引用句柄 '{reply_to}'，请使用当前会话中的消息句柄或 latest。"
+            handle_chat = entry["chat_id"]
+
+        target = chat_ref or handle_chat or ctx.focus_chat_id
+        if not target:
+            return None, "请指定目标 chat_id。"
+        if target.isascii() and target.isdecimal():
+            chat_id = db.resolve_numeric_chat_id(target)
+            if chat_id is None:
+                return None, f"裸数字 '{target}' 没有唯一匹配的会话，请使用带前缀的精确 chat_id。"
+        else:
+            matches = db.find_exact_chat_ids(target)
+            if len(matches) > 1:
+                return None, f"会话名 '{target}' 有歧义，请使用精确 chat_id。"
+            if not matches or (target.startswith(("group:", "private:")) and matches[0] != target):
+                return None, f"没有精确匹配的会话 '{target}'，请使用 chat_id 或完整会话名。"
+            chat_id = matches[0]
+        if handle_chat and handle_chat != chat_id:
+            return None, f"引用句柄 #{ref_key} 属于其他会话（{handle_chat}），与目标会话不匹配。"
+        chat = db.get_chat(chat_id)
+        if chat is not None and chat.status == "left":
+            return None, f"你已经不在群【{chat.name}】里了，无法互动。"
+        return chat_id, ""
+
+    def _quote_from_ref(
+        chat_id: str, entry: dict[str, Any], ctx: ToolExecutionContext, now: float
+    ) -> tuple[Message, int, float] | None:
+        if entry.get("chat_id") != chat_id:
+            return None
+        source = db.get_message_by_seq(chat_id, entry["source_seq"])
+        if source is None:
+            return None
+        quoted = _get_local_quote(db, source)
+        # 平台仅查到单条消息时，无法证明它距本会话最新消息有多少条；不回退到远端原文。
+        if quoted is None:
+            return None
+        _, _, mid_messages, mid_age = _compute_effective_horizon(chat_id, ctx, now)
+        if not 0 <= now - quoted.created_at <= mid_age:
+            return None
+        first_seq = db.get_seq_offset_from_latest(chat_id, mid_messages)
+        return (quoted, first_seq, mid_age) if quoted.seq >= first_seq else None
+
+    def _resolve_reply_message(
+        chat_id: str, reply_to: str, ctx: ToolExecutionContext, *, require_pid: bool
+    ) -> Message | None:
+        ref_key = reply_to.removeprefix("#")
+        if ref_key.lower() == "latest":
+            return next(
+                (m for m in reversed(db.get_latest_messages(chat_id, 10))
+                 if not m.is_self and m.sender_id not in ("", "system")
+                 and (not require_pid or m.platform_msg_id)),
+                None,
+            )
+        entry = ctx.ref_handles.get(ref_key)
+        if entry is None or entry.get("chat_id") != chat_id:
+            return None
+        if entry.get("kind") == "msg":
+            message = db.get_message_by_seq(chat_id, entry["seq"])
+        elif entry.get("kind") == "reply":
+            quote = _quote_from_ref(chat_id, entry, ctx, time.time())
+            message = quote[0] if quote else None
+        else:
+            return None
+        return message if message is not None and (not require_pid or message.platform_msg_id) else None
+
+    def _resolve_poke_target(
+        chat_id: str, name: str | None, reply_to: str, ctx: ToolExecutionContext
+    ) -> tuple[str, str, str]:
+        if name is not None:
+            if not name or reply_to:
+                return "", "", "请只指定一个戳一戳目标：完整昵称、用户 ID 或消息句柄。"
+            matches = db.find_exact_chat_speaker_ids(chat_id, name)
+            if len(matches) > 1:
+                return "", "", f"戳一戳目标 '{name}' 有歧义，请用用户 ID 或消息句柄。"
+            if not matches:
+                return "", "", f"本会话没有精确匹配的发言者 '{name}'。"
+            uid = matches[0]
+            return uid, name, ""
+        message = _resolve_reply_message(chat_id, reply_to or "latest", ctx, require_pid=False)
+        if message is None or message.is_self or message.sender_id in ("", "system", cfg.bot.self_id):
+            return "", "", "找不到可戳一戳的指定发言者。"
+        label = (
+            people_mgr.get_canonical_name(message.sender_id, message.sender_name)
+            if people_mgr is not None
+            else message.sender_name
+        )
+        return message.sender_id, label, ""
 
     def _apply_send_and_close(
         args: dict[str, Any],
@@ -631,22 +721,18 @@ def register_chat_tools(
 
         chat_ref = str(args.get("chat_id") or "").strip()
         reply_to_arg = str(args.get("reply_to") or "").strip()
-        if not chat_ref and reply_to_arg:
-            ref_entry = ctx.ref_handles.get(reply_to_arg.lstrip("#"))
-            if isinstance(ref_entry, dict) and ref_entry.get("chat_id"):
-                chat_ref = str(ref_entry["chat_id"])
-        if not chat_ref:
-            chat_ref = str(ctx.focus_chat_id or "").strip()
+        if not reply_to_arg and args.get("reply_to_latest"):
+            reply_to_arg = "latest"
         text = str(args.get("text") or "").strip()
-        if not chat_ref or not text:
-            return "发消息需要指定 chat_id 和非空文本 text（或传入 messages 批量数组）。"
-        chat_id, err = _resolve_chat_or_error(chat_ref)
+        if not text:
+            return "发消息需要非空文本 text（或传入 messages 批量数组）。"
+        chat_id, err = _resolve_outbound_chat(chat_ref, reply_to_arg, ctx)
         if err or not chat_id:
             return err or "未找到该会话。"
 
-        mismatch_err = _check_reply_handle_mismatch(chat_id, reply_to_arg, ctx)
-        if mismatch_err:
-            return f"发送取消：{mismatch_err}。请检查 chat_id 与 reply_to 是否对应同一个群。"
+        reply = _resolve_reply_message(chat_id, reply_to_arg, ctx, require_pid=True) if reply_to_arg else None
+        if reply_to_arg and reply is None:
+            return "发送取消：找不到指定的可引用消息。"
 
         elevated_note = _maybe_elevate_active(ctx, bool(args.get("enter_active", False)))
 
@@ -672,10 +758,6 @@ def register_chat_tools(
                 "若真想进入活跃连聊多说几句，可在 send_message 或 listen_chat 时带 enter_active=true。"
             )
 
-        chat_info_pre = db.get_chat(chat_id)
-        if chat_info_pre is not None and chat_info_pre.status == "left":
-            return f"你已经不在群【{chat_info_pre.name}】里了，没法发消息。"
-
         # 过时检查（Stale Check）：防止深度思考期间群聊刷屏导致答非所问
         vp = ctx.viewports.get(chat_id)
         force = bool(args.get("force", False))
@@ -691,7 +773,7 @@ def register_chat_tools(
                 return (
                     f"刚刚想发消息前，群里又突然刷了 {new_cnt} 条新消息，话题可能变了。"
                     f"先看看最新几句再决定要不要发（若确定仍要发可带 force=true）：\n"
-                    f"{_format_messages_verbatim(latest_fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True)}"
+                    f"{_format_messages_verbatim(latest_fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True, horizon=cfg.horizon)}"
                 )
 
         # 连发多条短句时模拟真人打字停顿
@@ -703,12 +785,8 @@ def register_chat_tools(
             if elapsed < target_gap:
                 await asyncio.sleep(target_gap - elapsed)
 
-        reply_pid, _, _, _ = _resolve_reply_handle(
-            chat_id, reply_to_arg, bool(args.get("reply_to_latest")), ctx
-        )
-
         platform_msg_id = await transport.send_message(
-            chat_id, text, reply_platform_msg_id=reply_pid
+            chat_id, text, reply_platform_msg_id=reply.platform_msg_id if reply else None
         )
         chat_info = db.get_chat(chat_id)
         chat_type = chat_info.chat_type if chat_info else ("group" if chat_id.startswith("group:") else "private")
@@ -794,10 +872,9 @@ def register_chat_tools(
             else:
                 total_cap = max(per_chat_cap, int(cfg.session.rest_batch_max_messages or per_chat_cap))
 
-        default_chat_ref = str(args.get("chat_id") or ctx.focus_chat_id or "").strip()
+        default_chat_ref = str(args.get("chat_id") or "").strip()
         force = bool(args.get("force", False))
-        # 每项保存 (OutboxItem, reply_to_str, reply_to_latest_bool) 避免单条回退误索引 raw_batch[0]
-        planned_entries: list[tuple[OutboxItem, str, bool]] = []
+        planned_entries: list[tuple[OutboxItem, str]] = []
         skipped_notes: list[str] = []
         planned_per_chat: dict[str, int] = dict(ctx.sent_count_by_chat)
         planned_text_total = ctx.messages_sent_count
@@ -811,28 +888,15 @@ def register_chat_tools(
             if not isinstance(entry, dict):
                 continue
             reply_to = str(entry.get("reply_to") or "").strip()
-            reply_to_latest = bool(entry.get("reply_to_latest", False))
-            c_ref = str(entry.get("chat_id") or "").strip()
-            if not c_ref and reply_to:
-                rh = ctx.ref_handles.get(reply_to.lstrip("#"))
-                if isinstance(rh, dict) and rh.get("chat_id"):
-                    c_ref = str(rh["chat_id"])
-            if not c_ref:
-                c_ref = default_chat_ref
-            chat_id, err = _resolve_chat_or_error(c_ref)
-            if err or not chat_id:
-                skipped_notes.append(f"跳过无效会话 '{c_ref}'")
-                continue
-
-            mismatch_err = _check_reply_handle_mismatch(chat_id, reply_to, ctx)
-            if mismatch_err:
-                skipped_notes.append(f"{mismatch_err}，已跳过该条")
+            if not reply_to and entry.get("reply_to_latest"):
+                reply_to = "latest"
+            c_ref = str(entry.get("chat_id") or "").strip() or default_chat_ref
+            chat_id, err = _resolve_outbound_chat(c_ref, reply_to, ctx)
+            if not chat_id:
+                skipped_notes.append(err)
                 continue
 
             chat_info = db.get_chat(chat_id)
-            if chat_info is not None and chat_info.status == "left":
-                skipped_notes.append(f"已不在【{chat_info.name}】跳过")
-                continue
             chat_name = chat_info.name if chat_info else chat_id
             chat_type = (
                 chat_info.chat_type
@@ -862,51 +926,12 @@ def register_chat_tools(
                 if planned_light_total >= max_light_per_batch:
                     skipped_notes.append(f"轻互动达到单批上限({max_light_per_batch}次)跳过")
                     continue
-                lower_r = raw_react.lower()
-                if lower_r == "poke" or raw_react == "戳" or lower_r.startswith("poke:") or raw_react.startswith("戳:"):
-                    t_name = raw_react.split(":", 1)[1].strip() if ":" in raw_react else ""
-                    target_uid = ""
-                    target_label = ""
-                    if reply_to:
-                        _, r_uid, r_uname, _ = _resolve_reply_handle(chat_id, reply_to, False, ctx)
-                        if r_uid and r_uid != "system":
-                            target_uid = r_uid
-                            target_label = (
-                                people_mgr.get_canonical_name(r_uid, r_uname)
-                                if people_mgr is not None
-                                else r_uname
-                            )
-                    if not target_uid:
-                        recent = [
-                            m
-                            for m in db.get_latest_messages(chat_id, 10)
-                            if not m.is_self and m.sender_id != "system"
-                        ]
-                        if not recent:
-                            skipped_notes.append(f"【{chat_name}】近期无人发言，跳过戳一戳")
-                            continue
-                        t_msg: Message | None = None
-                        if t_name:
-                            for m in reversed(recent):
-                                can = (
-                                    people_mgr.get_canonical_name(m.sender_id, m.sender_name)
-                                    if people_mgr is not None
-                                    else m.sender_name
-                                )
-                                if t_name in m.sender_name or t_name in can:
-                                    t_msg = m
-                                    break
-                            if t_msg is None:
-                                skipped_notes.append(f"【{chat_name}】未找到 '{t_name}'，跳过戳一戳")
-                                continue
-                        else:
-                            t_msg = recent[-1]
-                        target_uid = t_msg.sender_id
-                        target_label = (
-                            people_mgr.get_canonical_name(t_msg.sender_id, t_msg.sender_name)
-                            if people_mgr is not None
-                            else t_msg.sender_name
-                        )
+                is_poke, target_name = _poke_target_name(raw_react)
+                if is_poke:
+                    target_uid, target_label, error = _resolve_poke_target(chat_id, target_name, reply_to, ctx)
+                    if error:
+                        skipped_notes.append(error)
+                        continue
                     planned_entries.append(
                         (
                             OutboxItem(
@@ -920,16 +945,17 @@ def register_chat_tools(
                                 session_id=ctx.session_id,
                             ),
                             reply_to,
-                            reply_to_latest,
                         )
                     )
                     planned_light_total += 1
                 else:
-                    r_pid, t_uid, t_name, t_snip = _resolve_reply_handle(
-                        chat_id, reply_to, reply_to_latest=(not reply_to), ctx=ctx
-                    )
-                    if not r_pid:
-                        skipped_notes.append(f"【{chat_name}】未找到可贴表情的消息，跳过")
+                    emoji_id = _resolve_quick_emoji_id(raw_react)
+                    if emoji_id is None:
+                        skipped_notes.append(f"无法识别互动 '{raw_react}'，请指定表情或 poke:完整昵称。")
+                        continue
+                    target = _resolve_reply_message(chat_id, reply_to or "latest", ctx, require_pid=True)
+                    if target is None:
+                        skipped_notes.append(f"【{chat_name}】未找到指定的可贴表情消息，跳过")
                         continue
                     planned_entries.append(
                         (
@@ -938,16 +964,15 @@ def register_chat_tools(
                                 chat_type=chat_type,
                                 chat_name=chat_name,
                                 kind="react",
-                                reply_platform_msg_id=r_pid,
-                                target_user_id=t_uid,
-                                target_user_name=t_name,
-                                target_snippet=t_snip,
-                                emoji_id=_resolve_quick_emoji_id(raw_react),
+                                reply_platform_msg_id=target.platform_msg_id,
+                                target_user_id=target.sender_id,
+                                target_user_name=target.sender_name,
+                                target_snippet=target.content,
+                                emoji_id=emoji_id,
                                 base_seq=base_seq,
                                 session_id=ctx.session_id,
                             ),
                             reply_to,
-                            reply_to_latest,
                         )
                     )
                     planned_light_total += 1
@@ -964,19 +989,11 @@ def register_chat_tools(
                 skipped_notes.append(f"【{chat_name}】达到单群上限({per_chat_cap}条)截断")
                 continue
 
-            r_pid, t_uid, t_name, t_snip = _resolve_reply_handle(
-                chat_id, reply_to, reply_to_latest, ctx
-            )
-            if not t_uid:
-                recent = [
-                    m
-                    for m in db.get_latest_messages(chat_id, 5)
-                    if not m.is_self and m.sender_id != "system"
-                ]
-                if recent:
-                    t_uid = recent[-1].sender_id
-                    t_name = recent[-1].sender_name
-                    t_snip = recent[-1].content
+            reply = _resolve_reply_message(chat_id, reply_to, ctx, require_pid=True) if reply_to else None
+            if reply_to and reply is None:
+                skipped_notes.append(f"【{chat_name}】未找到指定的可引用消息，跳过")
+                continue
+            target = reply or _resolve_reply_message(chat_id, "latest", ctx, require_pid=False)
             planned_entries.append(
                 (
                     OutboxItem(
@@ -985,34 +1002,32 @@ def register_chat_tools(
                         chat_name=chat_name,
                         kind="message",
                         text=text,
-                        reply_platform_msg_id=r_pid,
-                        target_user_id=t_uid,
-                        target_user_name=t_name,
-                        target_snippet=t_snip,
+                        reply_platform_msg_id=reply.platform_msg_id if reply else None,
+                        target_user_id=target.sender_id if target else "",
+                        target_user_name=target.sender_name if target else "",
+                        target_snippet=target.content if target else "",
                         base_seq=base_seq,
                         session_id=ctx.session_id,
                     ),
                     reply_to,
-                    reply_to_latest,
                 )
             )
             planned_text_total += 1
             planned_per_chat[chat_id] = planned_per_chat.get(chat_id, 0) + 1
 
-        planned_items = [it for it, _, _ in planned_entries]
+        planned_items = [it for it, _ in planned_entries]
         if not planned_items:
             detail = "；".join(skipped_notes) if skipped_notes else "批量包里没有可执行的有效消息或轻互动。"
             return f"未发送任何消息：{detail}"
 
         # 若批量包实际仅含 1 条文本消息且无 Outbox，走即时发送保零延迟
         if len(planned_entries) == 1 and planned_entries[0][0].kind == "message" and outbox is None:
-            single, single_reply_to, single_reply_latest = planned_entries[0]
-            return await handle_send_message(
+            single, single_reply_to = planned_entries[0]
+            result = await handle_send_message(
                 {
                     "chat_id": single.chat_id,
                     "text": single.text,
                     "reply_to": single_reply_to,
-                    "reply_to_latest": single_reply_latest,
                     "force": force,
                     "and_close": bool(args.get("and_close", False)),
                     "next_mode": args.get("next_mode"),
@@ -1024,6 +1039,7 @@ def register_chat_tools(
                 },
                 ctx,
             )
+            return f"{result}（注：{'；'.join(skipped_notes)}）" if skipped_notes else result
 
         # 有 PacedOutbox 且 >=2 条：交由 Plane 1 异步拟人错峰发射；否则同步即时执行
         if outbox is not None and len(planned_items) >= 2:
@@ -1136,96 +1152,40 @@ def register_chat_tools(
     async def handle_react_or_poke(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         reply_to = str(args.get("reply_to") or "").strip()
         chat_ref = str(args.get("chat_id") or "").strip()
-        if not chat_ref and reply_to:
-            rh = ctx.ref_handles.get(reply_to.lstrip("#"))
-            if isinstance(rh, dict) and rh.get("chat_id"):
-                chat_ref = str(rh["chat_id"])
-        if not chat_ref:
-            chat_ref = str(ctx.focus_chat_id or "").strip()
+        chat_id, err = _resolve_outbound_chat(chat_ref, reply_to, ctx)
+        if not chat_id:
+            return f"互动取消：{err}"
         action = str(args.get("action") or "poke").strip().lower()
-        if not chat_ref:
-            return "请指定 chat_id。"
-        chat_id, err = _resolve_chat_or_error(chat_ref)
-        if err or not chat_id:
-            return err or "未找到该会话。"
-
-        mismatch_err = _check_reply_handle_mismatch(chat_id, reply_to, ctx)
-        if mismatch_err:
-            return f"互动取消：{mismatch_err}。"
-
-        recent = [
-            m
-            for m in db.get_latest_messages(chat_id, 10)
-            if not m.is_self and m.sender_id != "system"
-        ]
+        target_name = args.get("target_name")
+        if action not in ("poke", "react"):
+            return f"不支持的互动 '{action}'。"
 
         if action == "react":
+            if target_name is not None:
+                return "贴表情请指定消息句柄或 latest，而不是昵称。"
             emoji_id = _resolve_quick_emoji_id(str(args.get("emoji_id") or "128077"))
-            target_pid = ""
-            target_uid = ""
-            target_snippet = ""
-            if reply_to:
-                r_pid, t_uid, _, t_snip = _resolve_reply_handle(chat_id, reply_to, False, ctx)
-                if r_pid:
-                    target_pid, target_uid, target_snippet = r_pid, t_uid, t_snip
-            if not target_pid:
-                with_pid = [m for m in recent if m.platform_msg_id]
-                if not with_pid:
-                    return "最近没有可贴表情的有效消息。"
-                target = with_pid[-1]
-                target_pid, target_uid, target_snippet = (
-                    target.platform_msg_id,
-                    target.sender_id,
-                    target.content,
-                )
-            ok = await transport.react_emoji(target_pid, emoji_id)
+            if emoji_id is None:
+                return "无法识别指定的表情。"
+            target = _resolve_reply_message(chat_id, reply_to or "latest", ctx, require_pid=True)
+            if target is None:
+                return "找不到指定的可贴表情消息。"
+            ok = await transport.react_emoji(target.platform_msg_id, emoji_id)
             if ok:
                 ctx.light_interactions.append(
                     {
                         "chat_id": chat_id,
-                        "target_user_id": target_uid,
+                        "target_user_id": target.sender_id,
                         "kind": "react",
-                        "summary": f"给「{target_snippet[:16]}」贴了个表情",
+                        "summary": f"给「{target.content[:16]}」贴了个表情",
                     }
                 )
             return "已经给那条消息贴了个表情。" if ok else "贴表情没成功，可能当前平台不支持。"
 
-        target_name = str(args.get("target_name") or "").strip()
-        target_uid = ""
-        target_label = ""
-        if reply_to:
-            _, r_uid, r_uname, _ = _resolve_reply_handle(chat_id, reply_to, False, ctx)
-            if r_uid and r_uid != "system":
-                target_uid = r_uid
-                target_label = (
-                    people_mgr.get_canonical_name(r_uid, r_uname)
-                    if people_mgr is not None
-                    else r_uname
-                )
-        if not target_uid:
-            if not recent:
-                return "最近没人发言，暂时没对象可以互动。"
-            target_msg: Message | None = None
-            if target_name:
-                for m in reversed(recent):
-                    canonical = (
-                        people_mgr.get_canonical_name(m.sender_id, m.sender_name)
-                        if people_mgr is not None
-                        else m.sender_name
-                    )
-                    if target_name in m.sender_name or target_name in canonical:
-                        target_msg = m
-                        break
-                if target_msg is None:
-                    return f"最近消息里没找到叫 '{target_name}' 的人，没法戳。"
-            else:
-                target_msg = recent[-1]
-            target_uid = target_msg.sender_id
-            target_label = (
-                people_mgr.get_canonical_name(target_msg.sender_id, target_msg.sender_name)
-                if people_mgr is not None
-                else target_msg.sender_name
-            )
+        target_uid, target_label, error = _resolve_poke_target(
+            chat_id, str(target_name).strip() if target_name is not None else None, reply_to, ctx
+        )
+        if error:
+            return error
         ok = await transport.send_poke(chat_id, target_uid)
         if ok:
             ctx.light_interactions.append(
@@ -1298,7 +1258,7 @@ def register_chat_tools(
             if vp is not None:
                 vp.bottom_seq = max(vp.bottom_seq, new_bottom)
             ctx.record_observed(chat_id, chat_type, already_new[0].seq, new_bottom, mode="verbatim")
-            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：{elevated_note}\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True)}"
+            return f"【{chat_name}】刚进来 {len(already_new)} 条新消息：{elevated_note}\n{_format_messages_verbatim(already_new, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True, horizon=cfg.horizon)}"
 
         # 挂起等待新消息或高优先级旁路打断（被旁路打断时不白扣本轨盯屏次数）
         outcome = await bus.wait_for_chat_or_interrupt(chat_id, timeout=wait_sec)
@@ -1330,7 +1290,7 @@ def register_chat_tools(
         ctx.record_observed(chat_id, chat_type, fresh[0].seq, new_bottom, mode="verbatim")
         ctx.focus_chat_id = chat_id
         ctx.focus_chat_type = chat_type
-        return f"【{chat_name}】收到 {len(fresh)} 条新消息：{elevated_note}\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True)}"
+        return f"【{chat_name}】收到 {len(fresh)} 条新消息：{elevated_note}\n{_format_messages_verbatim(fresh, bot_cfg=cfg.bot, state=state, profiles=people_mgr, db=db, ctx=ctx, include_msg_handles=True, horizon=cfg.horizon)}"
 
     # ------------------------------------------------------------------
     # Tool 8: close_session —— 主动退出本次清醒周期（v1.8.2：备忘可选 + 支持 1 步顺手贴表情/回戳）
@@ -1339,38 +1299,18 @@ def register_chat_tools(
         react_note = ""
         raw_react = str(args.get("react") or "").strip()
         if raw_react:
-            reply_to = str(args.get("reply_to") or "").strip()
-            target_chat_ref = str(args.get("chat_id") or "").strip()
-            if not target_chat_ref and reply_to:
-                rh = ctx.ref_handles.get(reply_to.lstrip("#"))
-                if isinstance(rh, dict) and rh.get("chat_id"):
-                    target_chat_ref = str(rh["chat_id"])
-            if not target_chat_ref:
-                target_chat_ref = str(ctx.focus_chat_id or "").strip()
-            if target_chat_ref:
-                lower_r = raw_react.lower()
-                if lower_r == "poke" or raw_react == "戳" or lower_r.startswith("poke:") or raw_react.startswith("戳:"):
-                    t_name = raw_react.split(":", 1)[1].strip() if ":" in raw_react else ""
-                    r_msg = await handle_react_or_poke(
-                        {
-                            "chat_id": target_chat_ref,
-                            "action": "poke",
-                            "target_name": t_name,
-                            "reply_to": reply_to,
-                        },
-                        ctx,
-                    )
-                else:
-                    r_msg = await handle_react_or_poke(
-                        {
-                            "chat_id": target_chat_ref,
-                            "action": "react",
-                            "emoji_id": raw_react,
-                            "reply_to": reply_to,
-                        },
-                        ctx,
-                    )
-                react_note = f"（顺手轻互动：{r_msg}）"
+            is_poke, target_name = _poke_target_name(raw_react)
+            r_msg = await handle_react_or_poke(
+                {
+                    "chat_id": args.get("chat_id"),
+                    "reply_to": args.get("reply_to"),
+                    "action": "poke" if is_poke else "react",
+                    "target_name": target_name,
+                    "emoji_id": raw_react,
+                },
+                ctx,
+            )
+            react_note = f"（顺手轻互动：{r_msg}）"
 
         notes_note = ""
         if args.get("notes") and state is not None:
@@ -1442,31 +1382,18 @@ def register_chat_tools(
             total = len(items)
             if mode == "skim":
                 if state is not None and not state.allow_skim_llm():
-                    return f"现在精力不太够，懒得让子模型概括这份 {total} 条的合并转发了，可以直接用 mode='browse' 翻几条看看。"
+                    return _SKIM_REFUSED
                 lines_for_skim = [
                     f"[{format_clock_time(float(it.get('time') or now))}] {it.get('sender_name', '某人')}: {it.get('content', '')}"
                     for it in items[:80]
                 ]
-                skim_system = (
-                    prompts.render("skim_subagent", {"bot_name": cfg.bot.name})
-                    if prompts is not None
-                    else _SKIM_SUBAGENT_PROMPT
+                summary, reason = await _skim_transcript(
+                    f"以下是【{chat_name}】里的一份合并转发记录（共 {total} 条，以下截取前 {len(lines_for_skim)} 条）：\n\n"
+                    + "\n".join(lines_for_skim),
+                    ctx,
                 )
-                resp = await llm.chat_safe(
-                    [
-                        {"role": "system", "content": skim_system},
-                        {
-                            "role": "user",
-                            "content": f"以下是【{chat_name}】里的一份合并转发记录（共 {total} 条，以下截取前 {len(lines_for_skim)} 条）：\n\n"
-                            + "\n".join(lines_for_skim),
-                        },
-                    ],
-                    role="skim",
-                    temperature=0.4,
-                    max_tokens=300,
-                    usage_meta={"session_id": ctx.session_id},
-                )
-                summary = (resp.content or "").strip() or "扫了一眼合并转发，大概就是些日常聊天。"
+                if summary is None:
+                    return reason
                 return f"【合并转发 #{raw_ref}（共 {total} 条）速览印象】\n{summary}"
 
             page_size = 8
@@ -1487,41 +1414,30 @@ def register_chat_tools(
             return f"【合并转发 #{raw_ref} · 第 {page}/{total_pages} 页（共 {total} 条）】\n" + "\n".join(body_lines) + nav_hint
 
         if kind == "reply":
-            target_seq = entry.get("target_seq")
-            target_pid = str(entry.get("target_pid") or "")
-            quoted_msg: Message | None = None
-            if target_seq is not None:
-                quoted_msg = db.get_message_by_seq(chat_id, int(target_seq))
-            if quoted_msg is None and target_pid:
-                quoted_msg = db.get_message_by_platform_id(chat_id, target_pid)
+            quote = _quote_from_ref(chat_id, entry, ctx, now)
+            if quote is None:
+                return f"无法确认这条引用原话（#{raw_ref}）仍在本会话可翻阅范围内。"
 
-            if quoted_msg is None and target_pid:
-                remote = await transport.get_message_by_id(target_pid)
-                if remote is not None:
-                    return (
-                        f"【被引用原话 #{raw_ref}（来自平台更早记录，不在本地最近消息流）】\n"
-                        f"{remote.get('sender_name', '某人')}: {remote.get('content', '')}"
-                    )
-                return f"这条被引用的原话（#{raw_ref}）太早了，本地和平台都翻不到了。"
-
-            if quoted_msg is None:
-                return f"没能定位到被引用的原话（#{raw_ref}）。"
-
-            _nm, _na, eff_mid_msgs, eff_mid_age = _compute_effective_horizon(chat_id, ctx, now)
-            dist = db.count_messages_after(chat_id, quoted_msg.seq)
-            if dist > eff_mid_msgs or (now - quoted_msg.created_at) > eff_mid_age:
-                return _FAR_HORIZON_REPLY
-
+            quoted_msg, first_seq, mid_age = quote
+            side_count = 12 if mode == "skim" else 5
+            around: list[Message] = []
+            for message in db.get_messages_around_seq(
+                chat_id, quoted_msg.seq, before=side_count, after=side_count
+            ):
+                if message.seq >= first_seq and 0 <= now - message.created_at <= mid_age:
+                    around.append(message)
+                elif message.seq < quoted_msg.seq:
+                    around.clear()
+                else:
+                    break
             if mode == "skim":
-                around = db.get_messages_around_seq(chat_id, quoted_msg.seq, before=12, after=12)
-                impression = await _skim_messages_with_subagent(chat_id, chat_name, around)
-                if around:
-                    ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="skim")
+                impression, reason = await _skim_messages_with_subagent(chat_id, chat_name, around, ctx)
+                if impression is None:
+                    return reason
+                ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="skim")
                 return f"【引用原话 #{raw_ref} 前后文速览（{format_relative_time(quoted_msg.created_at, now)}，共 {len(around)} 条）】\n{impression}"
 
-            around = db.get_messages_around_seq(chat_id, quoted_msg.seq, before=5, after=5)
-            if around:
-                ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="verbatim")
+            ctx.record_observed(chat_id, quoted_msg.chat_type, around[0].seq, around[-1].seq, mode="verbatim")
             rendered = _format_messages_verbatim(
                 around,
                 bot_cfg=cfg.bot,
@@ -1531,6 +1447,7 @@ def register_chat_tools(
                 ctx=ctx,
                 highlight_seq=quoted_msg.seq,
                 now=now,
+                horizon=cfg.horizon,
             )
             return f"【跳转查看引用原话 #{raw_ref} 前后文（>>> 为被引用句）】\n{rendered}"
 
@@ -1579,7 +1496,7 @@ def register_chat_tools(
         [
             ToolSpec(
                 name="read_chat",
-                description="读聊天(首群已自动预览免重复open): open切群/up翻屏/skim速览/ref看#f1#r1/list列表。",
+                description="首群已预览。open切群/up翻屏/skim速览/ref看引用或转发/list列表。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1612,13 +1529,13 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="send_message",
-                description="单条或批量发消息(messages支持跨群/跨支线错峰发;回完带and_close=true)。",
+                description="发信；messages可跨群错峰；发完收尾用and_close。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string"},
+                        "chat_id": {"type": "string", "description": "会话ID或唯一全名"},
                         "text": {"type": "string"},
-                        "reply_to": {"type": "string", "description": "引用mN或latest"},
+                        "reply_to": {"type": "string", "description": "mN/rN/latest"},
                         "messages": {
                             "type": "array",
                             "description": "批量包:[{chat_id,text,reply_to,react}]",
@@ -1643,9 +1560,10 @@ def register_chat_tools(
                 parameters={
                     "type": "object",
                     "properties": {
-                        "chat_id": {"type": "string", "description": "目标会话"},
+                        "chat_id": {"type": "string", "description": "会话 ID 或唯一完整会话名"},
                         "action": {"type": "string", "enum": ["poke", "react"]},
-                        "target_name": {"type": "string", "description": "poke 目标昵称"},
+                        "target_name": {"type": "string", "description": "poke 目标完整昵称或用户 ID"},
+                        "reply_to": {"type": "string", "description": "目标消息 mN、rN 或 latest"},
                         "emoji_id": {"type": "string", "description": "react 表情ID"},
                     },
                     "required": ["action"],
@@ -1655,7 +1573,7 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="listen_chat",
-                description="仅私聊1v1或群内明确追问时停在原地等回复(普通群聊优先send_message批量发完收尾)。",
+                description="仅私聊或群内明确追问时等回复；普通群聊优先批回收尾。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1671,7 +1589,7 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="close_session",
-                description="结束本轮(纯潜水memo可留空;react贴表情/poke;notes可顺手维护中期记忆池)。",
+                description="收尾；潜水可不留备忘；react轻互动，notes维护笔记。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1686,6 +1604,8 @@ def register_chat_tools(
                             "enum": ["rest", "active_soon", "active", "sleep"],
                         },
                         "react": {"type": "string", "description": "贴表情(赞/笑哭/ID)或poke"},
+                        "chat_id": {"type": "string", "description": "会话ID或唯一全名"},
+                        "reply_to": {"type": "string", "description": "mN/rN/latest"},
                         "notes": {
                             "type": "object",
                             "description": "中期池:{add:[{text,priority(low/mid/high),people,delay_minutes,replace}],boost:[id],drop:[id]}",

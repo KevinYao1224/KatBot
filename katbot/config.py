@@ -487,12 +487,13 @@ class SessionConfig:
 class EnergyConfig:
     """v1.10.0 拟人社交电量 + 在线成本自校准 + 5h/月弹性配额 + 心情条与 ROI 配置。"""
 
+    # 只控制拟人电量与 5h 节律策略；无论是否启用，都执行自然月额度。
     enabled: bool = True
     # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
     prompt_weight: float = 1.0
     cached_weight: float = 0.2
     completion_weight: float = 3.0
-    # 核心财务配额（Layer 1）：月度硬总额度 + 5 小时弹性保险丝窗口（0 表示按剩余日均预算自动推导）
+    # 本地自然月已入账的等效 Token 上限；仅投喂或提高此配置可增加额度。
     monthly_effective_budget: int = 12_000_000
     window_5h_budget: int = 0  # 0 = 自动推导为 B_day* × window_5h_ratio；>0 则作为 5h 基准窗口并随月度健康度弹性缩放
     window_5h_ratio: float = 0.55  # 自动推导 5h 窗口占剩余日均预算的比例

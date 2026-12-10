@@ -35,6 +35,7 @@ from ..store.models import (
     WakeSignal,
 )
 from .console import DeveloperConsoleManager
+from .energy import local_month_bounds
 from .long_term import LongTermMemoryState
 from .people import AtGateEvaluation, PeopleStateManager
 from .plans import NoteMutationResult, PlanStateManager
@@ -128,32 +129,7 @@ class BotState:
             people=self.people,
         )
 
-        # 将全部 LLM / Embedding 真实 Token 消耗自动记账到 TokenEnergyEngine
-        llm.set_on_usage(self._on_llm_usage)
-
-    def _on_llm_usage(
-        self,
-        role: str,
-        model: str,
-        prompt_tokens: int,
-        cached_tokens: int,
-        completion_tokens: int,
-        reasoning_tokens: int,
-        *,
-        meta: dict[str, Any] | None = None,
-    ) -> None:
-        try:
-            self.psyche.record_llm_usage(
-                role=role,
-                model=model,
-                prompt_tokens=prompt_tokens,
-                cached_tokens=cached_tokens,
-                completion_tokens=completion_tokens,
-                reasoning_tokens=reasoning_tokens,
-                meta=meta,
-            )
-        except Exception:
-            logger.exception("记录 Token 用量异常（已忽略）")
+        self.psyche.energy_engine.bind_client(llm)
 
     # ------------------------------------------------------------------
     # 工具注册入口：统一向 ToolBroker 暴露状态类 Tool
@@ -480,17 +456,17 @@ class BotState:
         ranked = self.rank_unreads_for_wake(unreads, ts)
         top_u, top_roi = ranked[0]
 
+        if self.is_month_budget_exhausted(ts):
+            return False, "month_exhausted", top_u
         if has_admin_dm:
             return True, "admin_dm", top_u
 
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         e_snap = self.psyche.energy_engine.evaluate(ts, is_active=is_active)
 
-        # 电量告急 / 休整充电锁 / 5h 保险丝冷却：冻结所有普通心跳与普通 @ 心跳（仅管理员豁免）
-        if e_snap.tier == "critical" or e_snap.recharging or e_snap.month_exhausted:
-            if e_snap.month_exhausted:
-                tag = "month_exhausted"
-            elif e_snap.window_5h_cooldown:
+        # 拟人休整与 5h 冷却只拦非管理员；月度账本已在上面独立检查。
+        if e_snap.tier == "critical" or e_snap.recharging:
+            if e_snap.window_5h_cooldown:
                 tag = f"window_5h_fuse({e_snap.window_5h_pct:.0f}%->{e_snap.window_5h_exit_pct:.0f}%)"
             elif e_snap.recharging:
                 tag = f"recharging({e_snap.battery_pct:.0f}%->{e_snap.recharge_effective_exit_pct:.0f}%)"
@@ -618,14 +594,18 @@ class BotState:
             return True, f"periodic_cycle({int((ts - rhythm.last_active_cycle_at)//60)}m)", top_u
         return False, "cycle_cooldown", top_u
 
+    def is_month_budget_exhausted(self, now: float | None = None) -> bool:
+        return self.psyche.energy_engine.is_month_budget_exhausted(now)
+
     def run_rest_maintenance(self, now: float | None = None) -> tuple[bool, int]:
-        """检查是否到达休息期维护周期；到达则采样死区自适应控制器、归档淡忘记忆并清理 30 天前 Token 明细。"""
+        """到达维护周期时采样、归档并清理 30 天前且不属于当前自然月的 Token 明细。"""
         ts = now if now is not None else time.time()
         if not self.psyche.should_run_rest_maintenance(ts):
             return False, 0
         self.psyche.sample_adaptive_controllers(ts)
         archived = self.long_term.run_decay_maintenance()
-        self._db.prune_old_token_usage(ts - 30 * 86400.0)
+        _, month_start, _, _ = local_month_bounds(ts)
+        self._db.prune_old_token_usage(min(ts - 30 * 86400.0, month_start))
         return True, archived
 
     def on_session_finished(

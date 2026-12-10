@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from katbot.app import KatBotApp
@@ -2228,7 +2229,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
         try:
-            t0 = time.time()
+            t0 = datetime(2026, 7, 15, 12).timestamp()
             app.state.psyche.energy_engine.adjust_state(battery_pct=20.0, mode="percent", now=t0)
             s0 = app.state.psyche.energy_engine.evaluate(t0)
             s15 = app.state.psyche.energy_engine.evaluate(t0 + 15 * 60)
@@ -2244,11 +2245,12 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 role="main", model="test", prompt_tokens=1_200_000, now=t0 + 60
             )
             s_empty = app.state.psyche.energy_engine.evaluate(t0 + 60)
-            s_later = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600)
+            s_later = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600, is_admin_wake=True)
             self.assertEqual(s_empty.remaining_month, 0.0)
             self.assertEqual(s_later.remaining_month, 0.0)
             self.assertTrue(s_later.month_exhausted)
             self.assertEqual(s_later.tier, "critical")
+            self.assertEqual(s_later.effective_max_steps, 0)
         finally:
             await app.stop()
 
@@ -2510,8 +2512,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
-    async def test_full_state_bundle_v2_export_import_webui_and_cli(self) -> None:
-        """验证 v1.4.0 整机全量记忆与状态包（v2）在 WebUI 与 CLI 下的无损打包导出与覆盖导入。"""
+    async def test_state_bundle_v3_export_import_webui_and_cli(self) -> None:
+        """验证 v3 状态包在 WebUI 与 CLI 下的导出与覆盖恢复（默认恢复用量账本）。"""
         import httpx
 
         from katbot.state.cli import export_memory_data, import_memory_data
@@ -2556,11 +2558,11 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             app.state.roi.record_outcome("group:9911", mood_delta=12.0, effective_tokens=4000.0)
 
             async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
-                # 1. WebUI 一键导出全量 JSON 与 Markdown
+                # 1. WebUI 导出 JSON 状态包与 Markdown 报告
                 r_exp = await client.get("/api/state/export", params={"fmt": "json", "include_usage": "1"})
                 self.assertEqual(r_exp.status_code, 200)
                 bundle = r_exp.json()
-                self.assertEqual(bundle["format_version"], 2)
+                self.assertEqual(bundle["format_version"], 3)
                 self.assertEqual(bundle["bundle_type"], "katbot_state_bundle")
                 self.assertEqual(len(bundle["memories"]), 1)
                 self.assertIsNotNone(bundle["memories"][0]["embedding_b64"])
@@ -2591,7 +2593,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
 
                 r_imp = await client.post(
                     "/api/state/import",
-                    json={"bundle": bundle, "replace": True, "include_usage": True},
+                    json={"bundle": bundle, "replace": True},
                 )
                 self.assertEqual(r_imp.status_code, 200)
                 imp_cnt = r_imp.json()["imported"]
@@ -2601,6 +2603,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(imp_cnt["roi_stats"], 1)
                 self.assertEqual(imp_cnt["feeds"], 1)
                 self.assertGreaterEqual(imp_cnt["psyche"], 2)
+                self.assertEqual(app.db.list_token_usage_rows(), bundle["token_usage"])
 
                 # 校验各状态域无损还原
                 self.assertGreater(app.state.psyche.mood.evaluate().score, 65.0)
@@ -2617,10 +2620,11 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         exp_cnt = export_memory_data(cfg, cli_out, fmt="json", include_inactive=True)
         self.assertEqual(exp_cnt["memories"], 1)
         self.assertEqual(exp_cnt["roi_stats"], 1)
-        imp_res = await import_memory_data(cfg, cli_out, replace=True, include_usage=True)
+        imp_res = await import_memory_data(cfg, cli_out, replace=True)
         self.assertEqual(imp_res["memories"], 1)
         self.assertEqual(imp_res["roi_stats"], 1)
         self.assertEqual(imp_res["feeds"], 1)
+        self.assertEqual(imp_res["usage"], 0)  # 本月已有用量不会重复导入
 
     async def test_v150_ode_cold_start_recovers_hour_energy_smoothly(self) -> None:
         """验证 v1.5.0 线上 ODE 冷启动修复：库里已有历史消耗且无 energy_reservoirs 时，空闲期间能从最近消耗时刻平滑回充而非卡死 0%。"""
@@ -2883,8 +2887,8 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
-    async def test_v150_dual_deadband_adaptive_controllers_webui_and_v2_backup(self) -> None:
-        """验证 v1.5.0 心情与精力双死区负反馈控制器（死区严格零梯度、死区外平滑调节、WebUI 重置与 v2 状态包无损导出导入）。"""
+    async def test_v150_dual_deadband_adaptive_controllers_webui_and_backup(self) -> None:
+        """验证心情与精力自适应控制器、WebUI 重置与状态包往返。"""
         import httpx
 
         cfg = _make_test_config(skills_dir=self._skills_dir, prompts_dir=self._prompts_dir)
@@ -2974,7 +2978,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(ea_tight.at_willingness_mult, 1.0)
             self.assertLess(ea_tight.proactive_pace_mult, 1.0)
 
-            # 6. 验证 v2 状态包完整导出并还原 social_battery / energy_calibration / proactive_state / mood
+            # 6. 状态包导出并还原 social_battery / energy_calibration / proactive_state / mood
             app.state.record_chat_visit("group:1234", now=t0)
             async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
                 ov = (await client.get("/api/overview")).json()

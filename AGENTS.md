@@ -1,4 +1,4 @@
-# KatBot v1.11.0 — Agent 开发交接与项目总览
+# KatBot v1.11.1 — Agent 开发交接与项目总览
 
 > **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前已落地范围及后续计划。具体架构图、表结构与实现细节请直接阅读 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
 
@@ -37,7 +37,9 @@
 
 ---
 
-## 3. v1.11.0 已开发完成的内容清单
+## 3. 功能基线与 v1.11.1 维护约定
+
+v1.11.1 起，发信仅接受可唯一定位的会话，群和好友同号时必须带类型；收包繁忙时有界排队。速览被拒或引用来源、视野不可证时，不把该范围视为已观察。月度硬限额不豁免管理员，按已入账用量阻止新调用。v3 状态包用于恢复其声明的记忆与状态范围，不代替聊天库备份；旧包只支持增量导入。
 
 | 模块 | 关键路径 | 当前已实现能力 |
 | :--- | :--- | :--- |
@@ -46,10 +48,10 @@
 | **单文件存储** | `katbot/store/db.py`, `models.py` | SQLite WAL + 自动列迁移；Append-Only 消息流与游标；中英文 unigram+bigram FTS5；`float32 BLOB` 向量存储；`user_profiles` 群成员档案表；`token_usage` / `token_feeds` / `roi_stats` 账本与 ROI 表；Skim 区间缓存；计划栈；交接状态；会话 `active/left` 状态 |
 | **独立统一状态模块（`BotState`）** | `katbot/state/` (`manager.py`, `console.py`, `energy.py`, `short_term.py`, `plans.py`, `long_term.py`, `people.py`, `psyche.py`, `proactive.py`, `roi.py`, `tools.py`, `cli.py`) | 收口全部状态域：短期记忆截断（`HandoffState`）、上一次唤醒行为（`LastWakeRecord`）、**v1.11.0 优先级+快速时间衰减中期记忆池（默认 8 条/320 字，三档 `low/mid/high` 半衰期衰减，满额自动淘汰最低有效优先级并保护未到点定时提醒，支持 `boost` 续火、`replace`/近似合并及双条件自动晋升长期记忆，直接集成在 `close_session` 与 `send_message` 的 `notes` 参数里实现 0 额外步数维护）**、长期记忆库（**v1.11.0 `memory_person_tags` 多人物标签锚定底层 `user_id` 改名零滞后同步 + 醒来 0-Embedding 在场人物直查与中期池去重 + 远期 RAG `top_k=2`** + CJK FTS5 + **两阶段 Mem0 精确巩固与人物印象增量融合防覆写** + ASC/TTL 衰减维护）、人物印象档案（**v1.11.0 QQ 个人昵称优先初始化 + 撞名附初识群简称/私聊标注** + 全身份层级「私聊 == 群内 `@`」对称权限）、**v1.10.0 解耦双层拟人精力系统（Layer 1 进度归一化月预算 + 5h 弹性保险丝 ⇄ Layer 2 节律耦合社交电量 + 在线单耗自校准 PFM 闭环）** + 心情死区控制器 + 主动挑起话题 + ROI + 统一开发者状态干预管道（`DeveloperConsoleManager`） |
 | **双平面总线、多群并发批处理、拟人延时 Outbox、滚动 Compact 与拟人水群循环** | `katbot/bus.py`, `katbot/transport/outbox.py`, `katbot/runtime/scheduler.py`, `session.py`, `context.py`, `katbot/tools/builtin_chat.py` | **v1.9.0 多群并发批唤醒（`wake_preview_max_chats=3` / 总字数 1,600 硬预算 + `[m1..mN]` 精确引用句柄 + 统一在场人物与并行混合 RAG 印象池，不做群间人格/信息隔离）+ `send_message(messages=[...])` 跨群/跨支线批量发信包 + Plane 1 拟人异步发射队列 `PacedOutbox`（同群错峰、跨群并发、温和极端刷屏保护、真实送达才落盘与记互动锚点）+ `listen_chat` 双轨防退化硬限次（群 1 / 私聊 3）与 `ACTIVE` 攒够未读提前批触发**；**滚动 Compact 定长 4 消息循环（$O(N^2)\to O(N)$）**；**按需单步 Thinking（Step 1 永关）**；每群/每人最近一次互动锚点（0 额外 LLM 调用、自动避重）；`send_message(and_close=true)` 与 `close_session(react=...)` 1 步贴表情/回戳；休息期温和蓄水门槛（`rest_min_unread=2` + `15m` 超时兜底）；社交电量小憩充能锁（`15%→70%`）+ 5h 保险丝冷却锁（`10%→40%`）+ 拟人 `RESTING ⇄ ACTIVE` 水群周期循环 |
-| **内置三台 WebUI（监控台 + 配置台 + 调试台）** | `katbot/webui/` (`server.py`, `console_routes.py`, `dashboard.html`) | 纯标准库 `asyncio` HTTP 服务，默认监听 `127.0.0.1:3090`（内置 CSRF Token/Origin 防护与路径越界 `relative_to` 校验）：**监控台**展示拟人社交电量、5h 弹性保险丝、月度硬预算与进度健康度、PFM 自动推导速率、在线单耗自校准读数、24h 用量/成本柱图、今日精确成本、投喂、交接、**优先级衰减中期记忆池（含热度/续火/`@人物` 标签）**、游标与群 ROI、**同源 RAG 检索与手动逐条作废/彻底删除及一键清理全部人物记忆与档案**、用户批量 6 因子 `@` 拆解与实时轨迹；**配置台**支持热改模型选型、5h/月成本与 PFM 参数、节律、提示词在线编辑、带 `[calibration]` 的配置包管理与事务化 v2 状态包导入导出；**调试台**统一提供心情/社交电量/5h与月偏置/重置单耗校准/投喂/节律/记忆/档案手动变更、可选 `Console Message` 注入与队列撤销及审计日志 |
+| **内置三台 WebUI** | `katbot/webui/` | 监控台查看节律、用量、记忆与会话；配置台热改运行参数、编辑提示词、管理配置包与 v3 状态包；调试台干预状态、处理通知与审计。单管理员使用，默认回环监听。 |
 | **包式提示词体系** | `katbot/prompts/manager.py`, `prompts/Basic/`, `prompts/SleepyCat/` | `Basic` 基础包 + 扩展包自动回退；可选 `pack.toml` 多级 `extends`；`{other.md}` 动态覆盖与 `{Basic/...}` 显式跨包 `super()` 引用；循环检测、热重载、断链自检与内置兜底 |
 | **Skill 与源码扩展** | `katbot/skills/manager.py`, `skills/`, `katbot/capabilities/` | 渐进式披露 Skill + **极简 6 核心工具 Schema（`read_chat`/`send_message`/`listen_chat`/`memory`/`load_skill`/`close_session`，仅 2,966 字符，较旧版 6,441 字符降幅 53.9%，零 Schema 成本兼容旧工具名）** + 精简 `Basic` System Prompt（1,221 字符含开发者身份）；内置 `casual_games`、`self_architecture`、`person_profile`（含 `rename_person`）与 `chat_extras` |
-| **仿真与测试** | `katbot/cli_sim.py`, `tests/` (`test_katbot_core.py`, `test_audit_fixes.py`, `test_developer_console.py`, `test_v170_features.py`, `test_v180_features.py`, `test_v181_features.py`, `test_v182_features.py`, `test_v190_features.py`, `test_v1100_features.py`, `test_v1110_features.py`) | 离线交互式 CLI 仿真器（`--sim` / `--real-llm`）；85 项端到端异步测试全部通过 |
+| **仿真与测试** | `katbot/cli_sim.py`, `tests/` | 离线交互式仿真器（`--sim`）；定向回归覆盖传输收发、会话与引用护栏、月度预算和状态恢复。 |
 
 **当前线上基线**：部署于云主机 `~/QQBot/katbot`（systemd 用户服务 `qqbot-katbot.service`，GitHub `git pull --ff-only` 同步代码，私有 `config.toml`/`models.toml` 留存本机），主/速览/记忆模型为 `qwen3.8-flash`，Embedding 为硅基流动 `BAAI/bge-m3`。
 
@@ -80,7 +82,7 @@
 ## 5. 给后续 Agent 的快速上手命令
 
 ```bash
-# 运行全部 85 项端到端异步测试（零外部网络依赖）
+# 运行离线测试（无需 QQ 或模型 API）
 python -m unittest discover -s tests -v
 
 # 启动离线 CLI 仿真器（--real-llm 可接真实 API）
@@ -89,7 +91,7 @@ python -m katbot.main --sim
 # 热投喂 Token（提高本日限额、提升心情并在下次唤醒通知 Bot，无需停服）
 python -m katbot.main feed 50000 -m "加个鸡腿" -c config.toml
 
-# 整机全量记忆与状态打包导出 / 导入（v2 无损包，CLI 与 WebUI 同源）
+# 导出 / 还原记忆与运行状态（v3 范围声明，CLI 与 WebUI 同源；不含原始聊天记录）
 python -m katbot.main state export -o katbot_state.json -c config.toml
 python -m katbot.main state import katbot_state.json --replace -c config.toml
 

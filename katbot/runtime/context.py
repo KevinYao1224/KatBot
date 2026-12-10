@@ -539,6 +539,7 @@ class WakeContextBuilder:
                 ctx=ctx,
                 now=now,
                 include_msg_handles=True,
+                horizon=self._cfg.horizon,
             )
             chat_blocks.append(f"{header}\n{body}")
 

@@ -9,7 +9,10 @@ import asyncio
 import base64
 import datetime
 import json
+import math
 import time
+from collections import Counter, defaultdict
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +22,27 @@ from ..store.db import KatBotDB, pack_embedding
 from ..store.models import HandoffState, LastWakeRecord, MemoryItem, UserProfile
 from ..utils import format_relative_time
 from .console import DeveloperConsoleManager
+from .energy import TokenEnergyEngine, local_month_bounds
 from .long_term import LongTermMemoryState
 from .people import PeopleStateManager
+from .proactive import ProactiveTopicManager
 from .psyche import PsycheStateManager
+
+
+_STATE_BUNDLE_TYPE = "katbot_state_bundle"
+_STATE_BUNDLE_VERSION = 3
+_STATE_LIST_SECTIONS = ("memories", "plans", "user_profiles", "roi_stats", "token_feeds", "chat_interactions")
+_PSYCHE_KEYS = (
+    "mood", "social_battery", "energy_calibration", "energy_reservoirs", "energy_adaptive",
+    "energy_recharging", "chatter_brake", "proactive_state",
+)
+_USAGE_FIELDS = (
+    "ts", "day_key", "role", "model", "prompt_tokens", "cached_tokens",
+    "completion_tokens", "reasoning_tokens", "effective_tokens",
+)
+_USAGE_CONTEXT_FIELDS = (
+    "session_id", "wake_reason", "step_index", "thinking_enabled", "thinking_requested", "compact_chars",
+)
 
 
 def feed_tokens_cli(
@@ -81,57 +102,54 @@ def export_state_bundle_dict(
     include_usage: bool = True,
     db: KatBotDB | None = None,
 ) -> dict[str, Any]:
-    """将整个机器人的全部记忆与状态一口气打包为无损 JSON 字典（format_version=2，CLI 与 WebUI 共用）。
-
-    包含：长期记忆（含 float32 向量）、计划栈、完整人物档案（含互动与@时间戳）、
-    短期交接、上次唤醒行为、拟人身心状态（心情条 + 四池 ODE 余额 + 防刷屏记录）、
-    ROI 性价比统计、开发者投喂记录、近 30 天 Token 用量账本、会话游标元数据及当前脱敏配置快照。
-    """
-    from ..config_packs import snapshot_config_dict
-
+    """导出指定范围的一致性快照；不包含原始消息、游标、缓存或可应用配置。"""
     own_db = db is None
     conn = db if db is not None else KatBotDB(cfg.db_path)
     try:
+        return _export_state_snapshot(cfg, conn, include_inactive, include_usage)
+    finally:
+        if own_db:
+            conn.close()
+
+
+def _export_state_snapshot(
+    cfg: KatBotConfig, conn: KatBotDB, include_inactive: bool, include_usage: bool
+) -> dict[str, Any]:
+    from ..config_packs import snapshot_config_dict
+
+    with conn.atomic():
         now = time.time()
         status_filter = "all" if include_inactive else "active"
-        mem_rows = conn.list_memories_with_embeddings(status=status_filter, limit=20000)
-        plans = conn.list_all_plans(limit=2000) if include_inactive else conn.list_pending_plans(limit=2000)
-        profiles = conn.list_user_profiles(limit=5000)
-        handoff = conn.load_handoff()
+        mem_rows = conn.list_memories_with_embeddings(status=status_filter, limit=-1)
+        plans = conn.list_all_plans(limit=-1) if include_inactive else conn.list_pending_plans(limit=-1)
+        profiles = conn.list_user_profiles(limit=-1)
+        handoff = conn.load_handoff() if conn.get_state("handoff") is not None else None
         last_wake = conn.load_last_wake()
-        roi_stats = conn.list_roi_stats(limit=5000)
-        feeds = conn.list_recent_feeds(limit=500)
-        usage_rows = (
-            conn.list_token_usage_rows(since_ts=now - 30 * 86400, limit=20000)
-            if include_usage
-            else []
-        )
-        chat_cursors = conn.list_chat_cursor_stats(limit=500)
+        roi_stats = conn.list_roi_stats(limit=-1)
+        feeds = conn.list_recent_feeds(limit=-1)
+        psyche_state = {key: conn.get_state(key) for key in _PSYCHE_KEYS}
+        if not psyche_state["chatter_brake"]:
+            legacy = conn.get_state("homeostasis")
+            if legacy and isinstance(legacy.get("sent_ts"), list):
+                psyche_state["chatter_brake"] = {"sent_ts": legacy["sent_ts"]}
 
-        psyche_state = {
-            "mood": conn.get_state("mood"),
-            "social_battery": conn.get_state("social_battery"),
-            "energy_calibration": conn.get_state("energy_calibration"),
-            "energy_reservoirs": conn.get_state("energy_reservoirs"),
-            "energy_adaptive": conn.get_state("energy_adaptive"),
-            "energy_recharging": conn.get_state("energy_recharging"),
-            "chatter_brake": conn.get_state("chatter_brake"),
-            "proactive_state": conn.get_state("proactive_state"),
-        }
-
-        return {
-            "format_version": 2,
-            "bundle_type": "katbot_state_bundle",
+        bundle = {
+            "format_version": _STATE_BUNDLE_VERSION,
+            "bundle_type": _STATE_BUNDLE_TYPE,
             "exported_at": now,
             "bot_name": cfg.bot.name,
-            "handoff": {
-                "short_term_memo": handoff.short_term_memo,
-                "mood": handoff.mood,
-                "last_focus_chat_id": handoff.last_focus_chat_id,
-                "last_focus_chat_name": handoff.last_focus_chat_name,
-                "verbatim_tail": handoff.verbatim_tail,
-                "updated_at": handoff.updated_at,
-            },
+            "handoff": (
+                {
+                    "short_term_memo": handoff.short_term_memo,
+                    "mood": handoff.mood,
+                    "last_focus_chat_id": handoff.last_focus_chat_id,
+                    "last_focus_chat_name": handoff.last_focus_chat_name,
+                    "verbatim_tail": handoff.verbatim_tail,
+                    "updated_at": handoff.updated_at,
+                }
+                if handoff is not None
+                else None
+            ),
             "last_wake": (
                 {
                     "session_id": last_wake.session_id,
@@ -152,20 +170,7 @@ def export_state_bundle_dict(
             "psyche": psyche_state,
             "roi_stats": roi_stats,
             "token_feeds": list(reversed(feeds)),
-            "token_usage": usage_rows,
-            "chat_cursors": [
-                {
-                    "chat_id": c["chat_id"],
-                    "chat_type": c["chat_type"],
-                    "name": c["name"],
-                    "status": c["status"],
-                    "last_read_seq": c["last_read_seq"],
-                    "latest_seq": c["latest_seq"],
-                    "last_interaction_summary": c.get("last_interaction_summary", ""),
-                    "last_interaction_at": c.get("last_interaction_at", 0.0),
-                }
-                for c in chat_cursors
-            ],
+            "chat_interactions": conn.list_state_chat_interactions(),
             "plans": [
                 {
                     "content": p.content,
@@ -204,9 +209,15 @@ def export_state_bundle_dict(
             "memories": [_serialize_memory(item, emb) for item, emb in mem_rows],
             "config_snapshot": snapshot_config_dict(cfg, db=conn),
         }
-    finally:
-        if own_db:
-            conn.close()
+        if include_usage:
+            bundle["token_usage"] = conn.list_token_usage_rows(limit=-1)
+        sections = (*_STATE_LIST_SECTIONS, "token_usage") if include_usage else _STATE_LIST_SECTIONS
+        bundle["scope"] = {
+            "include_inactive": include_inactive,
+            "include_usage": include_usage,
+            "counts": {section: len(bundle[section]) for section in sections},
+        }
+        return bundle
 
 
 def export_state_markdown(
@@ -215,12 +226,15 @@ def export_state_markdown(
     include_inactive: bool = False,
     db: KatBotDB | None = None,
 ) -> str:
-    """将全量状态与记忆导出为人类可读 Markdown 报告。"""
-    bundle = export_state_bundle_dict(
+    """将声明范围内的记忆与状态导出为人类可读 Markdown 报告。"""
+    return _render_state_markdown(export_state_bundle_dict(
         cfg, include_inactive=include_inactive, include_usage=False, db=db
-    )
+    ))
+
+
+def _render_state_markdown(bundle: dict[str, Any]) -> str:
     now = float(bundle["exported_at"])
-    ho = bundle["handoff"]
+    ho = bundle["handoff"] or {}
     lw = bundle.get("last_wake")
     psy = bundle.get("psyche") or {}
     plans = bundle.get("plans") or []
@@ -229,12 +243,12 @@ def export_state_markdown(
     roi_stats = bundle.get("roi_stats") or []
 
     lines = [
-        f"# KatBot 全量记忆与状态导出 ({datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')})",
+        f"# KatBot 记忆与状态报告 ({datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')})",
         "",
         "## 一、短期交接与上次唤醒（Handoff & LastWake）",
-        f"- 心情标签：{ho['mood']}",
-        f"- 交接备忘：{ho['short_term_memo'] or '(空)'}",
-        f"- 最后聚焦会话：{ho['last_focus_chat_name'] or ho['last_focus_chat_id'] or '(无)'}",
+        f"- 心情标签：{ho.get('mood') or '平静'}",
+        f"- 交接备忘：{ho.get('short_term_memo') or '(空)'}",
+        f"- 最后聚焦会话：{ho.get('last_focus_chat_name') or ho.get('last_focus_chat_id') or '(无)'}",
     ]
     if lw:
         lines.append(
@@ -321,7 +335,7 @@ def export_memory_data(
     include_inactive: bool = False,
     include_usage: bool = True,
 ) -> dict[str, int]:
-    """将全量记忆与状态导出为无损 JSON（v2，含向量/身心/四池/ROI/投喂/档案）或 Markdown。"""
+    """导出声明范围内的 JSON 状态包或 Markdown 报告。"""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if fmt.lower() == "md":
@@ -329,7 +343,7 @@ def export_memory_data(
             cfg, include_inactive=include_inactive, include_usage=False
         )
         out.write_text(
-            export_state_markdown(cfg, include_inactive=include_inactive),
+            _render_state_markdown(bundle),
             encoding="utf-8",
         )
         return {
@@ -344,15 +358,201 @@ def export_memory_data(
     bundle = export_state_bundle_dict(
         cfg, include_inactive=include_inactive, include_usage=include_usage
     )
-    out.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    out.write_text(json.dumps(bundle, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     return {
         "memories": len(bundle["memories"]),
         "plans": len(bundle["plans"]),
         "profiles": len(bundle["user_profiles"]),
         "roi_stats": len(bundle["roi_stats"]),
         "feeds": len(bundle["token_feeds"]),
-        "usage": len(bundle["token_usage"]),
+        "usage": len(bundle.get("token_usage", [])),
     }
+
+
+def _bundle_sections(data: dict[str, Any], replace: bool) -> tuple[int, bool, bool]:
+    if not isinstance(data, dict):
+        raise ValueError("导入的 JSON 顶层必须是对象")
+    version = data.get("format_version", 1)
+    if type(version) is not int or version not in (1, 2, _STATE_BUNDLE_VERSION):
+        raise ValueError("不支持的状态包版本")
+    if data.get("bundle_type", _STATE_BUNDLE_TYPE) != _STATE_BUNDLE_TYPE:
+        raise ValueError("文件不是 KatBot 状态包")
+    if version != _STATE_BUNDLE_VERSION:
+        if replace:
+            raise ValueError("旧状态包可能已截断，只支持增量导入；覆盖还原需要 v3 状态包")
+        known_sections = (*_STATE_LIST_SECTIONS, "handoff", "last_wake", "psyche", "chat_cursors", "token_usage")
+        if not any(key in data for key in known_sections):
+            raise ValueError("旧状态包没有可导入的区段")
+        return version, True, "token_usage" in data
+
+    scope = data.get("scope")
+    if data.get("bundle_type") != _STATE_BUNDLE_TYPE or not isinstance(scope, dict):
+        raise ValueError("缺少 v3 状态包的类型或导出范围")
+    inactive = scope.get("include_inactive")
+    usage = scope.get("include_usage")
+    if type(inactive) is not bool or type(usage) is not bool or usage != ("token_usage" in data):
+        raise ValueError("状态包的导出范围无效")
+    sections = (*_STATE_LIST_SECTIONS, "token_usage") if usage else _STATE_LIST_SECTIONS
+    counts = scope.get("counts")
+    if not isinstance(counts, dict) or set(counts) != set(sections):
+        raise ValueError("状态包缺少完整的区段清单")
+    for key in sections:
+        rows = _rows(data, key)
+        if key not in data or type(counts[key]) is not int or counts[key] != len(rows):
+            raise ValueError(f"状态包区段 {key} 不完整")
+    if not all(key in data for key in ("handoff", "last_wake", "psyche")):
+        raise ValueError("状态包缺少交接、唤醒或身心区段")
+    for key, record_type in (("handoff", HandoffState), ("last_wake", LastWakeRecord)):
+        record = _optional_object(data, key)
+        if record is not None and any(field.name not in record for field in fields(record_type)):
+            raise ValueError(f"状态包区段 {key} 不完整")
+    psyche = _optional_object(data, "psyche")
+    if psyche is None or set(psyche) != set(_PSYCHE_KEYS):
+        raise ValueError("状态包身心区段不完整")
+    for key in _PSYCHE_KEYS:
+        _optional_object(psyche, key)
+    return version, inactive, usage
+
+
+def _rows(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    rows = data.get(key, [])
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError(f"{key} 必须是对象列表")
+    return rows
+
+
+def _optional_object(data: dict[str, Any], key: str) -> dict[str, Any] | None:
+    val = data.get(key)
+    if val is not None and not isinstance(val, dict):
+        raise ValueError(f"{key} 必须是对象或 null")
+    return val
+
+
+def _optional_string(data: dict[str, Any], key: str) -> str | None:
+    val = data.get(key)
+    if val is not None and not isinstance(val, str):
+        raise ValueError(f"{key} 必须是字符串或 null")
+    return val
+
+
+def _array(data: dict[str, Any], key: str) -> list[Any]:
+    val = data.get(key, [])
+    if not isinstance(val, list):
+        raise ValueError(f"{key} 必须是列表")
+    return val
+
+
+def _nonempty(data: dict[str, Any], key: str) -> str:
+    val = data.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{key} 必须是非空字符串")
+    return val
+
+
+def _finite(val: Any) -> float:
+    if isinstance(val, bool):
+        raise ValueError("状态包数值不能是布尔值")
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError("状态包不允许非有限数值")
+    return num
+
+
+def _timestamp(val: Any) -> None:
+    try:
+        datetime.datetime.fromtimestamp(_finite(val))
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError("状态包的时间戳无效") from exc
+
+
+def _reject_nonfinite_json(val: Any) -> None:
+    if isinstance(val, dict):
+        for value in val.values():
+            _reject_nonfinite_json(value)
+    elif isinstance(val, list):
+        for value in val:
+            _reject_nonfinite_json(value)
+    elif isinstance(val, float):
+        _finite(val)
+
+
+def _count(val: Any) -> int:
+    num = int(val)
+    if isinstance(val, bool) or (isinstance(val, float) and val != num) or not 0 <= num < 1 << 63:
+        raise ValueError("计数必须是 SQLite 范围内的非负整数")
+    return num
+
+
+def _flag(val: Any) -> bool:
+    if type(val) not in (bool, int) or val not in (0, 1):
+        raise ValueError("状态包的布尔字段必须是布尔值或 0/1")
+    return bool(val)
+
+
+def _merge_feed_records(conn: KatBotDB, rows: list[dict[str, Any]], *, replace: bool) -> int:
+    if replace:
+        for row in rows:
+            conn.insert_token_feed_raw(row)
+        return len(rows)
+    if not rows:
+        return 0
+    keys = ("day_key", "amount", "mood_bonus", "note", "source", "created_at")
+    existing = defaultdict(list)
+    # 已消耗的记录优先配对，这样旧包不会让已到账的投喂再次生效。
+    for row in sorted(conn.list_recent_feeds(limit=-1), key=lambda r: r["consumed_at"] is not None):
+        existing[tuple(row[key] for key in keys)].append(row)
+    changed = 0
+    for row in sorted(rows, key=lambda r: r["consumed_at"] is None):
+        matches = existing.get(tuple(row[key] for key in keys))
+        if not matches:
+            conn.insert_token_feed_raw(row)
+            changed += 1
+            continue
+        match = matches.pop()
+        if match["consumed_at"] is None and row["consumed_at"] is not None:
+            conn.restore_token_feed_consumption(match["id"], row["consumed_at"])
+            changed += 1
+    return changed
+
+
+def _merge_usage_records(
+    conn: KatBotDB, rows: list[dict[str, Any]], *, legacy: bool, replace: bool, now: float,
+) -> int:
+    earliest = min((row["ts"] for row in rows), default=now)
+    if replace:
+        month_start = local_month_bounds(now)[1]
+        conn.clear_token_usage_before(month_start)
+        earliest = max(earliest, month_start)
+    if not rows:
+        return 0
+    # 旧包没有调用上下文；比较其能表示的字段，避免将同一笔用量重复计账。
+    keys = _USAGE_FIELDS if legacy else (*_USAGE_FIELDS, *_USAGE_CONTEXT_FIELDS)
+    existing = Counter(
+        tuple(row[key] for key in keys)
+        for row in conn.list_token_usage_rows(since_ts=earliest, limit=-1)
+    )
+    added = 0
+    for row in rows:
+        key = tuple(row[k] for k in keys)
+        if existing[key]:
+            existing[key] -= 1
+        else:
+            conn.record_token_usage(**row)
+            added += 1
+    return added
+
+
+def _validate_psyche(cfg: KatBotConfig, conn: KatBotDB, now: float) -> PsycheStateManager:
+    """用实际加载器确认导入的数据可用于启动，不触发运行期评估的持久化副作用。"""
+    try:
+        psyche = PsycheStateManager(conn, cfg.rhythm, cfg.energy, cfg.session, full_cfg=cfg)
+        psyche.mood.evaluate(now)
+        psyche.energy_engine._load_battery(now)
+        psyche.energy_engine.calibrator.snapshot(now)
+        ProactiveTopicManager(conn, cfg.energy, cfg.rhythm)._load()
+    except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+        raise ValueError(f"身心状态无法初始化: {exc}") from exc
+    return psyche
 
 
 async def import_state_bundle_dict(
@@ -366,33 +566,21 @@ async def import_state_bundle_dict(
     include_psyche: bool = True,
     include_roi: bool = True,
     include_feeds: bool = True,
-    include_usage: bool = False,
+    include_usage: bool | None = None,
     db: KatBotDB | None = None,
     app_state: Any = None,
     llm_client: Any = None,
 ) -> dict[str, int]:
-    """从 JSON 字典导入全量记忆与状态（同时兼容 v1 旧备份与 v2 全量状态包，CLI 与 WebUI 共用）。
-
-    事务与校验保证：
-    1. 先完整校验、反序列化全部记录并分批完成可选 `--reembed`（batch_size=32），绝不在解析失败前清空现有库；
-    2. `replace=True` 清空与全部写入包裹在单一 `conn.atomic()` 事务内，任意异常均完整回滚。
-    """
-    if not isinstance(data, dict):
-        raise ValueError("导入的 JSON 顶层必须是对象")
-
+    """导入 v3 状态包；旧包兼容增量导入，不允许覆盖。"""
+    version, include_inactive, has_usage = _bundle_sections(data, replace)
+    restore_usage = has_usage and (replace if include_usage is None else include_usage)
     now = time.time()
 
     # ---------- 阶段 1：预校验与完整解析（不触碰数据库） ----------
-    raw_mems = data.get("memories") or []
-    if not isinstance(raw_mems, list):
-        raise ValueError("memories 字段必须是列表")
+    raw_mems = _rows(data, "memories")
     parsed_mems: list[tuple[MemoryItem, bytes | None, str]] = []
     for m in raw_mems:
-        if not isinstance(m, dict):
-            raise ValueError("memories 中存在非对象条目")
-        content = str(m.get("content") or "").strip()
-        if not content:
-            continue
+        content = _nonempty(m, "content")
         keywords = str(m.get("keywords") or "")
         item = MemoryItem(
             scope_type=str(m.get("scope_type") or "self"),
@@ -400,215 +588,221 @@ async def import_state_bundle_dict(
             category=str(m.get("category") or "fact"),
             content=content,
             keywords=keywords,
-            importance=float(m.get("importance", 0.6)),
-            confidence=float(m.get("confidence", 0.8)),
-            access_count=int(m.get("access_count", 0)),
-            created_at=float(m.get("created_at", now)),
-            last_accessed_at=float(m.get("last_accessed_at", now)),
-            expires_at=float(m["expires_at"]) if m.get("expires_at") is not None else None,
-            status=str(m.get("status") or "active"),
-            person_ids=[str(u).strip() for u in (m.get("person_ids") or []) if str(u).strip()],
+            importance=_finite(m.get("importance", 0.6)),
+            confidence=_finite(m.get("confidence", 0.8)),
+            access_count=_count(m.get("access_count", 0)),
+            created_at=_finite(m.get("created_at", now)),
+            last_accessed_at=_finite(m.get("last_accessed_at", now)),
+            expires_at=_finite(m["expires_at"]) if m.get("expires_at") is not None else None,
+            status=_nonempty(m, "status") if "status" in m else "active",
+            person_ids=[str(u).strip() for u in _array(m, "person_ids") if str(u).strip()],
         )
+        if not include_inactive and item.status != "active":
+            raise ValueError("状态包包含声明范围之外的记忆")
         emb_blob: bytes | None = None
-        if not reembed and m.get("embedding_b64"):
-            raw_b64 = m["embedding_b64"]
+        raw_b64 = m.get("embedding_b64")
+        if raw_b64 is not None:
             if not isinstance(raw_b64, str):
-                raise ValueError("embedding_b64 必须是字符串")
-            emb_blob = base64.b64decode(raw_b64, validate=True)
-        embed_text = f"{content} {keywords.strip()}".strip()
+                raise ValueError("embedding_b64 必须是字符串或 null")
+            emb_blob = base64.b64decode(raw_b64, validate=True) or None
+            if emb_blob is not None and len(emb_blob) % 4:
+                raise ValueError("embedding_b64 不是完整的 float32 向量")
+        embed_text = f"{content} {keywords.strip()}".strip() if reembed else ""
         parsed_mems.append((item, emb_blob, embed_text))
 
     parsed_plans: list[dict[str, Any]] = []
-    if include_plans and data.get("plans") is not None:
-        raw_plans = data.get("plans") or []
-        if not isinstance(raw_plans, list):
-            raise ValueError("plans 字段必须是列表")
-        for p in raw_plans:
-            if not isinstance(p, dict):
-                raise ValueError("plans 中存在非对象条目")
-            p_content = str(p.get("content") or "").strip()
-            if not p_content:
-                continue
+    if include_plans:
+        for p in _rows(data, "plans"):
+            p_content = _nonempty(p, "content")
+            status = _nonempty(p, "status") if "status" in p else "pending"
+            if not include_inactive and status != "pending":
+                raise ValueError("状态包包含声明范围之外的计划")
             parsed_plans.append(
                 {
                     "content": p_content,
-                    "due_at": float(p["due_at"]) if p.get("due_at") is not None else None,
+                    "due_at": _finite(p["due_at"]) if p.get("due_at") is not None else None,
                     "chat_id": str(p["chat_id"]) if p.get("chat_id") is not None else None,
-                    "status": str(p.get("status") or "pending"),
-                    "created_at": float(p["created_at"]) if p.get("created_at") is not None else now,
-                    "base_priority": float(p.get("base_priority", 0.72)),
+                    "status": status,
+                    "created_at": _finite(p["created_at"]) if p.get("created_at") is not None else now,
+                    "base_priority": _finite(p.get("base_priority", 0.72)),
                     "priority_tier": str(p.get("priority_tier") or "mid"),
-                    "last_boosted_at": float(p["last_boosted_at"]) if p.get("last_boosted_at") is not None else None,
-                    "boost_count": int(p.get("boost_count", 0)),
-                    "promoted_to_ltm": bool(p.get("promoted_to_ltm", False)),
-                    "person_ids": [str(u).strip() for u in (p.get("person_ids") or []) if str(u).strip()],
+                    "last_boosted_at": _finite(p["last_boosted_at"]) if p.get("last_boosted_at") is not None else None,
+                    "boost_count": _count(p.get("boost_count", 0)),
+                    "promoted_to_ltm": _flag(p.get("promoted_to_ltm", False)),
+                    "person_ids": [str(u).strip() for u in _array(p, "person_ids") if str(u).strip()],
                 }
             )
 
     parsed_handoff: HandoffState | None = None
-    if include_handoff and isinstance(data.get("handoff"), dict):
-        h = data["handoff"]
-        if h.get("short_term_memo") or h.get("verbatim_tail"):
-            parsed_handoff = HandoffState(
-                short_term_memo=str(h.get("short_term_memo") or ""),
-                mood=str(h.get("mood") or "平静"),
-                last_focus_chat_id=h.get("last_focus_chat_id"),
-                last_focus_chat_name=str(h.get("last_focus_chat_name") or ""),
-                verbatim_tail=list(h.get("verbatim_tail") or []),
-                updated_at=float(h.get("updated_at", now)),
-            )
+    h = _optional_object(data, "handoff") if include_handoff else None
+    if h is not None and (version == _STATE_BUNDLE_VERSION or h.get("short_term_memo") or h.get("verbatim_tail")):
+        tail = _rows(h, "verbatim_tail")
+        for entry in tail:
+            _timestamp(entry.get("created_at", now))
+        parsed_handoff = HandoffState(
+            short_term_memo=str(h.get("short_term_memo") or ""),
+            mood=str(h.get("mood") or "平静"),
+            last_focus_chat_id=_optional_string(h, "last_focus_chat_id"),
+            last_focus_chat_name=str(h.get("last_focus_chat_name") or ""),
+            verbatim_tail=tail,
+            updated_at=_finite(h.get("updated_at", now)),
+        )
 
     parsed_last_wake: LastWakeRecord | None = None
-    if include_handoff and isinstance(data.get("last_wake"), dict):
-        lw = data["last_wake"]
+    lw = _optional_object(data, "last_wake") if include_handoff else None
+    if lw:
         parsed_last_wake = LastWakeRecord(
             session_id=str(lw.get("session_id") or ""),
             wake_reason=str(lw.get("wake_reason") or ""),
             wake_summary=str(lw.get("wake_summary") or ""),
             close_reason=str(lw.get("close_reason") or ""),
-            steps=int(lw.get("steps") or 0),
-            messages_sent=int(lw.get("messages_sent") or 0),
-            focus_chat_id=lw.get("focus_chat_id"),
+            steps=_count(lw.get("steps", 0)),
+            messages_sent=_count(lw.get("messages_sent", 0)),
+            focus_chat_id=_optional_string(lw, "focus_chat_id"),
             focus_chat_name=str(lw.get("focus_chat_name") or ""),
             next_wake_hint=str(lw.get("next_wake_hint") or "normal"),
-            started_at=float(lw.get("started_at") or 0.0),
-            ended_at=float(lw.get("ended_at") or 0.0),
+            started_at=_finite(lw.get("started_at", 0.0)),
+            ended_at=_finite(lw.get("ended_at", 0.0)),
         )
 
-    raw_profiles = data.get("user_profiles") or []
-    if not isinstance(raw_profiles, list):
-        raise ValueError("user_profiles 字段必须是列表")
     parsed_profiles: list[dict[str, Any]] = []
-    for pr in raw_profiles:
-        if not isinstance(pr, dict):
-            raise ValueError("user_profiles 中存在非对象条目")
-        uid = str(pr.get("user_id") or "").strip()
-        if not uid:
-            continue
+    seen_profiles: set[str] = set()
+    for pr in _rows(data, "user_profiles"):
+        uid = _nonempty(pr, "user_id").strip()
+        if uid in seen_profiles:
+            raise ValueError(f"状态包含有重复的人物档案 {uid}")
+        seen_profiles.add(uid)
         parsed_profiles.append(
             {
                 "user_id": uid,
                 "raw_canonical": str(pr.get("canonical_name") or "").strip(),
                 "last_nickname": str(pr.get("last_nickname") or uid),
-                "aliases": [str(a) for a in (pr.get("aliases") or [])],
+                "aliases": [str(a) for a in _array(pr, "aliases")],
                 "impression": str(pr.get("impression") or ""),
                 "familiarity": str(pr.get("familiarity") or "陌生"),
-                "affinity": float(pr.get("affinity", 0.0)),
-                "at_attempt_ts": [float(x) for x in (pr.get("at_attempt_ts") or [])],
-                "at_success_ts": [float(x) for x in (pr.get("at_success_ts") or [])],
+                "affinity": _finite(pr.get("affinity", 0.0)),
+                "at_attempt_ts": [_finite(x) for x in _array(pr, "at_attempt_ts")],
+                "at_success_ts": [_finite(x) for x in _array(pr, "at_success_ts")],
                 "last_interaction_summary": str(pr.get("last_interaction_summary") or ""),
-                "last_interaction_at": float(pr.get("last_interaction_at", 0.0) or 0.0),
+                "last_interaction_at": _finite(pr.get("last_interaction_at", 0.0)),
                 "first_seen_chat_id": str(pr.get("first_seen_chat_id") or ""),
                 "first_seen_chat_name": str(pr.get("first_seen_chat_name") or ""),
-                "updated_at": float(pr.get("updated_at", now)),
+                "updated_at": _finite(pr.get("updated_at", now)),
             }
         )
 
     parsed_psyche: list[tuple[str, dict[str, Any]]] = []
-    if include_psyche and isinstance(data.get("psyche"), dict):
-        psy = data["psyche"]
-        for state_key in (
-            "mood",
-            "social_battery",
-            "energy_calibration",
-            "energy_reservoirs",
-            "energy_adaptive",
-            "energy_recharging",
-            "chatter_brake",
-            "proactive_state",
-        ):
-            val = psy.get(state_key)
-            if isinstance(val, dict):
+    psy = _optional_object(data, "psyche") if include_psyche else None
+    if psy is not None:
+        for state_key in _PSYCHE_KEYS:
+            val = _optional_object(psy, state_key)
+            if val is not None:
+                if state_key == "chatter_brake":
+                    for ts in _array(val, "sent_ts"):
+                        _finite(ts)
+                elif state_key == "proactive_state":
+                    for ts in _array(val, "trigger_ts"):
+                        _timestamp(ts)
+                    for key in ("group_opens", "group_ats"):
+                        for entries in (_optional_object(val, key) or {}).values():
+                            if not isinstance(entries, list):
+                                raise ValueError(f"{key} 必须包含时间戳列表")
+                            for ts in entries:
+                                _finite(ts)
+                _reject_nonfinite_json(val)
                 parsed_psyche.append((state_key, val))
 
     parsed_chat_interactions: list[dict[str, Any]] = []
-    if isinstance(data.get("chat_cursors"), list):
-        for cc in data["chat_cursors"]:
-            if not isinstance(cc, dict) or not cc.get("chat_id"):
-                continue
-            summary = str(cc.get("last_interaction_summary") or "").strip()
-            at_ts = float(cc.get("last_interaction_at") or 0.0)
-            if summary or at_ts > 0:
-                parsed_chat_interactions.append(
-                    {
-                        "chat_id": str(cc["chat_id"]),
-                        "chat_type": str(cc.get("chat_type") or "group"),
-                        "name": str(cc.get("name") or cc["chat_id"]),
-                        "status": str(cc.get("status") or "active"),
-                        "summary": summary,
-                        "at": at_ts,
-                    }
-                )
+    chat_key = "chat_interactions" if version == _STATE_BUNDLE_VERSION else "chat_cursors"
+    seen_chats: set[str] = set()
+    for cc in _rows(data, chat_key):
+        chat_id = _nonempty(cc, "chat_id")
+        if chat_id in seen_chats:
+            raise ValueError(f"状态包含有重复的会话互动 {chat_id}")
+        seen_chats.add(chat_id)
+        summary = str(cc.get("last_interaction_summary") or "")
+        at_ts = _finite(cc.get("last_interaction_at", 0.0))
+        if summary or at_ts != 0:
+            parsed_chat_interactions.append({
+                "chat_id": chat_id,
+                "chat_type": str(cc.get("chat_type") or "group"),
+                "name": str(cc.get("name") or chat_id),
+                "status": str(cc.get("status") or "active"),
+                "last_interaction_summary": summary,
+                "last_interaction_at": at_ts,
+            })
 
     parsed_roi: list[dict[str, Any]] = []
-    if include_roi and isinstance(data.get("roi_stats"), list):
-        for rs in data["roi_stats"]:
-            if not isinstance(rs, dict) or not rs.get("entity_key"):
-                continue
-            parsed_roi.append(
-                {
-                    "entity_key": str(rs["entity_key"]),
-                    "eff_n": float(rs["eff_n"]),
-                    "pos_weight": float(rs["pos_weight"]),
-                    "neg_weight": float(rs["neg_weight"]),
-                    "ema_mood_delta": float(rs["ema_mood_delta"]),
-                    "ema_cost": float(rs["ema_cost"]),
-                    "last_seen_at": float(rs["last_seen_at"]),
-                    "updated_at": float(rs["updated_at"]),
-                }
-            )
-
+    if include_roi:
+        seen_roi: set[str] = set()
+        for rs in _rows(data, "roi_stats"):
+            key = _nonempty(rs, "entity_key")
+            if key in seen_roi:
+                raise ValueError(f"状态包含有重复的 ROI 实体 {key}")
+            seen_roi.add(key)
+            parsed_roi.append({
+                "entity_key": key,
+                **{field: _finite(rs[field]) for field in (
+                    "eff_n", "pos_weight", "neg_weight", "ema_mood_delta", "ema_cost", "last_seen_at", "updated_at",
+                )},
+            })
     parsed_feeds: list[dict[str, Any]] = []
-    if include_feeds and isinstance(data.get("token_feeds"), list):
-        for rec in data["token_feeds"]:
-            if not isinstance(rec, dict):
-                continue
-            amt = int(rec.get("amount") or 0)
-            if amt <= 0:
-                continue
-            parsed_feeds.append(
-                {
-                    "day_key": str(rec.get("day_key") or ""),
-                    "amount": amt,
-                    "mood_bonus": float(rec.get("mood_bonus") or 0.0),
-                    "note": str(rec.get("note") or ""),
-                    "source": str(rec.get("source") or "import"),
-                    "consumed_at": (
-                        float(rec["consumed_at"]) if rec.get("consumed_at") is not None else None
-                    ),
-                    "created_at": float(rec.get("created_at") or now),
-                }
-            )
+    if include_feeds:
+        for rec in _rows(data, "token_feeds"):
+            amt = _count(rec.get("amount", 0))
+            if not amt:
+                raise ValueError("投喂数量必须大于零")
+            consumed = rec.get("consumed_at")
+            parsed_feeds.append({
+                "day_key": _nonempty(rec, "day_key"),
+                "amount": amt,
+                "mood_bonus": _finite(rec.get("mood_bonus", 0.0)),
+                "note": str(rec.get("note") or ""),
+                "source": str(rec.get("source", "import")),
+                "consumed_at": _finite(consumed) if consumed is not None else None,
+                "created_at": _finite(rec["created_at"]),
+            })
 
     parsed_usage: list[dict[str, Any]] = []
-    if include_usage and isinstance(data.get("token_usage"), list):
-        for u in data["token_usage"]:
-            if not isinstance(u, dict):
-                continue
-            eff_tok = float(u.get("effective_tokens") or 0.0)
-            if eff_tok <= 0:
-                continue
-            parsed_usage.append(
-                {
-                    "ts": float(u.get("ts") or now),
-                    "day_key": str(u.get("day_key") or ""),
-                    "role": str(u.get("role") or "main"),
-                    "model": str(u.get("model") or ""),
-                    "prompt_tokens": int(u.get("prompt_tokens") or 0),
-                    "cached_tokens": int(u.get("cached_tokens") or 0),
-                    "completion_tokens": int(u.get("completion_tokens") or 0),
-                    "reasoning_tokens": int(u.get("reasoning_tokens") or 0),
-                    "effective_tokens": eff_tok,
-                }
-            )
+    if restore_usage:
+        for u in _rows(data, "token_usage"):
+            if version == _STATE_BUNDLE_VERSION and (
+                any(key not in u for key in _USAGE_FIELDS) or any(key not in u for key in _USAGE_CONTEXT_FIELDS)
+            ):
+                raise ValueError("Token 用量记录不完整")
+            eff_tok = _finite(u["effective_tokens"])
+            if eff_tok < 0:
+                raise ValueError("Token 用量不能为负数")
+            parsed_usage.append({
+                "ts": _finite(u["ts"]),
+                "day_key": _nonempty(u, "day_key"),
+                "role": str(u.get("role") or "main"),
+                "model": str(u.get("model") or ""),
+                "prompt_tokens": _count(u.get("prompt_tokens", 0)),
+                "cached_tokens": _count(u.get("cached_tokens", 0)),
+                "completion_tokens": _count(u.get("completion_tokens", 0)),
+                "reasoning_tokens": _count(u.get("reasoning_tokens", 0)),
+                "effective_tokens": eff_tok,
+                "session_id": str(u.get("session_id") or ""),
+                "wake_reason": str(u.get("wake_reason") or ""),
+                "step_index": _count(u.get("step_index", 0)),
+                "thinking_enabled": _flag(u.get("thinking_enabled", False)),
+                "thinking_requested": _flag(u.get("thinking_requested", False)),
+                "compact_chars": _count(u.get("compact_chars", 0)),
+            })
 
-    # ---------- 阶段 2：在改动数据库前分批计算 --reembed（batch_size=32） ----------
+    # ---------- 阶段 2：分批嵌入；在替换状态前单独记下本次真实消耗 ----------
     own_llm = reembed and llm_client is None
     llm = llm_client if llm_client is not None else (OpenAICompatibleLLMClient(cfg.llm) if reembed else None)
     own_db = db is None
     conn = db if db is not None else KatBotDB(cfg.db_path)
     try:
         if reembed and llm is not None and parsed_mems:
+            if own_llm:
+                engine = TokenEnergyEngine(
+                    conn, cfg.energy, cfg.session, rhythm_cfg=cfg.rhythm, full_cfg=cfg
+                )
+                engine.bind_client(llm)
             batch_size = 32
             reembedded_mems: list[tuple[MemoryItem, bytes | None, str]] = []
             for start in range(0, len(parsed_mems), batch_size):
@@ -625,30 +819,24 @@ async def import_state_bundle_dict(
         # ---------- 阶段 3：单一原子事务落盘 ----------
         with conn.atomic():
             if replace:
-                conn.clear_memories()
+                conn.clear_memories(active_only=not include_inactive)
                 conn.clear_user_profiles()
+                conn.clear_state_chat_interactions()
                 if include_plans:
-                    conn.clear_plans()
+                    conn.clear_plans(pending_only=not include_inactive)
                 if include_handoff:
                     conn.clear_handoff()
                 if include_psyche:
-                    for k in (
-                        "mood",
-                        "social_battery",
-                        "energy_calibration",
-                        "energy_reservoirs",
-                        "energy_adaptive",
-                        "energy_recharging",
-                        "chatter_brake",
-                        "proactive_state",
-                    ):
+                    for k in (*_PSYCHE_KEYS, "homeostasis"):
                         conn.delete_state(k)
                 if include_roi:
                     conn.clear_roi_stats()
                 if include_feeds:
                     conn.clear_token_feeds()
-                if include_usage:
-                    conn.clear_token_usage()
+
+            for state_key, val in parsed_psyche:
+                conn.set_state(state_key, val)
+            restored_psyche = _validate_psyche(cfg, conn, now) if include_psyche and (replace or parsed_psyche) else None
 
             imported_mems = 0
             for item, emb_blob, _ in parsed_mems:
@@ -707,51 +895,32 @@ async def import_state_bundle_dict(
                 )
                 imported_profiles += 1
 
-            imported_psyche = 0
-            for state_key, val in parsed_psyche:
-                conn.set_state(state_key, val)
-                imported_psyche += 1
-
             for ci in parsed_chat_interactions:
-                conn.upsert_chat(
-                    ci["chat_id"],
-                    ci["chat_type"],
-                    ci["name"],
-                    ci["at"] or now,
-                    preserve_left=True,
-                )
-                if ci["status"] == "left":
-                    conn.mark_chat_left(ci["chat_id"])
-                if ci["summary"]:
-                    conn.update_chat_last_interaction(ci["chat_id"], ci["summary"], ci["at"] or now)
+                conn.restore_state_chat_interaction(ci)
 
             imported_roi = 0
             for rs in parsed_roi:
                 conn.upsert_roi_stat(rs)
                 imported_roi += 1
 
-            imported_feeds = 0
-            for rec in parsed_feeds:
-                conn.insert_token_feed_raw(rec)
-                imported_feeds += 1
+            imported_feeds = _merge_feed_records(conn, parsed_feeds, replace=replace)
+            imported_usage = (
+                _merge_usage_records(
+                    conn, parsed_usage, legacy=version != _STATE_BUNDLE_VERSION, replace=replace, now=time.time()
+                )
+                if restore_usage
+                else 0
+            )
 
-            imported_usage = 0
-            for u in parsed_usage:
-                conn.record_token_usage(**u)
-                imported_usage += 1
-
-        if app_state is not None:
-            try:
-                app_state.psyche.energy_engine._load_chatter()
-            except Exception:
-                pass
+        if app_state is not None and restored_psyche is not None:
+            app_state.psyche.energy_engine._sent_ts = restored_psyche.energy_engine._sent_ts
 
         return {
             "memories": imported_mems,
             "plans": imported_plans,
             "handoff": imported_handoff,
             "profiles": imported_profiles,
-            "psyche": imported_psyche,
+            "psyche": len(parsed_psyche),
             "roi_stats": imported_roi,
             "feeds": imported_feeds,
             "usage": imported_usage,
@@ -774,13 +943,13 @@ async def import_memory_data(
     include_psyche: bool = True,
     include_roi: bool = True,
     include_feeds: bool = True,
-    include_usage: bool = False,
+    include_usage: bool | None = None,
 ) -> dict[str, int]:
-    """从 JSON 备份文件导入全量记忆与状态（兼容 v1 与 v2 格式）。"""
+    """从 JSON 状态包文件导入或覆盖恢复声明范围。"""
     src = Path(input_path)
     if not src.is_file():
         raise FileNotFoundError(f"导入文件不存在: {src}")
-    data = json.loads(src.read_text(encoding="utf-8"))
+    data = json.loads(src.read_text(encoding="utf-8-sig"))
     return await import_state_bundle_dict(
         cfg,
         data,
@@ -879,13 +1048,13 @@ def run_memory_cli(cfg: KatBotConfig, args: Any) -> int:
                 include_psyche=not getattr(args, "no_psyche", False),
                 include_roi=not getattr(args, "no_roi", False),
                 include_feeds=not getattr(args, "no_feeds", False),
-                include_usage=getattr(args, "include_usage", False),
+                include_usage=getattr(args, "include_usage", None),
             )
         )
         print(
             f"导入完成 <- {args.input}（记忆 {res['memories']} 条，档案 {res['profiles']} 人，"
             f"计划 {res['plans']} 条，身心 {res['psyche']} 项，ROI {res['roi_stats']} 条，"
-            f"投喂 {res['feeds']} 条，交接={'已更新' if res['handoff'] else '跳过'}）"
+            f"投喂 {res['feeds']} 条，用量 {res['usage']} 条，交接={'已更新' if res['handoff'] else '无记录'}）"
         )
         return 0
 

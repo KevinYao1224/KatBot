@@ -290,10 +290,10 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ]
         )
-        # Skip background _sync_group_list sleep during test
+        # Skip the connection's real group-list API request in this test.
         with patch.object(tr, "_sync_group_list", return_value=None):
             await tr._handle_connection(fake_ws)
-            await asyncio.sleep(0.05)
+            await tr.stop()
 
         self.assertEqual(received, [])
         self.assertTrue(pending_fut.done())
@@ -313,14 +313,9 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.get_table_counts()["memories"], 1)
 
             # 1. Malformed embedding_b64 must fail BEFORE wiping DB
-            corrupt_bundle = {
-                "format_version": 2,
-                "memories": [
-                    {"content": "合法记忆"},
-                    {"content": "坏向量记忆", "embedding_b64": "!!!NOT_VALID_BASE64!!!"},
-                ],
-            }
-            with self.assertRaises(ValueError):
+            corrupt_bundle = export_state_bundle_dict(cfg, db=db)
+            corrupt_bundle["memories"][0]["embedding_b64"] = "!!!NOT_VALID_BASE64!!!"
+            with self.assertRaisesRegex(ValueError, "base64|Base64|Only"):
                 await import_state_bundle_dict(cfg, corrupt_bundle, replace=True, db=db)
             mems_after_bad = db.list_active_memories(limit=10)
             self.assertEqual(len(mems_after_bad), 1)
@@ -329,6 +324,7 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
             # 2. Mid-transaction DB error must roll back replace=True clears completely
             valid_bundle = export_state_bundle_dict(cfg, db=db)
             valid_bundle["memories"] = [{"content": "新记忆1"}, {"content": "新记忆2"}]
+            valid_bundle["scope"]["counts"]["memories"] = 2
             call_count = 0
             orig_add = db.add_memory_raw
 
@@ -356,10 +352,9 @@ class AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                     batch_sizes.append(len(texts))
                     return [[0.5, 0.5] for _ in texts]
 
-            big_bundle = {
-                "format_version": 2,
-                "memories": [{"content": f"记忆条目 #{i}"} for i in range(70)],
-            }
+            big_bundle = export_state_bundle_dict(cfg, db=db)
+            big_bundle["memories"] = [{"content": f"记忆条目 #{i}"} for i in range(70)]
+            big_bundle["scope"]["counts"]["memories"] = 70
             counts = await import_state_bundle_dict(
                 cfg,
                 big_bundle,

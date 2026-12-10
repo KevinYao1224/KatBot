@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 UsageCallback = Callable[..., None]
+RequestGuard = Callable[[], None]
+
+
+class LLMBudgetExhausted(RuntimeError):
+    """请求尚未发出，本地自然月计费额度已用尽。"""
 
 
 @dataclass(slots=True)
@@ -38,6 +43,15 @@ class BaseLLMClient(ABC):
     """多模型路由网关基类（role 支持 'main' / 'skim' / 'memory' / 'embedding'）。"""
 
     _on_usage: UsageCallback | None = None
+    _request_guard: RequestGuard | None = None
+
+    def set_request_guard(self, guard: RequestGuard) -> None:
+        """由应用绑定账本；真实客户端在发送每个上游请求前执行。"""
+        self._request_guard = guard
+
+    def _check_request_guard(self) -> None:
+        if self._request_guard is not None:
+            self._request_guard()
 
     def set_on_usage(self, callback: UsageCallback | None) -> None:
         """注册轻量 Token 用量回调。"""

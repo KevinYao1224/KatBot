@@ -207,8 +207,8 @@ class CognitiveScheduler:
                 except Exception:
                     logger.exception("休息期扩展维护钩子执行失败")
 
-        # 2. 深夜睡眠态下，不因到点计划或普通闲聊心跳唤醒
-        if self._state.is_sleeping():
+        # 财务耗尽仅跳过唤醒；上述本地维护照常，也不消耗到点提醒的重试次数。
+        if self._state.is_sleeping() or self._state.is_month_budget_exhausted():
             return None
 
         # 3. 检查 BotState 计划栈是否有到点小计划（指数退避防死循环 + 电量告急延后）

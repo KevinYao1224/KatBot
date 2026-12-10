@@ -20,7 +20,7 @@ from typing import Any
 
 from ..bus import AsyncEventBus
 from ..config import KatBotConfig
-from ..llm.base import BaseLLMClient
+from ..llm.base import BaseLLMClient, LLMBudgetExhausted
 from ..prompts.manager import PromptManager
 from ..state.manager import BotState
 from ..store.models import SessionClosedEvent, WakeReason, WakeSignal
@@ -83,6 +83,9 @@ class AgentSessionRunner:
     ) -> SessionOutcome:
         session_id = f"sess_{uuid.uuid4().hex[:8]}"
         started_at = time.time()
+        if self._state.is_month_budget_exhausted(started_at):
+            return SessionOutcome(session_id, 0, 0, "month_exhausted", "rest", None)
+
         ctx = ToolExecutionContext(session_id=session_id, started_at=started_at)
 
         self._bus.pop_notices()
@@ -378,6 +381,8 @@ class AgentSessionRunner:
             close_reason = "cancelled"
             cancelled = True
             raise
+        except LLMBudgetExhausted:
+            close_reason = "month_exhausted"
         except Exception:
             logger.exception("Agent Session %s 执行异常，将强制保存交接并退出", session_id)
             close_reason = "error"

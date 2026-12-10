@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _DASHBOARD_PATH = Path(__file__).resolve().parent / "dashboard.html"
+# 导出的 JSON 需能放进 WebUI 导入请求，预留开关及 JSON 包装所需字节。
+_STATE_IMPORT_MAX_BYTES = 20 * 1024 * 1024
+_STATE_IMPORT_ENVELOPE_BYTES = 1024
 
 _STATUS_TEXT = {
     200: "OK",
@@ -45,6 +48,7 @@ _STATUS_TEXT = {
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
+    413: "Content Too Large",
     500: "Internal Server Error",
 }
 
@@ -260,8 +264,11 @@ class WebUIServer:
                 if csrf_err is not None:
                     await self._write_json(writer, 403, {"error": csrf_err})
                     return
-                max_body = 20 * 1024 * 1024 if path == "/api/state/import" else 512 * 1024
+                max_body = _STATE_IMPORT_MAX_BYTES if path == "/api/state/import" else 512 * 1024
                 if content_length > max_body:
+                    if path == "/api/state/import":
+                        await self._write_json(writer, 413, {"error": "状态包过大，请使用 CLI katbot state import 导入。"})
+                        return
                     await self._write_json(
                         writer, 400, {"error": f"Request body too large (max {max_body} bytes)"}
                     )
@@ -596,23 +603,26 @@ class WebUIServer:
                 return
 
             if path == "/api/state/import":
-                bundle = payload.get("bundle") if isinstance(payload.get("bundle"), dict) else payload
+                bundle = payload.get("bundle", payload)
+                options: dict[str, bool | None] = {}
+                for key in ("replace", "include_plans", "include_handoff", "include_psyche",
+                            "include_roi", "include_feeds", "include_usage"):
+                    if key not in payload:
+                        continue
+                    val = payload[key]
+                    if type(val) is not bool and not (key == "include_usage" and val is None):
+                        await self._write_json(writer, 400, {"error": f"{key} 必须是布尔开关"})
+                        return
+                    options[key] = val
                 try:
                     counts = await import_state_bundle_dict(
                         self._app.cfg,
                         bundle,
-                        replace=bool(payload.get("replace", False)),
-                        reembed=False,
-                        include_plans=bool(payload.get("include_plans", True)),
-                        include_handoff=bool(payload.get("include_handoff", True)),
-                        include_psyche=bool(payload.get("include_psyche", True)),
-                        include_roi=bool(payload.get("include_roi", True)),
-                        include_feeds=bool(payload.get("include_feeds", True)),
-                        include_usage=bool(payload.get("include_usage", False)),
+                        **options,
                         db=self._app.db,
                         app_state=self._app.state,
                     )
-                except Exception as exc:
+                except (TypeError, ValueError, KeyError, OverflowError) as exc:
                     await self._write_json(writer, 400, {"error": f"状态包导入失败: {exc}"})
                     return
                 await self._write_json(writer, 200, {"ok": True, "imported": counts})
@@ -783,6 +793,9 @@ class WebUIServer:
 
         if path == "/api/state/export":
             fmt = (query.get("fmt") or ["json"])[0].strip().lower()
+            if fmt not in ("json", "md"):
+                await self._write_json(writer, 400, {"error": "导出格式必须是 json 或 md"}, head_only=head_only)
+                return
             include_inactive = (query.get("include_inactive") or ["1"])[0] not in ("0", "false", "no")
             include_usage = (query.get("include_usage") or ["1"])[0] not in ("0", "false", "no")
             ts_tag = time.strftime("%Y%m%d_%H%M%S")
@@ -809,7 +822,14 @@ class WebUIServer:
                 include_usage=include_usage,
                 db=self._app.db,
             )
-            body = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+            body = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            if len(body) > _STATE_IMPORT_MAX_BYTES - _STATE_IMPORT_ENVELOPE_BYTES:
+                await self._write_json(
+                    writer, 413,
+                    {"error": "完整状态包超过 WebUI 导入上限，未生成截断包。请使用 CLI katbot state export 与 import。"},
+                    head_only=head_only,
+                )
+                return
             await self._write_response(
                 writer,
                 200,

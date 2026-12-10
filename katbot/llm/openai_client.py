@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from ..config import LLMConfig
-from .base import BaseLLMClient, LLMResponse, ToolCall
+from .base import BaseLLMClient, LLMBudgetExhausted, LLMResponse, ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +97,39 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
                 effort = "low"
             payload["reasoning_effort"] = effort if think_flag else "none"
 
+        self._check_request_guard()
         client = self._ensure_client()
         resp = await client.post(
             url, headers=headers, json=payload, timeout=route.timeout_sec or 60.0
         )
         resp.raise_for_status()
         data = resp.json()
+
+        usage_raw = data.get("usage") or {}
+        prompt_details = usage_raw.get("prompt_tokens_details") or {}
+        completion_details = usage_raw.get("completion_tokens_details") or {}
+        prompt_tokens = int(usage_raw.get("prompt_tokens") or 0)
+        cached_tokens = int(
+            prompt_details.get("cached_tokens")
+            or usage_raw.get("prompt_cache_hit_tokens")
+            or 0
+        )
+        completion_tokens = int(usage_raw.get("completion_tokens") or 0)
+        reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
+
+        meta_out = dict(usage_meta or {})
+        if "thinking_enabled" not in meta_out:
+            meta_out["thinking_enabled"] = bool(think_flag) if think_flag is not None else (reasoning_tokens > 0)
+
+        self._emit_usage(
+            role=role,
+            model=route.model,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            meta=meta_out,
+        )
 
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
@@ -130,32 +157,6 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
                     arguments=args,
                 )
             )
-
-        usage_raw = data.get("usage") or {}
-        prompt_details = usage_raw.get("prompt_tokens_details") or {}
-        completion_details = usage_raw.get("completion_tokens_details") or {}
-        prompt_tokens = int(usage_raw.get("prompt_tokens") or 0)
-        cached_tokens = int(
-            prompt_details.get("cached_tokens")
-            or usage_raw.get("prompt_cache_hit_tokens")
-            or 0
-        )
-        completion_tokens = int(usage_raw.get("completion_tokens") or 0)
-        reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
-
-        meta_out = dict(usage_meta or {})
-        if "thinking_enabled" not in meta_out:
-            meta_out["thinking_enabled"] = bool(think_flag) if think_flag is not None else (reasoning_tokens > 0)
-
-        self._emit_usage(
-            role=role,
-            model=route.model,
-            prompt_tokens=prompt_tokens,
-            cached_tokens=cached_tokens,
-            completion_tokens=completion_tokens,
-            reasoning_tokens=reasoning_tokens,
-            meta=meta_out,
-        )
 
         return LLMResponse(
             content=str(msg.get("content") or ""),
@@ -191,6 +192,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             payload["dimensions"] = route.dimensions
 
         try:
+            self._check_request_guard()
             client = self._ensure_client()
             resp = await client.post(
                 url, headers=headers, json=payload, timeout=route.timeout_sec or 30.0
@@ -208,6 +210,8 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
             vectors = [list(map(float, item["embedding"])) for item in items if "embedding" in item]
             return vectors if len(vectors) == len(texts) else None
+        except LLMBudgetExhausted:
+            return None
         except Exception as exc:
             logger.warning("Embedding 接口调用失败，自动降级为纯 FTS5 检索: %s", exc)
             return None

@@ -1,4 +1,4 @@
-# KatBot `v1.11.0`
+# KatBot `v1.11.1`
 
 一个独立、极简、拟人化、非工具向的实验性 QQ 机器人运行时（Python `asyncio` + 单文件 SQLite WAL）。
 
@@ -24,7 +24,7 @@ KatBot 不采用“收到一条消息就回一条”的传统被动客服管线�
 7. **包式提示词扩展体系与多源模型路由**：`prompts/Basic/` 提供全套默认基础包，新人格只需新建扩展包目录（如 `prompts/SleepyCat/`）覆写局部文件，未写部分自动回退 `Basic`，并支持 `{Basic/...}` 跨包继承引用与热重载；`models.toml`（已入 `.gitignore`）独立管理模型供应商密钥。
 8. **内置三台 WebUI（监控台 + 配置台 + 调试台，`katbot/webui/`）与可分享配置包（`configs/`）**：纯 Python 标准库 `asyncio` 实现（零新增依赖），默认监听 `127.0.0.1:3090`（内置 CSRF 与路径越界防护，推荐 SSH 端口转发拉回本地：`ssh -L 3090:127.0.0.1:3090 ubuntu@<host>`）：
    - **监控台**：实时查看身心节律、四池连续 ODE 精力与 24h 用量/成本柱图、今日精确成本拆解、连续心情条与死区增益、交互式「投喂 Token」、短期交接、计划栈、会话游标与群 ROI、长期记忆浏览与同源 RAG 搜索、用户画像与 6 因子 `@` 门控拆解、实时 CoT/Tool 轨迹；
-   - **配置台**：按模块热编辑并持久化（`<data_dir>/runtime_config.toml`，绝不触碰或泄露 `models.toml` API 密钥）——涵盖**模型选择与定价查看**、**成本控制（四池 ODE 实时金额与不等式校验）**、**活跃与节律指标**、**人格提示词包在线切换/编辑/新建**、**可分享配置包管理（`configs/` 继承与 `.toml`/`.json` 导入导出）**以及**整机全量记忆与状态包（v2 无损原子事务）一键导入导出**；
+   - **配置台**：热改模型、成本、节律和人格配置，导入导出可分享配置包，以及可事务还原的机器人状态包。运行配置写入 `<data_dir>/runtime_config.toml`，不修改 `models.toml`；
    - **调试台（Developer Debug Console）**：基于统一的 `DeveloperConsoleManager` 抽象（`console_events` 审计表与待送达队列），支持开发者手动调整心情/死区参数、四池精力余额、投喂 Token、长期记忆（增/改/软硬删）、人物档案/好感/`@`惩罚、强切节律，并可按需选择静默生效或向 AI 下次唤醒注入 `Console Message`（支持立即唤醒与队列撤销）。
 9. **源码级轻量扩展**：无需插件打包规范，继承 `Capability`（见 `katbot/capabilities/fun_dice.py`）并在 `KatBotApp` 注册即可独立扩展。
 
@@ -60,16 +60,20 @@ python -m katbot.main --sim --config config.toml --real-llm
    python -m katbot.main -c config.toml
    ```
 
+**部署边界：** WebUI 是单人管理台，不是带登录保护的公共服务。保持 WebUI 和 OneBot 回环监听，通过 SSH 隧道访问管理台，并为 OneBot 配置令牌。只应用信任的配置包：提示词入口及其引用的文件会进入模型请求，不要把密钥、私有配置、日志或备份放进提示词目录，也不要将提示词入口指向这些文件。
+
 ### 3. 记忆与人物档案管理命令（查看 / 导出 / 导入 / 清空）
 
 - `list`、`profiles` 与 `export` 基于 SQLite WAL 并发读，**服务运行中可直接执行，无需停服**；
 - `clear` 与 `import --replace` **建议先停止服务**，避免运行中 Session 结束时把旧交接或后台巩固结果回写进来。
+- v3 状态包声明导出的范围；覆盖恢复按该范围执行，旧版或没有完整范围声明的包只可增量导入。状态包不含原始消息，迁机或升级前另做 SQLite 一致性备份，密钥单独保管。
+- 月度额度按本地自然月已入账的等效 Token 计算；触顶后管理员唤醒也不会发起新的付费请求。已发出的请求仍可能产生用量；需要金额硬上限时，请在供应商侧另设限额。
 
 ```bash
 # 给 Bot 热投喂 Token（提高本日限额、小幅增加心情，下次唤醒时 Bot 会收到特殊通知；无需停服）
 python -m katbot.main feed 50000 -m "晚上加个鸡腿" -c config.toml
 
-# 一键打包导出/导入整个机器人的全部记忆与状态（v2 全量包：含向量、档案、计划、交接、心情、四池、ROI、投喂与用量）
+# 导出/还原机器人记忆与运行状态；不是整库备份（不含原始聊天消息与部署密钥）
 python -m katbot.main state export -o katbot_state.json -c config.toml
 python -m katbot.main state import katbot_state.json --replace -c config.toml
 

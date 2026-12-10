@@ -2,7 +2,7 @@
 1. 优先级衰减中期记忆池（8条上限、三档半衰期衰减、满额自动淘汰最低优先级、定时提醒保护、boost 续火、replace/去重、双条件自动晋升长期记忆）；
 2. close_session 与 send_message(..., and_close=True) 0 额外步数内联 notes 参数维护中期记忆池；
 3. 人物标签锚定底层 user_id（多人物标签、改名自动同步、0-Embedding 醒来在场人物直查、与中期池去重、check_person 联合展示）；
-4. QQ 个人昵称优先 + 撞名初识群简称/私聊标注（含 first_seen_chat 持久化与 v2 状态包往返）；
+4. QQ 个人昵称优先 + 撞名初识群简称/私聊标注（含 first_seen_chat 持久化与状态包往返）；
 5. 后台巩固增量融合 user_profiles.impression（传入旧画像防止盲目覆写）+ 多人物标签解析；
 6. WebUI 手动删除 RAG 条目（POST /api/memories/delete 作废/硬删同步清理 FTS5 与标签）与一键清空全部人物记忆及档案（POST /api/memories/purge_person）；
 7. v1.11.0 版本号、Core Schema / Basic System Prompt 预算与配置包往返。
@@ -19,7 +19,6 @@ from typing import Any
 
 import httpx
 
-from katbot import __version__
 from katbot.app import KatBotApp
 from katbot.config import KatBotConfig
 from katbot.config_packs import ConfigPackManager
@@ -324,7 +323,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Rust CLI 工具", card)
             self.assertEqual(app.db.get_memory(mem.id).person_ids, ["5001", "5002"])
 
-            # v2 状态包完整往返 person_ids、first_seen_chat_name 与中期池优先级
+            # 状态包完整往返 person_ids、first_seen_chat_name 与中期池优先级
             bundle = export_state_bundle_dict(cfg, include_inactive=True, db=app.db)
             cfg2 = _make_v1110_config(self._tmp_dir / "t3_import", self._repo_root)
             await import_state_bundle_dict(cfg2, bundle, replace=True)
@@ -530,9 +529,8 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             await server.stop()
             await app.stop()
 
-    async def test_6_v1110_version_budgets_and_config_pack_roundtrip(self) -> None:
-        """验证 v1.11.0 版本号、Core Schema (<3000) / Basic Prompt (<1250) 预算与新版记忆配置包往返。"""
-        self.assertEqual(__version__, "1.11.0")
+    async def test_6_v1110_budgets_and_config_pack_roundtrip(self) -> None:
+        """验证 Core Schema / Basic Prompt 预算与记忆配置包往返。"""
         cfg = _make_v1110_config(self._tmp_dir / "t6", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         try:

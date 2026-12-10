@@ -541,7 +541,7 @@
     <button class="tab" data-tab="cfg-rhythm">活跃与节律指标</button>
     <button class="tab" data-tab="cfg-prompts">人格与提示词包</button>
     <button class="tab" data-tab="cfg-packs">配置包管理 · 导出分享</button>
-    <button class="tab" data-tab="cfg-backup">全量记忆与状态备份</button>
+    <button class="tab" data-tab="cfg-backup">记忆与状态备份</button>
   </nav>
 
   <nav class="tabs" id="tabs-debug" style="display:none">
@@ -966,50 +966,57 @@
       </div>
     </section>
 
-    <!-- CFG TAB 6: Full State & Memory Bundle Export / Import -->
+    <!-- CFG TAB 6: State snapshot export / import -->
     <section class="panel" id="panel-cfg-backup">
       <div class="grid-2">
         <div class="card">
           <div class="card-title">
-            <span>一键打包导出整个机器人的记忆与状态（v2 全量包）</span>
+            <span>导出记忆与状态快照（v3）</span>
             <span class="badge b-green">与 CLI katbot state 同源</span>
           </div>
           <div class="tail-item" style="margin-bottom:12px;font-size:12.5px">
-            <strong>导出包含的全部内部状态：</strong>
+            <strong>状态包范围：</strong>
             <div class="muted" style="margin-top:4px">
-              ① 全部长期记忆（含 float32 语义向量） · ② 全部群成员档案（唯一称呼/好感/互动与@时间戳） · ③ 待办与历史计划栈 · ④ 短期交接备忘与原话尾巴 · ⑤ 上次唤醒记录 · ⑥ 连续心情条、拟人社交电量、在线单耗自校准与 15m 刹车 · ⑦ 全部群/用户 ROI 性价比统计 · ⑧ 开发者投喂与近 30 天 Token 用量账本 · ⑨ 会话游标与脱敏配置快照（含 [calibration] 先验）。
+              包含长期记忆（含向量）、人物档案、计划、短期交接、上次唤醒、身心状态、ROI、投喂与会话互动摘要。脱敏配置仅供参考，不会应用；不含原始消息、游标或缓存。
             </div>
           </div>
           <div class="row" style="margin-bottom:12px">
             <label class="toggle-label"><input type="checkbox" id="exp-state-inactive" checked /> 包含已归档/失效记忆与历史计划</label>
-            <label class="toggle-label"><input type="checkbox" id="exp-state-usage" checked /> 包含近 30 天 Token 用量账本</label>
+            <label class="toggle-label"><input type="checkbox" id="exp-state-usage" checked /> 包含全部 Token 用量账本</label>
           </div>
           <div class="row">
-            <button class="btn btn-primary" id="btn-export-state-json">打包下载全量无损状态包 (.json)</button>
+            <button class="btn btn-primary" id="btn-export-state-json">下载状态包 (.json)</button>
             <button class="btn" id="btn-export-state-md">导出可读记忆状态报告 (.md)</button>
           </div>
+          <div id="toast-state-export" class="feed-toast"></div>
           <div class="muted" style="font-size:12px;margin-top:10px">
-            命令行等价指令：<span class="mono">python -m katbot.main state export -o katbot_state.json -c config.toml</span>
+            命令行：<span class="mono">katbot state export -o katbot_state.json --include-inactive</span>（超过 WebUI 的大小上限时，请使用 CLI）
           </div>
         </div>
 
         <div class="card">
           <div class="card-title">
-            <span>一键导入整机记忆与状态包（兼容 v1 / v2 格式）</span>
-            <span class="badge b-amber">支持热导入</span>
+            <span>导入记忆与状态包</span>
+            <span class="badge b-amber">v1/v2 包仅支持增量导入</span>
           </div>
           <div class="search-bar" style="margin-bottom:10px">
             <input type="file" id="import-state-file" accept=".json" />
             <span id="import-state-preview" class="muted mono" style="font-size:12px">请选择导出的 .json 状态包</span>
           </div>
           <div class="form-grid" style="margin-bottom:10px">
-            <label class="field-check"><input type="checkbox" id="imp-state-replace" /> <strong>覆盖还原</strong>（先清空现有状态再导入；不勾选为增量合并）</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-replace" /> <strong>覆盖还原</strong>（仅覆盖 v3 包声明且已勾选的范围；不勾选为增量导入）</label>
             <label class="field-check"><input type="checkbox" id="imp-state-plans" checked /> 导入计划栈（Plans）</label>
             <label class="field-check"><input type="checkbox" id="imp-state-handoff" checked /> 导入短期交接与上次唤醒</label>
             <label class="field-check"><input type="checkbox" id="imp-state-psyche" checked /> 导入心情条、社交电量与在线单耗自校准</label>
             <label class="field-check"><input type="checkbox" id="imp-state-roi" checked /> 导入群/用户 ROI 统计</label>
             <label class="field-check"><input type="checkbox" id="imp-state-feeds" checked /> 导入投喂记录</label>
-            <label class="field-check"><input type="checkbox" id="imp-state-usage" /> 同时导入历史 Token 用量账本</label>
+            <label class="field"><span>Token 用量（保留本月已有账目）</span>
+              <select id="imp-state-usage">
+                <option value="auto">覆盖时恢复，增量时跳过</option>
+                <option value="yes">导入包内用量</option>
+                <option value="no">跳过用量</option>
+              </select>
+            </label>
           </div>
           <div class="sub-actions">
             <span class="muted" style="font-size:12px">命令行等价：<span class="mono">katbot state import backup.json --replace</span></span>
@@ -1103,7 +1110,7 @@
         <div class="form-grid" style="margin-bottom:10px">
           <div class="field"><label>拟人社交电量 (0-100%，留空不改)</label><input type="number" id="dbg-en-battery" step="5" min="0" max="100" placeholder="例如 85" /></div>
           <div class="field"><label>5h 弹性保险丝窗口 (留空不改)</label><input type="number" id="dbg-en-5h" step="any" placeholder="按所选模式输入" /></div>
-          <div class="field"><label>月硬性预算余量偏置 (留空不改)</label><input type="number" id="dbg-en-month" step="any" placeholder="按所选模式输入" /></div>
+          <div class="field"><label>月预算余量（只能收紧原额度，留空不改）</label><input type="number" id="dbg-en-month" step="any" placeholder="按所选模式输入" /></div>
         </div>
         <div class="search-bar" style="margin-bottom:6px">
           <label class="toggle-label"><input type="checkbox" id="dbg-en-notify" /> 通知 AI（Console Message）</label>
@@ -1223,7 +1230,7 @@
       promptsState: null,
       selectedPromptPack: null,
       selectedPromptPath: null,
-      pendingStateBundle: null,
+      pendingStateFile: null,
       memories: [],
       users: [],
       selectedUserId: null,
@@ -1368,7 +1375,7 @@
         : '<span class="badge b-green">生理主导</span>';
       let rechargePill = `<div class="kpi-sub" style="margin-top:5px">小憩锁 ≤ ${e.recharge_enter_pct ?? 15}% → ≥ ${e.recharge_exit_pct ?? 70}% · 5h保险丝 ≤ ${e.window_5h_enter_pct ?? 10}% → ≥ ${e.window_5h_exit_pct ?? 40}%</div>`;
       if (e.month_exhausted) {
-        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(239,68,68,0.16);color:#f87171">⛔ 本月硬预算已耗尽（仅开发者应急通道放行）</div>`;
+        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(239,68,68,0.16);color:#f87171">⛔ 本月预算已用尽，暂停发起所有计费模型请求</div>`;
       } else if (e.window_5h_cooldown) {
         rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.16);color:#fbbf24">⚡ 5h 保险丝冷却中：${win5hPct}% → ${e.window_5h_exit_pct}% 解锁（仅开发者可唤醒）</div>`;
       } else if (e.recharging) {
@@ -1995,14 +2002,18 @@
       el.textContent = msg;
     }
 
-    async function postJson(url, bodyObj) {
+    function postJson(url, bodyObj) {
+      return postJsonBody(url, JSON.stringify(bodyObj));
+    }
+
+    async function postJsonBody(url, body) {
       const resp = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-KatBot-CSRF': getCsrfToken(),
         },
-        body: JSON.stringify(bodyObj),
+        body,
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -2103,8 +2114,8 @@
     }
 
     const ENERGY_FIELDS = [
-      { k: 'enabled', label: '启用拟人社交电量与 5h/月配额引擎', type: 'bool' },
-      { k: 'monthly_effective_budget', label: '月度硬总额度 (HARD eff Token)', type: 'int', step: 500000 },
+      { k: 'enabled', label: '启用拟人社交电量与 5h 保险丝（不影响月预算）', type: 'bool' },
+      { k: 'monthly_effective_budget', label: '本地自然月额度（等效 Token）', type: 'int', step: 500000 },
       { k: 'window_5h_budget', label: '5h 保险丝基准额度 (0=自动推导)', type: 'int', step: 50000 },
       { k: 'window_5h_ratio', label: '5h 窗口自动推导占比 (×剩余日均)', type: 'float', step: 0.05 },
       { k: 'window_5h_enter_pct', label: '5h 保险丝进冷却阈值 (%)', type: 'float', step: 5 },
@@ -2948,11 +2959,27 @@
       }
     };
 
-    // 全量记忆与状态包导出与导入
-    $('btn-export-state-json').onclick = () => {
+    // 记忆与状态包导出与导入
+    $('btn-export-state-json').onclick = async () => {
+      const button = $('btn-export-state-json');
       const incInact = $('exp-state-inactive').checked ? '1' : '0';
       const incUsage = $('exp-state-usage').checked ? '1' : '0';
-      window.location.href = `/api/state/export?fmt=json&include_inactive=${incInact}&include_usage=${incUsage}`;
+      button.disabled = true;
+      try {
+        const resp = await fetch(`/api/state/export?fmt=json&include_inactive=${incInact}&include_usage=${incUsage}`);
+        if (!resp.ok) throw new Error((await resp.json()).error || `HTTP ${resp.status}`);
+        const url = URL.createObjectURL(await resp.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = resp.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || 'katbot_state.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('toast-state-export', true, '状态包已生成。');
+      } catch (e) {
+        showToast('toast-state-export', false, e.message);
+      } finally {
+        button.disabled = false;
+      }
     };
     $('btn-export-state-md').onclick = () => {
       const incInact = $('exp-state-inactive').checked ? '1' : '0';
@@ -2960,45 +2987,59 @@
     };
     $('import-state-file').onchange = async (ev) => {
       const file = ev.target.files && ev.target.files[0];
+      state.pendingStateFile = null;
+      const preview = $('import-state-preview');
+      preview.textContent = '请选择导出的 .json 状态包';
       if (!file) return;
       try {
+        if (file.size >= 20 * 1024 * 1024) throw new Error('状态包过大，请使用 CLI katbot state import。');
+        const prefix = new Uint8Array(await file.slice(0, 3).arrayBuffer());
+        const body = prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf ? file.slice(3) : file;
         const parsed = JSON.parse(await file.text());
-        state.pendingStateBundle = parsed;
-        const mCnt = (parsed.memories || []).length;
-        const pCnt = (parsed.user_profiles || []).length;
-        const plCnt = (parsed.plans || []).length;
-        const rCnt = (parsed.roi_stats || []).length;
-        $('import-state-preview').textContent = `已加载 v${parsed.format_version || 1} 包：记忆 ${mCnt} · 档案 ${pCnt} · 计划 ${plCnt} · ROI ${rCnt}`;
+        if (ev.target.files[0] !== file) return;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('状态包必须是 JSON 对象。');
+        state.pendingStateFile = { body, version: parsed.format_version ?? 1 };
+        const count = key => Array.isArray(parsed[key]) ? parsed[key].length : 0;
+        preview.textContent = `v${state.pendingStateFile.version} · 记忆 ${count('memories')} · 档案 ${count('user_profiles')} · 计划 ${count('plans')} · 用量 ${count('token_usage')}`;
       } catch (e) {
-        state.pendingStateBundle = null;
-        $('import-state-preview').textContent = `JSON 解析失败：${e.message}`;
+        if (ev.target.files[0] === file) preview.textContent = e.message;
       }
     };
     $('btn-import-state').onclick = async () => {
-      if (!state.pendingStateBundle) {
+      const pending = state.pendingStateFile;
+      if (!pending) {
         showToast('toast-state-import', false, '请先选择一个有效的 .json 状态备份文件。');
         return;
       }
       const replace = $('imp-state-replace').checked;
-      if (replace && !confirm('确定要【覆盖还原】吗？这将清空现有长期记忆、档案与对应状态后导入！')) {
+      if (replace && pending.version !== 3) {
+        showToast('toast-state-import', false, '覆盖还原需要 v3 状态包；旧包仅可增量导入。');
         return;
       }
+      if (replace && !confirm('确定要按状态包声明的范围覆盖选中状态吗？现有消息和游标不会被清空。')) return;
+      const button = $('btn-import-state');
+      button.disabled = true;
       try {
-        const res = await postJson('/api/state/import', {
-          bundle: state.pendingStateBundle,
+        const usage = $('imp-state-usage').value;
+        const options = JSON.stringify({
           replace,
           include_plans: $('imp-state-plans').checked,
           include_handoff: $('imp-state-handoff').checked,
           include_psyche: $('imp-state-psyche').checked,
           include_roi: $('imp-state-roi').checked,
           include_feeds: $('imp-state-feeds').checked,
-          include_usage: $('imp-state-usage').checked,
+          include_usage: usage === 'auto' ? null : usage === 'yes',
         });
+        // 原样发送文件，避免重新序列化导致文件膨胀或整数精度变化。
+        const body = new Blob([options.slice(0, -1), ',"bundle":', pending.body, '}']);
+        const res = await postJsonBody('/api/state/import', body);
         const c = res.imported || {};
         showToast('toast-state-import', true, `导入成功！记忆 ${c.memories} · 档案 ${c.profiles} · 计划 ${c.plans} · 身心 ${c.psyche} · ROI ${c.roi_stats} · 投喂 ${c.feeds} · 用量 ${c.usage}（已热生效）`);
         await refreshActiveTab(false);
       } catch (e) {
         showToast('toast-state-import', false, e.message);
+      } finally {
+        button.disabled = false;
       }
     };
 

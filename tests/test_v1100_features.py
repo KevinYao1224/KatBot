@@ -15,7 +15,6 @@ import time
 import unittest
 from pathlib import Path
 
-from katbot import __version__
 from katbot.app import KatBotApp
 from katbot.config import KatBotConfig
 from katbot.config_packs import ConfigPackManager
@@ -330,9 +329,8 @@ class V1100FeaturesTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app_d.stop()
 
-    async def test_6_v1100_version_webui_telemetry_and_console_reset_calibration(self) -> None:
-        """验证 v1.10.0 版本号、WebUI 新版精力/自校准字段以及调试台 reset_calibration 接口。"""
-        self.assertEqual(__version__, "1.11.0")
+    async def test_6_v1100_webui_telemetry_and_console_reset_calibration(self) -> None:
+        """验证 WebUI 精力/自校准字段以及调试台 reset_calibration 接口。"""
         cfg = _make_v1100_config(self._tmp_dir / "t6", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         webui = WebUIServer(app)

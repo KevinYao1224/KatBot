@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -34,6 +35,17 @@ _CQ_FACE_RE = re.compile(r"\[CQ:face,[^\]]*id=(\d+)[^\]]*\]|\[CQ:face[^\]]*\]")
 _CQ_MFACE_RE = re.compile(r"\[CQ:mface[^\]]*\]")
 _CQ_REPLY_RE = re.compile(r"\[CQ:reply,[^\]]*id=([^\],]+)[^\]]*\]")
 _CQ_FORWARD_RE = re.compile(r"\[CQ:forward,[^\]]*id=([^\],]+)[^\]]*\]")
+
+_INGRESS_CAPACITY = 128
+_GROUP_LOOKUP_LIMIT = 4
+
+
+def _positive_qq_id(value: Any) -> str:
+    if type(value) is int and value > 0:
+        return str(value)
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and value[0] != "0":
+        return value
+    return ""
 
 
 def _parse_chat_id(chat_id: str) -> tuple[str, str]:
@@ -199,7 +211,14 @@ class OneBotReverseWSTransport(BaseTransport):
         self._server: Any = None
         self._ws: Any = None
         self._pending_echo: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._group_list_echo: str | None = None
         self._group_names: dict[str, str] = {}
+        self._ingress: asyncio.Queue[dict[str, Any] | list[tuple[str, str]]] = asyncio.Queue(
+            maxsize=_INGRESS_CAPACITY
+        )
+        self._ingress_worker: asyncio.Task[None] | None = None
+        self._group_lookups: dict[str, asyncio.Task[None]] = {}
+        self._stopping = False
 
     async def start(self) -> None:
         try:
@@ -209,6 +228,7 @@ class OneBotReverseWSTransport(BaseTransport):
 
             serve = websockets.serve  # type: ignore[assignment]
 
+        self._stopping = False
         self._server = await serve(
             self._handle_connection,
             self._cfg.ws_host,
@@ -225,20 +245,31 @@ class OneBotReverseWSTransport(BaseTransport):
         )
 
     async def stop(self) -> None:
-        if self._ws is not None:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
+        self._stopping = True
+        websocket = self._ws
+        self._disconnect()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
-        for fut in self._pending_echo.values():
-            if not fut.done():
-                fut.cancel()
+        elif websocket is not None:
+            await websocket.close()
+        if self._ingress_worker is not None:
+            await self._ingress.join()
+            self._ingress_worker.cancel()
+            await asyncio.gather(self._ingress_worker, return_exceptions=True)
+            self._ingress_worker = None
+        await asyncio.gather(*self._group_lookups.values(), return_exceptions=True)
+
+    def _disconnect(self) -> None:
+        self._ws = None
+        self._group_list_echo = None
+        for future in self._pending_echo.values():
+            if not future.done():
+                future.set_exception(ConnectionError("OneBot WS 连接已断开"))
         self._pending_echo.clear()
+        for task in self._group_lookups.values():
+            task.cancel()
 
     def _check_auth(self, websocket: Any) -> bool:
         expected = self._cfg.access_token
@@ -260,12 +291,18 @@ class OneBotReverseWSTransport(BaseTransport):
             await websocket.close(code=1008, reason="Unauthorized")
             return
 
+        if self._stopping or self._ws is not None:
+            await websocket.close(code=1013, reason="OneBot connection unavailable")
+            return
+        if self._ingress_worker is None:
+            self._ingress_worker = asyncio.create_task(self._run_ingress())
         logger.info("OneBot 客户端（LLBot）已建立反向 WS 连接")
         self._ws = websocket
-        # 连上后异步同步一次完整在群列表，自动对齐离线期间的进/退群变化
-        asyncio.create_task(self._sync_group_list())
+        sync_task = asyncio.create_task(self._sync_group_list())
         try:
             async for raw in websocket:
+                if self._ws is not websocket:
+                    break
                 try:
                     data = json.loads(raw)
                 except json.JSONDecodeError:
@@ -274,76 +311,147 @@ class OneBotReverseWSTransport(BaseTransport):
                     continue
                 # API 调用回包通过 echo 匹配
                 echo = data.get("echo")
-                if echo and echo in self._pending_echo:
-                    fut = self._pending_echo.pop(echo)
-                    if not fut.done():
+                if isinstance(echo, str):
+                    fut = self._pending_echo.pop(echo, None)
+                    if echo == self._group_list_echo and fut is not None:
+                        self._queue_group_list(data)
+                    if fut is not None and not fut.done():
                         fut.set_result(data)
                     continue
-                # 事件上报异步派发，不阻塞 WS 收包循环
-                asyncio.create_task(self._handle_event(data))
+                if data.get("post_type") not in ("message", "notice"):
+                    # 生命周期事件也可提供 self_id，但不占入站队列。
+                    self._learn_self_id(data)
+                    continue
+                if self._ingress.full():
+                    # recv 可能连续返回已缓冲的帧，先让持久化 worker 有机会追上。
+                    await asyncio.sleep(0)
+                    if self._ws is not websocket:
+                        break
+                try:
+                    self._ingress.put_nowait(data)
+                except asyncio.QueueFull:
+                    # 事件和 API echo 共用流；等队列腾空会让依赖 echo 的消费者互等。
+                    logger.warning("OneBot 入站队列已满，关闭连接以限制积压")
+                    self._disconnect()
+                    await websocket.close(code=1013, reason="OneBot ingress overloaded")
+                    break
         except Exception as exc:
             logger.warning("OneBot WS 连接断开: %s", exc)
         finally:
             if self._ws is websocket:
-                self._ws = None
-                for fut in list(self._pending_echo.values()):
-                    if not fut.done():
-                        fut.set_exception(ConnectionError("OneBot WS 连接已断开"))
-                self._pending_echo.clear()
+                self._disconnect()
+            sync_task.cancel()
+            await asyncio.gather(sync_task, return_exceptions=True)
+
+    async def _run_ingress(self) -> None:
+        while True:
+            item = await self._ingress.get()
+            try:
+                if isinstance(item, list):
+                    previous_names = self._group_names
+                    self._group_names = {}
+                    for chat_id, name in item:
+                        group_id = chat_id[6:]
+                        known_name = name or previous_names.get(group_id)
+                        if known_name:
+                            self._group_names[group_id] = known_name
+                    await self._dispatch_groups_sync(item)
+                else:
+                    await self._handle_event(item)
+            except Exception:
+                logger.exception("处理 OneBot 入站事件失败")
+            finally:
+                self._ingress.task_done()
+            if not self._ingress.empty():
+                # 即使消息回调未挂起，也给 echo 和已投递的旁路钩子运行机会。
+                await asyncio.sleep(0)
 
     async def _call_api(
         self, action: str, params: dict[str, Any], timeout: float = 15.0
     ) -> dict[str, Any]:
-        if self._ws is None:
+        websocket = self._ws
+        if websocket is None:
             raise RuntimeError("OneBot 客户端尚未连接，无法发送动作")
         echo = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending_echo[echo] = fut
+        if action == "get_group_list":
+            self._group_list_echo = echo
         payload = {"action": action, "params": params, "echo": echo}
-        await self._ws.send(json.dumps(payload, ensure_ascii=False))
+        # send 本身也可能阻塞或失败，必须同样受超时与清理保护。
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await websocket.send(json.dumps(payload, ensure_ascii=False))
+                return await fut
         finally:
             self._pending_echo.pop(echo, None)
+            if self._group_list_echo == echo:
+                self._group_list_echo = None
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                fut.exception()  # send 抛错时，断开通知可能已给此 future 设置异常。
 
-    async def _resolve_group_name(self, group_id: str) -> str:
-        if group_id in self._group_names:
-            return self._group_names[group_id]
+    def _request_group_name(self, group_id: str) -> None:
+        websocket = self._ws
+        if (
+            websocket is None or group_id in self._group_names
+            or group_id in self._group_lookups or len(self._group_lookups) >= _GROUP_LOOKUP_LIMIT
+        ):
+            return
+        task = asyncio.create_task(self._resolve_group_name(websocket, group_id))
+        self._group_lookups[group_id] = task
+        task.add_done_callback(lambda _: self._group_lookups.pop(group_id))
+
+    async def _resolve_group_name(self, websocket: Any, group_id: str) -> None:
         try:
+            if self._ws is not websocket:
+                return
             res = await self._call_api("get_group_info", {"group_id": int(group_id)}, timeout=5.0)
-            name = (res.get("data") or {}).get("group_name") or f"群{group_id}"
-            self._group_names[group_id] = str(name)
-            return str(name)
-        except Exception:
-            return f"群{group_id}"
+            data = res.get("data")
+            if self._ws is not websocket or res.get("status") != "ok" or res.get("retcode", 0) != 0:
+                return
+            name = data.get("group_name") if isinstance(data, dict) else None
+            if isinstance(name, str) and name.strip():
+                self._group_names[group_id] = name
+                await self._dispatch_group_event("renamed", f"group:{group_id}", name)
+        except Exception as exc:
+            logger.debug("查询 OneBot 群名失败: %s", exc)
 
     async def _sync_group_list(self) -> None:
-        """向 OneBot 拉取当前在群列表，过滤白名单后同步给上层。"""
-        await asyncio.sleep(0.5)
+        """连接后请求完整群列表；回包在接收时按入站顺序入队。"""
         try:
-            res = await self._call_api("get_group_list", {}, timeout=10.0)
-            items = res.get("data") or []
-            if not isinstance(items, list):
-                return
-            groups: list[tuple[str, str]] = []
-            for g in items:
-                if not isinstance(g, dict) or not g.get("group_id"):
-                    continue
-                gid = str(g["group_id"])
-                if self._bot_cfg.allowed_groups and gid not in self._bot_cfg.allowed_groups:
-                    continue
-                gname = str(g.get("group_name") or f"群{gid}")
-                self._group_names[gid] = gname
-                groups.append((f"group:{gid}", gname))
-            await self._dispatch_groups_sync(groups)
+            await self._call_api("get_group_list", {}, timeout=10.0)
         except Exception as exc:
             logger.warning("同步 OneBot 群列表失败（不影响后续消息收发）: %s", exc)
 
-    async def _handle_event(self, event: dict[str, Any]) -> None:
+    def _queue_group_list(self, result: dict[str, Any]) -> None:
+        items = result.get("data")
+        if result.get("status") != "ok" or result.get("retcode", 0) != 0 or not isinstance(items, list):
+            return
+        groups: list[tuple[str, str]] = []
+        for group in items:
+            gid = _positive_qq_id(group.get("group_id")) if isinstance(group, dict) else ""
+            if not gid:
+                return  # 不用不完整的快照推断旧群已退出。
+            if self._bot_cfg.allowed_groups and gid not in self._bot_cfg.allowed_groups:
+                continue
+            name = group.get("group_name")
+            groups.append((f"group:{gid}", name.strip() if isinstance(name, str) else ""))
+        try:
+            self._ingress.put_nowait(groups)
+        except asyncio.QueueFull:
+            logger.warning("OneBot 入站队列已满，跳过本次群列表同步")
+
+    def _learn_self_id(self, event: dict[str, Any]) -> str:
         self_id = str(event.get("self_id") or self._bot_cfg.self_id)
         if self_id and self_id != "0" and self._bot_cfg.self_id in ("", "0"):
             self._bot_cfg.self_id = self_id
+        return self_id
+
+    async def _handle_event(self, event: dict[str, Any]) -> None:
+        self_id = self._learn_self_id(event)
 
         post_type = event.get("post_type")
         if post_type == "notice":
@@ -353,9 +461,19 @@ class OneBotReverseWSTransport(BaseTransport):
             return
 
         message_type = event.get("message_type")
-        sender = event.get("sender") or {}
+        if message_type == "group":
+            group_id = _positive_qq_id(event.get("group_id"))
+            if not group_id or (self._bot_cfg.allowed_groups and group_id not in self._bot_cfg.allowed_groups):
+                return
+            chat_id = f"group:{group_id}"
+            chat_name = self._group_names.get(group_id, "")
+        elif message_type != "private":
+            return
+        sender = event.get("sender")
+        if not isinstance(sender, dict):
+            sender = {}
         sender_id = str(event.get("user_id") or sender.get("user_id") or "")
-        if sender_id == self_id:
+        if not sender_id or sender_id == self_id:
             return
 
         sender_name = str(sender.get("card") or sender.get("nickname") or sender_id)
@@ -363,63 +481,28 @@ class OneBotReverseWSTransport(BaseTransport):
         if not content:
             return
 
-        # 合并转发零 LLM 成本拉取条数与轻量化缓存（仅本地 OneBot IPC，3s 超时失败优雅降级）
-        forwards = parsed_meta.get("forwards")
-        if isinstance(forwards, list):
-            for f_entry in forwards:
-                if not isinstance(f_entry, dict):
-                    continue
-                if "items" not in f_entry and f_entry.get("forward_id"):
-                    fetched = await self.get_forward_messages(str(f_entry["forward_id"]))
-                    if fetched:
-                        f_entry["items"] = fetched
-                        f_entry["count"] = len(fetched)
-                        content = content.replace("[合并转发]", f"[合并转发({len(fetched)}条)]", 1)
-
+        if message_type == "private":
+            chat_id = f"private:{sender_id}"
+            chat_name = sender_name
         if parsed_meta:
             event = dict(event)
             event["_katbot_meta"] = parsed_meta
 
-        platform_msg_id = str(event.get("message_id") or "")
-        ts = float(event.get("time") or time.time())
-
+        msg = Message(
+            chat_id=chat_id,
+            chat_type=message_type,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            content=content,
+            platform_msg_id=str(event.get("message_id") or ""),
+            is_self=False,
+            is_at_bot=message_type == "group" and is_at_bot,
+            created_at=float(event.get("time") or time.time()),
+            raw=event,
+        )
+        await self._dispatch_incoming(msg, chat_name)
         if message_type == "group":
-            raw_gid = event.get("group_id")
-            if raw_gid is None or not str(raw_gid).strip():
-                return
-            group_id = str(raw_gid).strip()
-            if self._bot_cfg.allowed_groups and group_id not in self._bot_cfg.allowed_groups:
-                return
-            chat_id = f"group:{group_id}"
-            chat_name = await self._resolve_group_name(group_id)
-            msg = Message(
-                chat_id=chat_id,
-                chat_type="group",
-                sender_id=sender_id,
-                sender_name=sender_name,
-                content=content,
-                platform_msg_id=platform_msg_id,
-                is_self=False,
-                is_at_bot=is_at_bot,
-                created_at=ts,
-                raw=event,
-            )
-            await self._dispatch_incoming(msg, chat_name)
-        elif message_type == "private":
-            chat_id = f"private:{sender_id}"
-            msg = Message(
-                chat_id=chat_id,
-                chat_type="private",
-                sender_id=sender_id,
-                sender_name=sender_name,
-                content=content,
-                platform_msg_id=platform_msg_id,
-                is_self=False,
-                is_at_bot=False,
-                created_at=ts,
-                raw=event,
-            )
-            await self._dispatch_incoming(msg, sender_name)
+            self._request_group_name(group_id)
 
     async def _handle_notice_event(self, event: dict[str, Any], self_id: str) -> None:
         """处理 OneBot v11 通知：自身进/退群、被戳一戳（poke）、消息被贴表情（group_msg_emoji_like）。"""
@@ -442,7 +525,7 @@ class OneBotReverseWSTransport(BaseTransport):
                 if self._bot_cfg.allowed_groups and gid not in self._bot_cfg.allowed_groups:
                     return
                 chat_id = f"group:{gid}"
-                chat_name = await self._resolve_group_name(gid)
+                chat_name = self._group_names.get(gid, "")
                 msg = Message(
                     chat_id=chat_id,
                     chat_type="group",
@@ -455,6 +538,7 @@ class OneBotReverseWSTransport(BaseTransport):
                     raw={"_katbot_meta": {"notice_kind": "poke"}},
                 )
                 await self._dispatch_incoming(msg, chat_name)
+                self._request_group_name(gid)
             else:
                 chat_id = f"private:{actor_uid}"
                 msg = Message(
@@ -492,7 +576,7 @@ class OneBotReverseWSTransport(BaseTransport):
             if not emoji_labels:
                 return
             chat_id = f"group:{gid}"
-            chat_name = await self._resolve_group_name(gid)
+            chat_name = self._group_names.get(gid, "")
             emojis_str = " ".join(emoji_labels)
             msg = Message(
                 chat_id=chat_id,
@@ -515,6 +599,7 @@ class OneBotReverseWSTransport(BaseTransport):
                 },
             )
             await self._dispatch_incoming(msg, chat_name)
+            self._request_group_name(gid)
             return
 
         # 3. 机器人自身进群 / 退群
@@ -531,9 +616,13 @@ class OneBotReverseWSTransport(BaseTransport):
         if notice_type == "group_increase":
             if self._bot_cfg.allowed_groups and group_id not in self._bot_cfg.allowed_groups:
                 return
-            group_name = await self._resolve_group_name(group_id)
+            group_name = self._group_names.get(group_id, "")
             await self._dispatch_group_event("joined", chat_id, group_name, sub_type)
+            self._request_group_name(group_id)
         elif notice_type == "group_decrease":
+            task = self._group_lookups.get(group_id)
+            if task is not None:
+                task.cancel()
             group_name = self._group_names.pop(group_id, f"群{group_id}")
             await self._dispatch_group_event("left", chat_id, group_name, sub_type)
 
@@ -602,6 +691,8 @@ class OneBotReverseWSTransport(BaseTransport):
             return []
         try:
             res = await self._call_api("get_forward_msg", {"id": fid, "message_id": fid}, timeout=3.0)
+            if res.get("status") != "ok" or res.get("retcode", 0) != 0:
+                return []
             data = res.get("data") or {}
             raw_nodes = data.get("messages") or data.get("message") or []
             return normalize_forward_nodes(raw_nodes, self._bot_cfg.self_id)
@@ -618,18 +709,42 @@ class OneBotReverseWSTransport(BaseTransport):
             msg_id_val: Any = int(pid) if pid.lstrip("-").isdigit() else pid
             res = await self._call_api("get_msg", {"message_id": msg_id_val}, timeout=3.0)
             data = res.get("data")
-            if not isinstance(data, dict):
+            if (
+                res.get("status") != "ok" or res.get("retcode", 0) != 0
+                or not isinstance(data, dict) or str(data.get("message_id")) != pid
+            ):
                 return None
             sender = data.get("sender") if isinstance(data.get("sender"), dict) else {}
-            sender_id = str(data.get("user_id") or sender.get("user_id") or "")
+            sender_id = _positive_qq_id(sender.get("user_id")) or _positive_qq_id(data.get("user_id"))
+            message_type = data.get("message_type")
+            if message_type == "group":
+                source_id = _positive_qq_id(data.get("group_id"))
+            elif message_type == "private" and not data.get("group_id"):
+                self_id = _positive_qq_id(self._bot_cfg.self_id)
+                target_id = _positive_qq_id(data.get("target_id"))
+                if not self_id or not sender_id:
+                    return None
+                if sender_id == self_id:
+                    source_id = target_id if target_id != self_id else ""
+                else:
+                    source_id = sender_id if not data.get("target_id") or target_id == self_id else ""
+            else:
+                return None
+            raw_time = data.get("time")
+            if not source_id or type(raw_time) not in (int, float, str):
+                return None
+            ts = float(raw_time)
+            if not math.isfinite(ts) or ts <= 0:
+                return None
             sender_name = str(sender.get("card") or sender.get("nickname") or sender_id or "某群友")
             text, _ = parse_onebot_segments(data.get("message"), self._bot_cfg.self_id)
             return {
                 "platform_msg_id": pid,
+                "chat_id": f"{message_type}:{source_id}",
                 "sender_id": sender_id,
                 "sender_name": sender_name,
                 "content": text or "[空消息]",
-                "time": float(data.get("time") or 0.0),
+                "time": ts,
             }
         except Exception as exc:
             logger.debug("拉取单条历史消息失败 (id=%s): %s", pid, exc)
