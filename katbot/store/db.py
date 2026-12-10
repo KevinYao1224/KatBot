@@ -703,8 +703,18 @@ class KatBotDB:
             for r in rows
         ]
 
+    def resolve_numeric_chat_id(self, number: str) -> str | None:
+        """裸号码只有在已知的群/私聊中唯一时才可作收件人，不能猜类型。"""
+        rows = self._conn.execute(
+            "SELECT chat_id FROM chats WHERE chat_id IN (?, ?)",
+            (f"group:{number}", f"private:{number}"),
+        ).fetchall()
+        return str(rows[0]["chat_id"]) if len(rows) == 1 else None
+
     def resolve_chat_id(self, chat_ref: str) -> str | None:
         """支持通过精确 chat_id 或模糊群名/昵称定位 chat_id（降低模型调用门槛）。"""
+        if chat_ref.isascii() and chat_ref.isdecimal():
+            return self.resolve_numeric_chat_id(chat_ref)
         row = self._conn.execute(
             "SELECT chat_id FROM chats WHERE chat_id = ?",
             (chat_ref,),
