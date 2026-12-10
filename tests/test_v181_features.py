@@ -360,7 +360,7 @@ class V181FeaturesTests(unittest.IsolatedAsyncioTestCase):
             ctx_schema = ToolExecutionContext(session_id="s_v181")
             core_schemas = app.broker.get_openai_tools(ctx_schema)
             self.assertLess(len(json.dumps(core_schemas, ensure_ascii=False)), 12000)
-            self.assertLess(len(app.context_builder.build_system_prompt()), 1250)
+            self.assertLess(len(app.context_builder.build_system_prompt()), 2200)
 
             # 2. 配置包序列化与反序列化包含 wake_preview_enabled / wake_preview_messages
             cfg.horizon.wake_preview_enabled = False

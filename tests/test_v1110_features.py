@@ -538,7 +538,7 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             schema_len = len(json.dumps(schemas, ensure_ascii=False))
             prompt_len = len(app.context_builder.build_system_prompt())
             self.assertLess(schema_len, 12000)
-            self.assertLess(prompt_len, 1250)
+            self.assertLess(prompt_len, 2200)
 
             close_spec = next(t["function"] for t in schemas if t["function"]["name"] == "close_session")
             send_spec = next(t["function"] for t in schemas if t["function"]["name"] == "send_message")

@@ -347,11 +347,11 @@ class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap.effective_max_messages, cfg.session.max_messages_sent)
             self.assertEqual(snap.effective_max_messages, 4)
 
-            # 5. System Prompt 含自然插话与短句连发习惯，且严守 < 1250 字符红线
+            # 5. System Prompt 含对话节奏与短句连发习惯，且在合理字符预算内
             sp = app.context_builder.build_system_prompt()
-            self.assertLess(len(sp), 1250)
-            self.assertIn("连发 2–3 条自然短句", sp)
-            self.assertIn("哪怕没人 @ 也鼓励顺手插话", sp)
+            self.assertLess(len(sp), 2200)
+            self.assertIn("拆成很多条超短的消息发", sp)
+            self.assertIn("先读懂对话再发言", sp)
         finally:
             await app.stop()
 

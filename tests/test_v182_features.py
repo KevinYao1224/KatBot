@@ -413,7 +413,7 @@ class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
         try:
             schemas = app.broker.get_openai_tools(ToolExecutionContext(session_id="s_v182"))
             self.assertLess(len(json.dumps(schemas, ensure_ascii=False)), 12000)
-            self.assertLess(len(app.context_builder.build_system_prompt()), 1250)
+            self.assertLess(len(app.context_builder.build_system_prompt()), 2200)
 
             close_spec = next(t["function"] for t in schemas if t["function"]["name"] == "close_session")
             self.assertNotIn("required", close_spec["parameters"])

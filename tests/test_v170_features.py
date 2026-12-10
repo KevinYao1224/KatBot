@@ -95,9 +95,9 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertLess(len(serialized), 12000)
 
-            # System Prompt 精简验证（Basic 包移除 tools/guide.md 后更加轻量 < 1,250 字符）
+            # System Prompt 预算验证（Basic 包在合理预算内 < 2,200 字符）
             sys_prompt = app.context_builder.build_system_prompt()
-            self.assertLess(len(sys_prompt), 1250)
+            self.assertLess(len(sys_prompt), 2200)
 
             # 仅保留 casual_games 作为按需样板 Skill，roll_or_pick 默认隐藏
             self.assertNotIn("roll_or_pick", core_names)

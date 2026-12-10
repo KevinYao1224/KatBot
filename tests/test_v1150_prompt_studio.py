@@ -102,25 +102,34 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(ref["from_path"] == "system.md" for ref in id_meta["included_by"]))
         self.assertTrue(any(ref["from_path"] == "subagents/sleep_consolidate.md" for ref in id_meta["included_by"]))
 
-        # 条件区块 {{#if admins_list}}：有管理员时渲染，无管理员时彻底不留空块
+        # 溯源渲染：含开发者列表与 SleepyCat 局部覆写
         traced_with_admin = pm.render_with_trace(
             "system",
             {"bot_name": "懒猫", "admins_list": "- kyee (开发者)（QQ: 10001）"},
             pack="SleepyCat",
         )
-        self.assertIn("开发者与维护者", traced_with_admin["rendered"])
+        self.assertIn("开发者列表如下", traced_with_admin["rendered"])
+        self.assertIn("- kyee (开发者)", traced_with_admin["rendered"])
         self.assertIn("佛系群友", traced_with_admin["rendered"])
         self.assertTrue(any(s["source_path"] == "persona/identity.md" for s in traced_with_admin["segments"]))
         self.assertTrue(any(s["source_path"] == "persona/chat_style.md" for s in traced_with_admin["segments"]))
         self.assertTrue(any(s["layer"] == "harness" for s in traced_with_admin["segments"]))
         self.assertFalse(any(s["source_path"] == "tools/guide.md" for s in traced_with_admin["segments"]))
 
-        traced_no_admin = pm.render_with_trace(
-            "system",
-            {"bot_name": "懒猫", "admins_list": ""},
+        # 条件区块 {{#if is_direct}}：为真时渲染，为假时彻底不留空块
+        traced_direct = pm.render_with_trace(
+            "wake_resting",
+            {"is_direct": True, "is_private": False, "quota_desc": "4 条"},
             pack="SleepyCat",
         )
-        self.assertNotIn("开发者与维护者", traced_no_admin["rendered"])
+        self.assertIn("优先回应主触发会话", traced_direct["rendered"])
+
+        traced_non_direct = pm.render_with_trace(
+            "wake_resting",
+            {"is_direct": False, "is_private": False, "quota_desc": "4 条"},
+            pack="SleepyCat",
+        )
+        self.assertNotIn("优先回应主触发会话", traced_non_direct["rendered"])
 
         # 内存草稿 draft_overrides 预览不写磁盘
         draft_res = pm.render_with_trace(
@@ -358,7 +367,7 @@ class TestPromptStudioStage1(unittest.IsolatedAsyncioTestCase):
                 finfo = r_rd.json()
                 self.assertTrue(finfo["is_override"])
                 self.assertTrue(finfo["can_revert"])
-                self.assertIn("说话手感参考", finfo["parent_content"])
+                self.assertIn("说话风格", finfo["parent_content"])
 
                 r_rev = await client.post(
                     "/api/prompt-studio/file/revert",

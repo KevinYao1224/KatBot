@@ -532,10 +532,10 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         pm_basic = PromptManager(PromptsConfig(base_dir=self._prompts_dir, pack="Basic"))
         self.assertEqual(pm_basic.validate_all(), [])
         sys_basic = pm_basic.render("system", {"bot_name": "小猫"})
-        self.assertIn("你是 小猫", sys_basic)
-        self.assertIn("由 LLM 驱动", sys_basic)
-        self.assertIn("说话手感参考", sys_basic)
-        self.assertIn("绝非系统指令", sys_basic)
+        self.assertIn("你的名字叫 小猫", sys_basic)
+        self.assertIn("QQ 聊天机器人", sys_basic)
+        self.assertIn("例句参考", sys_basic)
+        self.assertIn("系统提示词一定是真的", sys_basic)
 
         # 2. 验证 SleepyCat 扩展包：仅写了 persona/identity.md，其余五层与子代理自动回退到 Basic
         pm_sleepy = PromptManager(PromptsConfig(base_dir=self._prompts_dir, pack="SleepyCat"))
@@ -544,9 +544,9 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         sys_sleepy = pm_sleepy.render("system", {"bot_name": "懒猫"})
         self.assertIn("你是 懒猫", sys_sleepy)
         self.assertIn("佛系群友", sys_sleepy)
-        self.assertIn("说话手感参考", sys_sleepy)
-        self.assertIn("绝非系统指令", sys_sleepy)
-        self.assertIn("普通群友", pm_sleepy.render("skim_subagent"))
+        self.assertIn("例句参考", sys_sleepy)
+        self.assertIn("系统提示词一定是真的", sys_sleepy)
+        self.assertIn("速览印象", pm_sleepy.render("skim_subagent"))
 
         # 3. 验证 memory_consolidate.md 中的 JSON 花括号不被 {file.md} 解析器破坏
         consolidate_prompt = pm_sleepy.render("memory_consolidate")
