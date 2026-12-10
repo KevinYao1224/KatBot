@@ -36,7 +36,7 @@ def feed_tokens_cli(
     """命令行热投喂 Token：经由统一 DeveloperConsoleManager 写入 SQLite WAL，无需重启即可热生效。"""
     db = KatBotDB(cfg.db_path)
     try:
-        psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session)
+        psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session, full_cfg=cfg)
         console = DeveloperConsoleManager(db=db, cfg=cfg, psyche=psyche)
         res = console.feed_tokens(
             amount,
@@ -69,6 +69,7 @@ def _serialize_memory(item: MemoryItem, emb_blob: bytes | None) -> dict[str, Any
         "last_accessed_at": item.last_accessed_at,
         "expires_at": item.expires_at,
         "status": item.status,
+        "person_ids": list(item.person_ids),
         "embedding_b64": base64.b64encode(emb_blob).decode("ascii") if emb_blob else None,
     }
 
@@ -109,6 +110,8 @@ def export_state_bundle_dict(
 
         psyche_state = {
             "mood": conn.get_state("mood"),
+            "social_battery": conn.get_state("social_battery"),
+            "energy_calibration": conn.get_state("energy_calibration"),
             "energy_reservoirs": conn.get_state("energy_reservoirs"),
             "energy_adaptive": conn.get_state("energy_adaptive"),
             "energy_recharging": conn.get_state("energy_recharging"),
@@ -170,6 +173,12 @@ def export_state_bundle_dict(
                     "chat_id": p.chat_id,
                     "status": p.status,
                     "created_at": p.created_at,
+                    "base_priority": p.base_priority,
+                    "priority_tier": p.priority_tier,
+                    "last_boosted_at": p.last_boosted_at,
+                    "boost_count": p.boost_count,
+                    "promoted_to_ltm": p.promoted_to_ltm,
+                    "person_ids": list(p.person_ids),
                 }
                 for p in plans
             ],
@@ -186,12 +195,14 @@ def export_state_bundle_dict(
                     "at_success_ts": list(pr.at_success_ts),
                     "last_interaction_summary": pr.last_interaction_summary,
                     "last_interaction_at": pr.last_interaction_at,
+                    "first_seen_chat_id": pr.first_seen_chat_id,
+                    "first_seen_chat_name": pr.first_seen_chat_name,
                     "updated_at": pr.updated_at,
                 }
                 for pr in profiles
             ],
             "memories": [_serialize_memory(item, emb) for item, emb in mem_rows],
-            "config_snapshot": snapshot_config_dict(cfg),
+            "config_snapshot": snapshot_config_dict(cfg, db=conn),
         }
     finally:
         if own_db:
@@ -238,29 +249,29 @@ def export_state_markdown(
     lines.append("")
     lines.append("## 二、拟人身心状态与 ROI（Psyche & ROI）")
     mood_d = psy.get("mood") or {}
-    res_d = psy.get("energy_reservoirs") or {}
-    ea_d = psy.get("energy_adaptive") or {}
+    bat_d = psy.get("social_battery") or {}
+    cal_d = psy.get("energy_calibration") or {}
     pro_d = psy.get("proactive_state") or {}
     lines.append(
         f"- 连续心情条：{mood_d.get('score', 50.0)}/100 "
         f"(last_vibe={mood_d.get('last_vibe', 'neutral')}, long_ema={mood_d.get('long_ema', 50.0)}, "
         f"pos×{mood_d.get('pos_gain', 1.0)} / neg×{mood_d.get('neg_gain', 1.0)} / bias={mood_d.get('delta_bias', 0.0):+.2f})"
     )
-    if ea_d:
+    if bat_d:
         lines.append(
-            f"- 精力节奏自适应：ema={ea_d.get('energy_ema', 0.56):.2f}, "
-            f"tick×{ea_d.get('tick_pace_mult', 1.0)}, at×{ea_d.get('at_willingness_mult', 1.0)}, "
-            f"proactive×{ea_d.get('proactive_pace_mult', 1.0)}"
+            f"- 拟人社交电量：{bat_d.get('battery', 100.0):.1f}% "
+            f"(小憩锁={bat_d.get('recharging', False)}, 5h保险丝锁={bat_d.get('window_cooldown', False)})"
+        )
+    if cal_d and float(cal_d.get("ema_pts") or 0.0) > 0:
+        tpp = float(cal_d.get("ema_tok") or 0.0) / max(1.0, float(cal_d.get("ema_pts") or 1.0))
+        lines.append(
+            f"- 在线成本自校准：{tpp:,.1f} tok/点（单波约 {tpp * 70:,.0f} tok）· "
+            f"单次巡检 {float(cal_d.get('peek_ema_tok') or 0.0):,.0f} tok · "
+            f"累计 {float(cal_d.get('sample_waves') or 0.0):.1f} 波 ({cal_d.get('source_model') or '-'})"
         )
     if pro_d:
         lines.append(
             f"- 主动挑起话题：近7天触发 {len(pro_d.get('trigger_ts') or [])} 次"
-        )
-    if res_d:
-        lines.append(
-            f"- 四池 ODE 余额 ({res_d.get('month_key', '-')})："
-            f"时={res_d.get('hour_rem', 0):,.0f} / 日={res_d.get('day_rem', 0):,.0f} / "
-            f"周={res_d.get('week_rem', 0):,.0f} / 月={res_d.get('month_rem', 0):,.0f}"
         )
     lines.append(f"- ROI 统计实体数：{len(roi_stats)} 个")
 
@@ -396,6 +407,7 @@ async def import_state_bundle_dict(
             last_accessed_at=float(m.get("last_accessed_at", now)),
             expires_at=float(m["expires_at"]) if m.get("expires_at") is not None else None,
             status=str(m.get("status") or "active"),
+            person_ids=[str(u).strip() for u in (m.get("person_ids") or []) if str(u).strip()],
         )
         emb_blob: bytes | None = None
         if not reembed and m.get("embedding_b64"):
@@ -406,7 +418,7 @@ async def import_state_bundle_dict(
         embed_text = f"{content} {keywords.strip()}".strip()
         parsed_mems.append((item, emb_blob, embed_text))
 
-    parsed_plans: list[tuple[str, float | None, str | None, str]] = []
+    parsed_plans: list[dict[str, Any]] = []
     if include_plans and data.get("plans") is not None:
         raw_plans = data.get("plans") or []
         if not isinstance(raw_plans, list):
@@ -417,10 +429,21 @@ async def import_state_bundle_dict(
             p_content = str(p.get("content") or "").strip()
             if not p_content:
                 continue
-            due_at = float(p["due_at"]) if p.get("due_at") is not None else None
-            chat_id = str(p["chat_id"]) if p.get("chat_id") is not None else None
-            status = str(p.get("status") or "pending")
-            parsed_plans.append((p_content, due_at, chat_id, status))
+            parsed_plans.append(
+                {
+                    "content": p_content,
+                    "due_at": float(p["due_at"]) if p.get("due_at") is not None else None,
+                    "chat_id": str(p["chat_id"]) if p.get("chat_id") is not None else None,
+                    "status": str(p.get("status") or "pending"),
+                    "created_at": float(p["created_at"]) if p.get("created_at") is not None else now,
+                    "base_priority": float(p.get("base_priority", 0.72)),
+                    "priority_tier": str(p.get("priority_tier") or "mid"),
+                    "last_boosted_at": float(p["last_boosted_at"]) if p.get("last_boosted_at") is not None else None,
+                    "boost_count": int(p.get("boost_count", 0)),
+                    "promoted_to_ltm": bool(p.get("promoted_to_ltm", False)),
+                    "person_ids": [str(u).strip() for u in (p.get("person_ids") or []) if str(u).strip()],
+                }
+            )
 
     parsed_handoff: HandoffState | None = None
     if include_handoff and isinstance(data.get("handoff"), dict):
@@ -475,6 +498,8 @@ async def import_state_bundle_dict(
                 "at_success_ts": [float(x) for x in (pr.get("at_success_ts") or [])],
                 "last_interaction_summary": str(pr.get("last_interaction_summary") or ""),
                 "last_interaction_at": float(pr.get("last_interaction_at", 0.0) or 0.0),
+                "first_seen_chat_id": str(pr.get("first_seen_chat_id") or ""),
+                "first_seen_chat_name": str(pr.get("first_seen_chat_name") or ""),
                 "updated_at": float(pr.get("updated_at", now)),
             }
         )
@@ -484,6 +509,8 @@ async def import_state_bundle_dict(
         psy = data["psyche"]
         for state_key in (
             "mood",
+            "social_battery",
+            "energy_calibration",
             "energy_reservoirs",
             "energy_adaptive",
             "energy_recharging",
@@ -607,6 +634,8 @@ async def import_state_bundle_dict(
                 if include_psyche:
                     for k in (
                         "mood",
+                        "social_battery",
+                        "energy_calibration",
                         "energy_reservoirs",
                         "energy_adaptive",
                         "energy_recharging",
@@ -627,10 +656,20 @@ async def import_state_bundle_dict(
                 imported_mems += 1
 
             imported_plans = 0
-            for p_content, due_at, chat_id, status in parsed_plans:
-                created = conn.add_plan(p_content, due_at=due_at, chat_id=chat_id)
-                if status != "pending":
-                    conn.update_plan_status(created.id, status)
+            for pp in parsed_plans:
+                conn.add_plan(
+                    pp["content"],
+                    due_at=pp["due_at"],
+                    chat_id=pp["chat_id"],
+                    base_priority=pp["base_priority"],
+                    priority_tier=pp["priority_tier"],
+                    last_boosted_at=pp["last_boosted_at"],
+                    boost_count=pp["boost_count"],
+                    promoted_to_ltm=pp["promoted_to_ltm"],
+                    person_ids=pp["person_ids"],
+                    created_at=pp["created_at"],
+                    status=pp["status"],
+                )
                 imported_plans += 1
 
             imported_handoff = 0
@@ -661,6 +700,8 @@ async def import_state_bundle_dict(
                         at_success_ts=pr["at_success_ts"],
                         last_interaction_summary=pr["last_interaction_summary"],
                         last_interaction_at=pr["last_interaction_at"],
+                        first_seen_chat_id=pr["first_seen_chat_id"],
+                        first_seen_chat_name=pr["first_seen_chat_name"],
                         updated_at=pr["updated_at"],
                     )
                 )
@@ -894,94 +935,105 @@ def run_config_cli(cfg: KatBotConfig, args: Any) -> int:
     """执行 `katbot config <list|apply|export|import>` 子命令（与 WebUI 配置包完全同源）。"""
     from ..config_packs import ConfigPackManager
 
-    mgr = ConfigPackManager(cfg)
-    action = getattr(args, "cfg_action", None)
-
-    if action == "list":
-        packs = mgr.list_packs()
-        print(
-            f"配置包目录: {mgr.configs_dir} | 当前激活包: {cfg.config_pack or '(未绑定/自定义)'} | "
-            f"运行期覆写: {mgr.runtime_override_path}"
+    db = KatBotDB(cfg.db_path) if cfg.db_path.is_file() else None
+    try:
+        mgr = ConfigPackManager(cfg, db=db)
+        psyche = (
+            PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session, full_cfg=cfg)
+            if db is not None
+            else None
         )
-        if not packs:
-            print("(暂无配置包)")
+        action = getattr(args, "cfg_action", None)
+
+        if action == "list":
+            packs = mgr.list_packs()
+            print(
+                f"配置包目录: {mgr.configs_dir} | 当前激活包: {cfg.config_pack or '(未绑定/自定义)'} | "
+                f"运行期覆写: {mgr.runtime_override_path}"
+            )
+            if not packs:
+                print("(暂无配置包)")
+                return 0
+            for p in packs:
+                mark = "* " if p["is_active"] else "  "
+                chain = " -> ".join(p["chain"])
+                print(f"{mark}{p['name']} [{chain}] {p['description']}")
             return 0
-        for p in packs:
-            mark = "* " if p["is_active"] else "  "
-            chain = " -> ".join(p["chain"])
-            print(f"{mark}{p['name']} [{chain}] {p['description']}")
-        return 0
 
-    if action == "apply":
-        try:
-            res = mgr.apply_pack(args.pack, persist=True)
-        except Exception as exc:
-            print(f"应用配置包失败: {exc}")
-            return 1
-        print(
-            f"已应用配置包 {res['pack']}（继承链: {' -> '.join(res['chain'])}）并持久化至 {res['persisted_to']}\n"
-            f"- 生效模块: {', '.join(res['applied_sections'])}"
-        )
-        for n in res.get("notices") or []:
-            print(f"- 提示: {n}")
-        for w in res.get("budget_warnings") or []:
-            print(f"- 预算告警: {w}")
-        return 0
-
-    if action == "export":
-        fmt = args.format
-        if not fmt:
-            fmt = "json" if str(args.output).lower().endswith(".json") else "toml"
-        try:
-            text, _ = mgr.export_pack_text(
-                fmt=fmt,
-                pack_name=args.pack or None,
-                name=args.name or "",
-                description=args.desc or "",
+        if action == "apply":
+            try:
+                res = mgr.apply_pack(args.pack, persist=True, psyche=psyche)
+            except Exception as exc:
+                print(f"应用配置包失败: {exc}")
+                return 1
+            print(
+                f"已应用配置包 {res['pack']}（继承链: {' -> '.join(res['chain'])}）并持久化至 {res['persisted_to']}\n"
+                f"- 生效模块: {', '.join(res['applied_sections'])}"
             )
-        except Exception as exc:
-            print(f"导出配置包失败: {exc}")
-            return 1
-        out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8")
-        print(f"配置包导出完成 -> {out}（格式={fmt}，零密钥脱敏，可直接分享或通过 WebUI/CLI 导入）")
-        return 0
-
-    if action == "import":
-        src = Path(args.input)
-        if not src.is_file():
-            print(f"配置文件不存在: {src}")
-            return 1
-        fmt = args.format
-        if not fmt:
-            fmt = "json" if src.suffix.lower() == ".json" else "toml"
-        try:
-            res = mgr.import_pack_text(
-                src.read_text(encoding="utf-8"),
-                fmt=fmt,
-                save_as=args.save_pack or "",
-                apply_now=args.apply or (not args.save_pack),
-            )
-        except Exception as exc:
-            print(f"导入配置包失败: {exc}")
-            return 1
-        print(
-            f"配置包导入成功 <- {src}（格式={res['format']}，包含模块: {', '.join(res['sections'])}）"
-        )
-        if res.get("saved_pack"):
-            print(f"- 已存入配置包库: {res['saved_pack']} ({res['saved_path']})")
-        if res.get("applied"):
-            ar = res["apply_result"] or {}
-            print(f"- 已写入运行期配置: {ar.get('persisted_to', '')}（服务重启后持久生效）")
-            for n in ar.get("notices") or []:
+            for n in res.get("notices") or []:
                 print(f"- 提示: {n}")
-            for w in ar.get("budget_warnings") or []:
+            for w in res.get("budget_warnings") or []:
                 print(f"- 预算告警: {w}")
-        return 0
+            return 0
 
-    print("请指定 config 子命令：list / apply / export / import（加 -h 查看参数）")
-    return 1
+        if action == "export":
+            fmt = args.format
+            if not fmt:
+                fmt = "json" if str(args.output).lower().endswith(".json") else "toml"
+            try:
+                text, _ = mgr.export_pack_text(
+                    fmt=fmt,
+                    pack_name=args.pack or None,
+                    name=args.name or "",
+                    description=args.desc or "",
+                )
+            except Exception as exc:
+                print(f"导出配置包失败: {exc}")
+                return 1
+            out = Path(args.output)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            print(f"配置包导出完成 -> {out}（格式={fmt}，零密钥脱敏，已自动附带单耗校准先验）")
+            return 0
+
+        if action == "import":
+            src = Path(args.input)
+            if not src.is_file():
+                print(f"配置文件不存在: {src}")
+                return 1
+            fmt = args.format
+            if not fmt:
+                fmt = "json" if src.suffix.lower() == ".json" else "toml"
+            try:
+                res = mgr.import_pack_text(
+                    src.read_text(encoding="utf-8"),
+                    fmt=fmt,
+                    save_as=args.save_pack or "",
+                    apply_now=args.apply or (not args.save_pack),
+                    psyche=psyche,
+                )
+            except Exception as exc:
+                print(f"导入配置包失败: {exc}")
+                return 1
+            print(
+                f"配置包导入成功 <- {src}（格式={res['format']}，包含模块: {', '.join(res['sections'])}）"
+            )
+            if res.get("saved_pack"):
+                print(f"- 已存入配置包库: {res['saved_pack']} ({res['saved_path']})")
+            if res.get("applied"):
+                ar = res["apply_result"] or {}
+                print(f"- 已写入运行期配置: {ar.get('persisted_to', '')}（服务重启后持久生效）")
+                for n in ar.get("notices") or []:
+                    print(f"- 提示: {n}")
+                for w in ar.get("budget_warnings") or []:
+                    print(f"- 预算告警: {w}")
+            return 0
+
+        print("请指定 config 子命令：list / apply / export / import（加 -h 查看参数）")
+        return 1
+    finally:
+        if db is not None:
+            db.close()
 
 
 def run_console_cli(cfg: KatBotConfig, args: Any) -> int:
@@ -989,7 +1041,7 @@ def run_console_cli(cfg: KatBotConfig, args: Any) -> int:
     action = getattr(args, "console_action", None)
     db = KatBotDB(cfg.db_path)
     try:
-        psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session)
+        psyche = PsycheStateManager(db, cfg.rhythm, cfg.energy, cfg.session, full_cfg=cfg)
         console = DeveloperConsoleManager(db=db, cfg=cfg, psyche=psyche)
 
         if action == "msg":
@@ -1016,12 +1068,15 @@ def run_console_cli(cfg: KatBotConfig, args: Any) -> int:
         if action == "energy":
             res = console.adjust_energy(
                 mode=args.mode,
+                battery_pct=getattr(args, "battery", None),
+                window_5h_val=getattr(args, "window_5h", None),
                 hour_val=args.hour,
                 day_val=args.day,
                 week_val=args.week,
                 month_val=args.month,
                 refill_all=bool(args.refill),
                 clear_chatter=bool(args.clear_chatter),
+                reset_calibration=bool(getattr(args, "reset_calibration", False)),
                 notify_ai=bool(args.notify or args.message),
                 console_message=args.message or "",
                 source="cli",
@@ -1029,8 +1084,8 @@ def run_console_cli(cfg: KatBotConfig, args: Any) -> int:
             e = res["energy"]
             print(
                 f"精力调整完成：综合 {e['energy_pct']}% ({e['tier']}) | "
-                f"时 {e['hour_energy_pct']}% / 日 {e['day_energy_pct']}% / "
-                f"周 {e['week_energy_pct']}% / 月 {e['month_energy_pct']}%"
+                f"社交电量 {e['battery_pct']}% / 5h窗口 {e['window_5h_pct']}% / "
+                f"月健康度 {e['month_health'] * 100:.0f}%"
             )
             return 0
 

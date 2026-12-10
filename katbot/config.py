@@ -485,27 +485,37 @@ class SessionConfig:
 
 @dataclass(slots=True)
 class EnergyConfig:
-    """Token 双池精力引擎、心情条、预期消耗 ROI 与投喂参数配置。"""
+    """v1.10.0 拟人社交电量 + 在线成本自校准 + 5h/月弹性配额 + 心情条与 ROI 配置。"""
 
     enabled: bool = True
     # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
     prompt_weight: float = 1.0
     cached_weight: float = 0.2
     completion_weight: float = 3.0
-    # 四池阶梯等效 Token 预算（月为硬性总额度，周/日/小时为预期容量并由连续 ODE 动态向下释放）
-    # 必须满足：hourly * 非睡眠小时数 > daily，daily * 7 > weekly，weekly * (30/7) > monthly
+    # 核心财务配额（Layer 1）：月度硬总额度 + 5 小时弹性保险丝窗口（0 表示按剩余日均预算自动推导）
+    monthly_effective_budget: int = 12_000_000
+    window_5h_budget: int = 0  # 0 = 自动推导为 B_day* × window_5h_ratio；>0 则作为 5h 基准窗口并随月度健康度弹性缩放
+    window_5h_ratio: float = 0.55  # 自动推导 5h 窗口占剩余日均预算的比例
+    window_5h_enter_pct: float = 10.0  # 5h 保险丝余量 <= 10% 触发财务冷却锁
+    window_5h_exit_pct: float = 40.0  # 5h 保险丝滑回 >= 40% 解除财务冷却锁
+    # 兼容旧配置字段（不再参与四池 ODE 计算，仅保留读取兼容防止旧 config.toml 报错）
     hourly_effective_budget: int = 150_000
     daily_effective_budget: int = 650_000
     weekly_effective_budget: int = 3_600_000
-    monthly_effective_budget: int = 12_000_000
-    # 四级精力分段阈值
+    # 拟人社交电量与 PFM 脉冲频率调制参数（Layer 2）
+    comfort_waves_per_day: float = 4.5  # 生理舒适上限（每天最多满血水群波次，预算再宽裕也不变话痨）
+    idle_budget_share: float = 0.22  # 休息期空转巡检最多占日均可用预算的比例（自动推导休息巡检倍率）
+    drain_per_message: float = 5.0  # 每发送 1 条消息消耗的社交电量点
+    drain_per_active_min: float = 2.5  # 活跃水群每持续 1 分钟消耗的社交电量点
+    drain_per_10k_tokens: float = 0.8  # 每消耗 1 万等效 Token 的轻微认知消耗（让纯潜水几乎不掉电）
+    # 四级精力分段阈值（作用于拟人社交电量）
     abundant_threshold: float = 0.70
     normal_threshold: float = 0.35
     tired_threshold: float = 0.15
-    # 抗锯齿滞回充电锁（仅盯小时池，日/月末自动按上级余额对齐出关线防锁死）
-    recharge_enter_pct: float = 5.0  # 小时池 <= 5% 进入休整充电锁（仅开发者私聊/群@应急放行）
-    recharge_exit_pct: float = 70.0  # 小时池恢复至 >= 70% 解锁满血出关
-    # 极简 15 分钟防刷屏刹车（与 Token 精力正交）
+    # 社交电量滞回小憩充能锁（<= 15% 进入小憩 -> >= 70% 满血出关）
+    recharge_enter_pct: float = 15.0
+    recharge_exit_pct: float = 70.0
+    # 极简 15 分钟防刷屏刹车（与社交电量正交）
     chatter_soft_msgs_15m: int = 6
     chatter_hard_msgs_15m: int = 10
     # 心情条与长期均值死区负反馈参数（死区内零梯度保留个性，越界平滑拉回）
@@ -515,7 +525,7 @@ class EnergyConfig:
     mood_deadband_high: float = 70.0
     mood_ema_hours: float = 48.0
     mood_adapt_rate: float = 0.08
-    # 精力消耗节奏死区负反馈参数（死区内零梯度，长期过快/过慢时微调动态状态乘子）
+    # 旧版精力死区参数（保留字段兼容旧 config.toml，v1.10.0 起由在线成本自校准 + 月度健康度接管）
     energy_deadband_low: float = 0.35
     energy_deadband_high: float = 0.78
     energy_ema_hours: float = 24.0
@@ -532,11 +542,24 @@ class EnergyConfig:
     roi_prior_beta: float = 1.5
     roi_decay: float = 0.85
     roi_exploration_weight: float = 0.12
-    # 开发者投喂 Token 的心情加成参数
+    # 开发者投喂 Token 的心情与社交电量加成参数
     feed_mood_per_10k: float = 1.5
     feed_mood_max_bonus: float = 12.0
     # 精力处于 normal(35%-70%) 时后台记忆巩固蓄水门槛
     consolidation_batch_min_msgs: int = 16
+
+
+@dataclass(slots=True)
+class CalibrationConfig:
+    """在线成本自校准先验（零隐私；导出配置包时自动写入，供同模型新实例免磨合冷启动）。"""
+
+    tokens_per_pt: float = 0.0  # >0 表示有效先验：每 1 点社交电量对应的实测等效 Token
+    tokens_per_peek: float = 0.0  # >0 表示有效先验：每次 RESTING 空转巡检的实测等效 Token
+    source_model: str = ""  # 产出该先验的主模型名（环境指纹）
+    prompt_pack: str = ""  # 产出该先验的提示词包名（环境指纹）
+    thinking_mode: str = ""  # "off" | "dynamic" | "always"（环境指纹）
+    sample_waves: float = 0.0  # 导出时已累积的有效折合波次（先验置信度）
+    calibrated_at: float = 0.0  # 最近标定时间戳
 
 
 @dataclass(slots=True)
@@ -575,25 +598,33 @@ class ProfilesConfig:
 
 @dataclass(slots=True)
 class MemoryConfig:
-    """记忆系统、中期笔记板与随机联想配置。"""
+    """v1.11.0 记忆系统、优先级衰减中期记忆池、人物标签与随机联想配置。"""
 
     enable_background_consolidation: bool = True
     consolidation_two_stage: bool = True  # 两阶段精确巩固（抽候选原子事实 -> 逐条混合检索旧记忆 -> 精细更新）
     serendipity_count: int = 1  # 非紧急唤醒时随机联想抽样条数（0 表示关闭）
     recall_default_top_k: int = 6
-    # v1.8.2 醒来混合 Embedding RAG 高阈值预注入（touch=False、短超时降级、宁缺毋滥）
+    # v1.8.2 / v1.11.0 醒来混合 Embedding RAG 高阈值预注入（touch=False、短超时降级、与中期池/人物标签互补去重）
     wake_rag_enabled: bool = True
-    wake_rag_top_k: int = 3
+    wake_rag_top_k: int = 2  # v1.11.0 中期池(8条)+人物标签直查已承接近期话题，远期 RAG 缩至 2 条省 Token
     wake_rag_min_vec_sim: float = 0.50  # 向量余弦相似度硬门槛（不达标不注入，防止噪声污染）
     wake_rag_min_fts_rel: float = 0.45  # 降级纯 FTS5 时的相关性硬门槛
     wake_rag_max_chars: int = 200  # 预注入记忆总字数硬上限
     wake_rag_timeout_sec: float = 1.5  # 外部 Embedding 短超时，超时自动静默降级为 FTS5
-    default_half_life_days: float = 14.0  # 默认记忆衰减半衰期
-    archive_score_threshold: float = 0.12  # 衰减到该阈值以下转入软归档
-    # 中期记忆笔记板硬性容量限制（低开销常驻注入醒来上下文，满额需先删再写）
-    board_max_items: int = 6
-    board_max_total_chars: int = 180
-    board_max_item_chars: int = 60
+    wake_person_tag_max_items: int = 3  # 醒来时按在场人物标签 0-Embedding 直查的长期记忆条数上限
+    default_half_life_days: float = 14.0  # 默认长期记忆衰减半衰期
+    archive_score_threshold: float = 0.12  # 长期记忆衰减到该阈值以下转入软归档
+    # v1.11.0 优先级+快速时间衰减中期记忆池（满额自动淘汰最低有效优先级，达标自动晋升长期记忆）
+    board_max_items: int = 8
+    board_max_total_chars: int = 320
+    board_max_item_chars: int = 55
+    board_half_life_low_hours: float = 18.0  # low 档优先级半衰期（小时）
+    board_half_life_mid_hours: float = 36.0  # mid 档优先级半衰期（小时）
+    board_half_life_high_hours: float = 60.0  # high 档优先级半衰期（小时）
+    board_promote_min_age_hours: float = 36.0  # 久留自然晋升长期记忆的最小驻留时长（小时）
+    board_promote_min_eff_priority: float = 0.42  # 久留自然晋升所需的最低有效优先级门槛
+    board_promote_boost_count: int = 2  # 高频续火提前晋升所需的 boost 次数门槛
+    board_promote_boost_min_age_hours: float = 12.0  # 高频续火提前晋升的最小驻留时长（小时）
 
 
 @dataclass(slots=True)
@@ -640,6 +671,7 @@ class KatBotConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     rhythm: RhythmConfig = field(default_factory=RhythmConfig)
     energy: EnergyConfig = field(default_factory=EnergyConfig)
+    calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     homeostasis: HomeostasisConfig = field(default_factory=HomeostasisConfig)
     profiles: ProfilesConfig = field(default_factory=ProfilesConfig)
     horizon: HorizonConfig = field(default_factory=HorizonConfig)
@@ -741,6 +773,7 @@ def load_config(path: str | Path | None = None) -> KatBotConfig:
     _merge_dataclass(cfg.transport, raw.get("transport"))
     _merge_dataclass(cfg.rhythm, raw.get("rhythm"))
     _merge_dataclass(cfg.energy, raw.get("energy"))
+    _merge_dataclass(cfg.calibration, raw.get("calibration"))
     _merge_dataclass(cfg.homeostasis, raw.get("homeostasis"))
     _merge_dataclass(cfg.profiles, raw.get("profiles"))
     _merge_dataclass(cfg.horizon, raw.get("horizon"))

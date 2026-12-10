@@ -67,13 +67,27 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         importance = float(args.get("importance") or 0.65)
         ttl_days = float(args["ttl_days"]) if args.get("ttl_days") else None
 
+        about_nick = str(args.get("about_nickname") or "").strip()
+        raw_people = args.get("people")
+        pids = state.people.resolve_person_names_to_ids(raw_people)
+        if about_nick:
+            for uid in state.people.resolve_person_names_to_ids([about_nick]):
+                if uid not in pids:
+                    pids.insert(0, uid)
+
         scope_type, scope_id, keywords = _resolve_memory_scope(
-            about_nickname=str(args.get("about_nickname") or ""),
+            about_nickname=about_nick or (pids[0] if len(pids) == 1 else ""),
             raw_scope_type=str(args.get("scope_type") or ""),
             chat_id=ctx.focus_chat_id,
             chat_type=ctx.focus_chat_type,
             keywords=str(args.get("keywords") or ""),
         )
+        # 多人标签名称顺带加入检索关键词
+        if pids:
+            pnames = state.people.resolve_ids_to_canonical_names(pids)
+            for nm in pnames:
+                if nm and nm not in keywords:
+                    keywords = f"{keywords} {nm}".strip()
 
         await state.long_term.anote_impression(
             content=content,
@@ -83,6 +97,7 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
             keywords=keywords,
             importance=importance,
             ttl_days=ttl_days,
+            person_ids=pids,
         )
         return "已经记在心里了（请自然继续聊天，不要向对方汇报“已记录”）。"
 
@@ -91,15 +106,31 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         if action == "add":
             content = str(args.get("text") if args.get("text") is not None else args.get("content") or "").strip()
             delay_min = args.get("delay_minutes")
+            prio = args.get("priority") if args.get("priority") is not None else "mid"
+            raw_people = args.get("people") if args.get("people") is not None else args.get("about")
+            rep_id = args.get("replace") if args.get("replace") is not None else args.get("replace_id")
             _ok, msg, _item = state.plans.add_note(
                 content,
                 delay_minutes=float(delay_min) if delay_min else None,
                 chat_id=ctx.focus_chat_id,
+                priority=prio,
+                people=raw_people,
+                replace_id=int(rep_id) if rep_id is not None else None,
             )
             return msg
 
         raw_id = args.get("note_id") if args.get("note_id") is not None else args.get("plan_id")
-        if action in ("remove", "delete", "done", "cancel") and raw_id is not None:
+        if action == "boost" and raw_id is not None:
+            try:
+                nid = int(raw_id)
+            except (TypeError, ValueError):
+                return "请提供有效的数字编号 note_id。"
+            boosted = state.plans.boost_note(nid, priority=args.get("priority"))
+            if boosted is None:
+                return f"中期记忆池里没有编号为 #{nid} 的活跃条目。"
+            return f"已为中期记忆 #{nid} 重置衰减计时（续×{boosted.boost_count}，档位={boosted.priority_tier}）。"
+
+        if action in ("remove", "delete", "done", "cancel", "drop") and raw_id is not None:
             try:
                 nid = int(raw_id)
             except (TypeError, ValueError):
@@ -117,8 +148,12 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
                 about_nick = str(
                     args.get("about") if args.get("about") is not None else args.get("about_nickname") or ""
                 )
+                pids = list(existing.person_ids)
+                for uid in state.people.resolve_person_names_to_ids(args.get("people") or ([about_nick] if about_nick else [])):
+                    if uid not in pids:
+                        pids.append(uid)
                 scope_type, scope_id, keywords = _resolve_memory_scope(
-                    about_nickname=about_nick,
+                    about_nickname=about_nick or (pids[0] if len(pids) == 1 else ""),
                     chat_id=existing.chat_id or ctx.focus_chat_id,
                     chat_type=ctx.focus_chat_type if not existing.chat_id else None,
                     keywords=str(args.get("keywords") or ""),
@@ -133,7 +168,9 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
                     category=category,
                     keywords=keywords,
                     importance=0.72,
+                    person_ids=pids,
                 )
+                state.plans.mark_promoted_to_ltm(nid)
                 state.plans.remove_note(nid, status="promoted")
                 usage = state.plans.get_usage()
                 return (
@@ -152,9 +189,9 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         return state.plans.format_list_for_tool(limit=20)
 
     async def handle_memory(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
-        action = str(args.get("action") or "list").strip().lower()
-        if action in ("recall", "search", "query"):
-            q = str(args.get("text") or args.get("query") or args.get("content") or "").strip()
+        raw_action = str(args.get("action") or "").strip().lower()
+        if not raw_action or raw_action in ("recall", "search", "query"):
+            q = str(args.get("query") or args.get("text") or args.get("content") or "").strip()
             return await handle_recall_memory({"query": q}, ctx)
         return await handle_manage_notes(args, ctx)
 
@@ -166,12 +203,29 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         if prof is None:
             return f"暂时没有关于 '{ref}' 的人物档案，可能还不熟。"
         card = state.people.format_person_card(prof)
-        query_terms = " ".join(
-            dict.fromkeys(t for t in (prof.canonical_name, prof.last_nickname, prof.user_id) if t)
-        )
-        rel_mems = await state.long_term.recall(query_terms, top_k=3)
-        if rel_mems:
-            card += "\n相关记忆：\n" + state.long_term.format_memories_as_impressions(rel_mems)
+        # v1.11.0 精确展示绑定到此人 user_id 的中期记忆池条目与长期记忆
+        mt_items = state.plans.list_pending_by_person(prof.user_id)
+        if mt_items:
+            mt_lines = [
+                f"- #{p.id} [{state.plans.heat_label(state.plans.compute_effective_priority(p))}·"
+                f"{state.plans.compute_effective_priority(p):.2f}] {p.content}"
+                for p in mt_items[:4]
+            ]
+            card += "\n近期中期记忆池关联：\n" + "\n".join(mt_lines)
+
+        tagged_mems = state.long_term.recall_by_persons([prof.user_id], limit_per_person=5, total_limit=5)
+        seen_ids = {m.id for m in tagged_mems}
+        if len(tagged_mems) < 4:
+            query_terms = " ".join(
+                dict.fromkeys(t for t in (prof.canonical_name, prof.last_nickname, prof.user_id) if t)
+            )
+            extra = await state.long_term.recall(query_terms, top_k=3)
+            for em in extra:
+                if em.id not in seen_ids:
+                    tagged_mems.append(em)
+                    seen_ids.add(em.id)
+        if tagged_mems:
+            card += "\n相关长期记忆：\n" + state.long_term.format_memories_as_impressions(tagged_mems[:5])
         return card
 
     async def handle_update_person_impression(
@@ -213,32 +267,31 @@ def register_state_tools(broker: ToolBroker, state: BotState) -> None:
         [
             ToolSpec(
                 name="memory",
-                description="深查记忆或管笔记板(高相关记忆已自动浮现,不够再recall): recall/list/add/remove。",
+                description="深查长期记忆(近期中期池与在场人物记忆已自动浮现,不够再查)。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["recall", "list", "add", "remove"]},
-                        "text": {"type": "string", "description": "recall词或add内容"},
-                        "note_id": {"type": "integer"},
-                        "delay_minutes": {"type": "number", "description": "可选提醒分钟"},
-                        "promote": {"type": "boolean", "description": "remove转长期"},
-                        "about": {"type": "string", "description": "关联群友名"},
+                        "query": {"type": "string", "description": "回忆线索或人名"},
                         "memo": {"type": "string"},
                         "think_next": {"type": "boolean"},
                     },
-                    "required": ["action"],
                 },
                 handler=handle_memory,
                 core=True,
             ),
             ToolSpec(
                 name="note_impression",
-                description="手动将值得长期记住的事记入长期记忆（填 about_nickname 自动归属到该群友）。",
+                description="手动将值得长期记住的事记入长期记忆（填 people 或 about_nickname 自动锚定对应群友）。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "content": {"type": "string", "description": "简短印象描述"},
-                        "about_nickname": {"type": "string", "description": "可选：关联的群友称呼/QQ号"},
+                        "people": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选：关联的群友唯一称呼列表",
+                        },
+                        "about_nickname": {"type": "string", "description": "可选：关联的单个群友称呼/QQ号"},
                         "category": {
                             "type": "string",
                             "enum": ["fact", "preference", "episode", "meme", "relation"],

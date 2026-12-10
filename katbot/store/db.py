@@ -143,6 +143,14 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF search_tokens ON memori
     INSERT INTO memories_fts(rowid, search_tokens) VALUES (new.id, new.search_tokens);
 END;
 
+CREATE TABLE IF NOT EXISTS memory_person_tags (
+    memory_id INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (memory_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mpt_user ON memory_person_tags(user_id);
+
 CREATE TABLE IF NOT EXISTS skim_cache (
     chat_id TEXT NOT NULL,
     start_seq INTEGER NOT NULL,
@@ -158,7 +166,13 @@ CREATE TABLE IF NOT EXISTS plans (
     due_at REAL,
     chat_id TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    base_priority REAL NOT NULL DEFAULT 0.72,
+    priority_tier TEXT NOT NULL DEFAULT 'mid',
+    last_boosted_at REAL NOT NULL DEFAULT 0.0,
+    boost_count INTEGER NOT NULL DEFAULT 0,
+    promoted_to_ltm INTEGER NOT NULL DEFAULT 0,
+    person_ids_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS runtime_state (
@@ -179,6 +193,8 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     at_success_ts_json TEXT NOT NULL DEFAULT '[]',
     last_interaction_summary TEXT NOT NULL DEFAULT '',
     last_interaction_at REAL NOT NULL DEFAULT 0.0,
+    first_seen_chat_id TEXT NOT NULL DEFAULT '',
+    first_seen_chat_name TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL
 );
 
@@ -313,6 +329,54 @@ class KatBotDB:
             self._conn.execute(
                 "ALTER TABLE user_profiles ADD COLUMN last_interaction_at REAL NOT NULL DEFAULT 0.0"
             )
+        if "first_seen_chat_id" not in prof_cols:
+            self._conn.execute(
+                "ALTER TABLE user_profiles ADD COLUMN first_seen_chat_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "first_seen_chat_name" not in prof_cols:
+            self._conn.execute(
+                "ALTER TABLE user_profiles ADD COLUMN first_seen_chat_name TEXT NOT NULL DEFAULT ''"
+            )
+
+        # v1.11.0 兼容旧库：为 plans 自动补齐优先级衰减、晋升与多人物标签列
+        plan_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(plans)").fetchall()
+        }
+        for col_name, col_def in (
+            ("base_priority", "REAL NOT NULL DEFAULT 0.72"),
+            ("priority_tier", "TEXT NOT NULL DEFAULT 'mid'"),
+            ("last_boosted_at", "REAL NOT NULL DEFAULT 0.0"),
+            ("boost_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("promoted_to_ltm", "INTEGER NOT NULL DEFAULT 0"),
+            ("person_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in plan_cols:
+                self._conn.execute(f"ALTER TABLE plans ADD COLUMN {col_name} {col_def}")
+        self._conn.execute(
+            "UPDATE plans SET last_boosted_at = created_at WHERE last_boosted_at <= 0"
+        )
+
+        # v1.11.0 兼容旧库：自动创建 memory_person_tags 并从已有 scope_type='user' 记忆回填人物标签
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_person_tags (
+                memory_id INTEGER NOT NULL,
+                user_id TEXT NOT NULL,
+                PRIMARY KEY (memory_id, user_id)
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mpt_user ON memory_person_tags(user_id)"
+        )
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO memory_person_tags(memory_id, user_id)
+            SELECT id, scope_id FROM memories
+            WHERE scope_type = 'user' AND scope_id != '' AND scope_id != 'global'
+            """
+        )
 
         # 为历史尚未分配 canonical_name 的已有档案回填全局唯一称呼
         self._backfill_canonical_names()
@@ -415,10 +479,41 @@ class KatBotDB:
             cleaned = cleaned[:max_len].strip()
         return cleaned
 
+    @staticmethod
+    def sanitize_chat_short_name(
+        chat_name: str, *, chat_type: str = "group", max_len: int = 6
+    ) -> str:
+        """提取适合标注在重名用户后面的简短初识来源标签（如群简称或“私聊”）。"""
+        if chat_type == "private":
+            return "私聊"
+        raw = re.sub(r"[\r\n\t\[\]()（）【】{}<>《》|/\\]+", " ", str(chat_name or ""))
+        raw = re.sub(r"\s+", "", raw).strip()
+        if not raw or raw.startswith("group:"):
+            return ""
+        # 去掉常见泛化后缀（仅在剩余有效前缀 >= 2 字时剥离，保留辨识度）
+        for suffix in ("官方交流群", "交流群", "聊天群", "讨论群", "测试群", "水群", "大群", "小群", "群"):
+            if raw.endswith(suffix) and len(raw) - len(suffix) >= 2:
+                raw = raw[: -len(suffix)]
+                break
+        if len(raw) > max_len:
+            raw = raw[:max_len]
+        return raw.strip()
+
     @classmethod
     def _pick_unique_from_taken(
-        cls, candidates: list[str], user_id: str, taken_lower: set[str]
+        cls,
+        candidates: list[str],
+        user_id: str,
+        taken_lower: set[str],
+        *,
+        first_seen_chat_name: str = "",
+        first_seen_chat_type: str = "group",
     ) -> str:
+        """确定性分配全局唯一称呼：
+        1. 首选 candidates[0]（v1.11.0 优先 QQ 昵称）；
+        2. 若首选已被占用且已知初识群/私聊，则优先拼 `首选(群简称)` / `首选(私聊)`；
+        3. 若仍冲突（如同群同昵称），再尝试备用候选（如群名片）或 `首选(群简称2)` / `#2`。
+        """
         cleaned_list: list[str] = []
         seen_c: set[str] = set()
         for raw in candidates:
@@ -427,17 +522,37 @@ class KatBotDB:
                 cleaned_list.append(c)
                 seen_c.add(c.casefold())
 
-        for c in cleaned_list:
+        primary = (
+            cleaned_list[0]
+            if cleaned_list
+            else (f"群友{user_id[-4:]}" if len(user_id) >= 4 else f"群友{user_id}")
+        )
+        if primary.casefold() not in taken_lower:
+            return primary
+
+        chat_short = cls.sanitize_chat_short_name(
+            first_seen_chat_name, chat_type=first_seen_chat_type
+        )
+        if chat_short:
+            suffix = f"({chat_short})"
+            stem = primary[: max(1, 20 - len(suffix))].rstrip()
+            annotated = f"{stem}{suffix}"
+            if annotated.casefold() not in taken_lower:
+                return annotated
+
+        # 再尝试其余备用候选（例如群名片与昵称不同时）
+        for c in cleaned_list[1:]:
             if c.casefold() not in taken_lower:
                 return c
 
-        base = cleaned_list[0] if cleaned_list else (f"群友{user_id[-4:]}" if len(user_id) >= 4 else f"群友{user_id}")
-        if base.casefold() not in taken_lower:
-            return base
+        # 若仍碰撞，按带群简称编号或 #2/#3 兜底
         idx = 2
         while True:
-            suffix = f"#{idx}"
-            stem = base[: max(1, 20 - len(suffix))].rstrip()
+            if chat_short:
+                suffix = f"({chat_short}{idx})"
+            else:
+                suffix = f"#{idx}"
+            stem = primary[: max(1, 20 - len(suffix))].rstrip()
             proposal = f"{stem}{suffix}"
             if proposal.casefold() not in taken_lower:
                 return proposal
@@ -1066,8 +1181,132 @@ class KatBotDB:
             status=row["status"],
         )
 
+    def _attach_person_tags(self, items: list[MemoryItem]) -> list[MemoryItem]:
+        """批量挂载记忆的多人物 user_id 标签（单次 IN 查询，避免 N+1）。"""
+        if not items:
+            return items
+        tag_map = self.get_memory_person_tags([it.id for it in items if it.id > 0])
+        for it in items:
+            tags = list(tag_map.get(it.id, []))
+            if it.scope_type == "user" and it.scope_id and it.scope_id != "global" and it.scope_id not in tags:
+                tags.insert(0, it.scope_id)
+            it.person_ids = tags
+        return items
+
+    def set_memory_person_tags(self, memory_id: int, user_ids: list[str]) -> list[str]:
+        """覆盖设置某条长期记忆关联的多人物 user_id 标签。"""
+        mid = int(memory_id)
+        cleaned = list(
+            dict.fromkeys(
+                str(uid).strip()
+                for uid in (user_ids or [])
+                if str(uid).strip() and str(uid).strip() not in ("global", "system")
+            )
+        )
+        self._conn.execute("DELETE FROM memory_person_tags WHERE memory_id = ?", (mid,))
+        for uid in cleaned:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO memory_person_tags(memory_id, user_id) VALUES (?, ?)",
+                (mid, uid),
+            )
+        self._maybe_commit()
+        return cleaned
+
+    def get_memory_person_tags(self, memory_ids: list[int]) -> dict[int, list[str]]:
+        if not memory_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(int(mid) for mid in memory_ids if int(mid) > 0))
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = self._conn.execute(
+            f"""
+            SELECT memory_id, user_id FROM memory_person_tags
+            WHERE memory_id IN ({placeholders})
+            ORDER BY memory_id ASC, rowid ASC
+            """,
+            unique_ids,
+        ).fetchall()
+        out: dict[int, list[str]] = {}
+        for r in rows:
+            out.setdefault(int(r["memory_id"]), []).append(str(r["user_id"]))
+        return out
+
+    def list_memories_by_person(
+        self, user_id: str, *, status: str = "active", limit: int = 20
+    ) -> list[MemoryItem]:
+        """按人物 user_id 精确直查所有绑定该人物标签的长期记忆（0 Embedding 成本）。"""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return []
+        now = time.time()
+        if status == "all":
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT m.* FROM memories m
+                LEFT JOIN memory_person_tags t ON t.memory_id = m.id
+                WHERE t.user_id = ? OR (m.scope_type = 'user' AND m.scope_id = ?)
+                ORDER BY m.importance DESC, m.last_accessed_at DESC
+                LIMIT ?
+                """,
+                (uid, uid, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT m.* FROM memories m
+                LEFT JOIN memory_person_tags t ON t.memory_id = m.id
+                WHERE m.status = ?
+                  AND (m.expires_at IS NULL OR m.expires_at > ?)
+                  AND (t.user_id = ? OR (m.scope_type = 'user' AND m.scope_id = ?))
+                ORDER BY m.importance DESC, m.last_accessed_at DESC
+                LIMIT ?
+                """,
+                (status, now, uid, uid, limit),
+            ).fetchall()
+        return self._attach_person_tags([self._row_to_memory(r) for r in rows])
+
+    def list_memories_by_persons(
+        self,
+        user_ids: list[str],
+        *,
+        limit_per_person: int = 2,
+        total_limit: int = 6,
+    ) -> list[MemoryItem]:
+        """按多个在场人物 user_id 轮询直查高价值长期记忆（供醒来快照 0-Embedding 精准挂载）。"""
+        clean_uids = list(dict.fromkeys(str(u).strip() for u in (user_ids or []) if str(u).strip()))
+        if not clean_uids or total_limit <= 0:
+            return []
+        per_user: list[list[MemoryItem]] = []
+        for uid in clean_uids[:8]:
+            rows = self.list_memories_by_person(uid, status="active", limit=max(1, limit_per_person))
+            if rows:
+                per_user.append(rows)
+        picked: list[MemoryItem] = []
+        seen: set[int] = set()
+        depth = 0
+        while per_user and len(picked) < total_limit:
+            progressed = False
+            for lst in per_user:
+                if depth < len(lst):
+                    progressed = True
+                    it = lst[depth]
+                    if it.id not in seen:
+                        seen.add(it.id)
+                        picked.append(it)
+                        if len(picked) >= total_limit:
+                            break
+            if not progressed:
+                break
+            depth += 1
+        return picked
+
     def add_memory(
-        self, item: MemoryItem, *, embedding: list[float] | None = None
+        self,
+        item: MemoryItem,
+        *,
+        embedding: list[float] | None = None,
+        person_ids: list[str] | None = None,
     ) -> MemoryItem:
         tokens = tokenize_for_fts(f"{item.content} {item.keywords}")
         emb_blob = pack_embedding(embedding)
@@ -1097,12 +1336,21 @@ class KatBotDB:
             ),
         )
         item.id = int(cur.lastrowid)
+        merged_pids = list(person_ids if person_ids is not None else item.person_ids)
+        if item.scope_type == "user" and item.scope_id and item.scope_id != "global":
+            if item.scope_id not in merged_pids:
+                merged_pids.insert(0, item.scope_id)
+        item.person_ids = self.set_memory_person_tags(item.id, merged_pids)
         self._maybe_commit()
         return item
 
     def get_memory(self, memory_id: int) -> MemoryItem | None:
         row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
-        return self._row_to_memory(row) if row is not None else None
+        if row is None:
+            return None
+        item = self._row_to_memory(row)
+        self._attach_person_tags([item])
+        return item
 
     def update_memory(
         self,
@@ -1114,6 +1362,7 @@ class KatBotDB:
         confidence: float | None = None,
         status: str | None = None,
         embedding: list[float] | None = None,
+        person_ids: list[str] | None = None,
     ) -> None:
         row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
         if not row:
@@ -1141,7 +1390,85 @@ class KatBotDB:
                 memory_id,
             ),
         )
+        if person_ids is not None:
+            merged_pids = list(person_ids)
+            if row["scope_type"] == "user" and row["scope_id"] and row["scope_id"] != "global":
+                if row["scope_id"] not in merged_pids:
+                    merged_pids.insert(0, str(row["scope_id"]))
+            self.set_memory_person_tags(memory_id, merged_pids)
         self._maybe_commit()
+
+    def delete_memory(self, memory_id: int, *, hard_delete: bool = True) -> bool:
+        """删除单条长期记忆：hard_delete=True 时彻底删除并同步清理 FTS5 与人物标签；False 时标记 invalidated。"""
+        mid = int(memory_id)
+        row = self._conn.execute("SELECT id FROM memories WHERE id = ?", (mid,)).fetchone()
+        if row is None:
+            return False
+        if hard_delete:
+            self._conn.execute("DELETE FROM memory_person_tags WHERE memory_id = ?", (mid,))
+            self._conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
+        else:
+            self._conn.execute("UPDATE memories SET status = 'invalidated' WHERE id = ?", (mid,))
+        self._maybe_commit()
+        return True
+
+    def delete_memories(self, memory_ids: list[int], *, hard_delete: bool = True) -> int:
+        """批量删除或作废多条长期记忆（原子事务）。"""
+        ids = list(dict.fromkeys(int(i) for i in (memory_ids or []) if int(i) > 0))
+        if not ids:
+            return 0
+        deleted = 0
+        with self.atomic():
+            for mid in ids:
+                if self.delete_memory(mid, hard_delete=hard_delete):
+                    deleted += 1
+        return deleted
+
+    def purge_person_memories_and_profiles(
+        self,
+        *,
+        include_profiles: bool = True,
+        clear_midterm_person_tags: bool = True,
+    ) -> dict[str, int]:
+        """一键彻底清理所有与人物相关的长期记忆、标签与可选人物档案（保留纯群梗/自身记忆）。"""
+        with self.atomic():
+            target_rows = self._conn.execute(
+                """
+                SELECT DISTINCT id FROM memories
+                WHERE scope_type = 'user'
+                   OR id IN (SELECT memory_id FROM memory_person_tags)
+                """
+            ).fetchall()
+            target_ids = [int(r["id"]) for r in target_rows]
+            tags_cnt = int(
+                self._conn.execute("SELECT COUNT(*) AS cnt FROM memory_person_tags").fetchone()["cnt"]
+            )
+            self._conn.execute("DELETE FROM memory_person_tags")
+            if target_ids:
+                placeholders = ",".join("?" for _ in target_ids)
+                self._conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", target_ids)
+                self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+
+            profiles_deleted = 0
+            if include_profiles:
+                profiles_deleted = int(
+                    self._conn.execute("SELECT COUNT(*) AS cnt FROM user_profiles").fetchone()["cnt"]
+                )
+                self._conn.execute("DELETE FROM user_profiles")
+
+            plans_updated = 0
+            if clear_midterm_person_tags:
+                cur = self._conn.execute(
+                    "UPDATE plans SET person_ids_json = '[]' WHERE person_ids_json != '[]'"
+                )
+                plans_updated = int(cur.rowcount or 0)
+
+        return {
+            "memories_deleted": len(target_ids),
+            "tags_deleted": tags_cnt,
+            "profiles_deleted": profiles_deleted,
+            "plans_untagged": plans_updated,
+        }
 
     def list_active_memory_embeddings(
         self, *, limit: int = 2000
@@ -1159,7 +1486,9 @@ class KatBotDB:
             """,
             (now, limit),
         ).fetchall()
-        return [(self._row_to_memory(r), bytes(r["embedding"])) for r in rows]
+        pairs = [(self._row_to_memory(r), bytes(r["embedding"])) for r in rows]
+        self._attach_person_tags([p[0] for p in pairs])
+        return pairs
 
     def touch_memories(self, memory_ids: list[int]) -> None:
         """记忆被召回时刷新访问计数与最后访问时间（访问强化）。"""
@@ -1191,7 +1520,7 @@ class KatBotDB:
             """,
             (now, limit),
         ).fetchall()
-        return [self._row_to_memory(r) for r in rows]
+        return self._attach_person_tags([self._row_to_memory(r) for r in rows])
 
     def list_oldest_active_memories(
         self,
@@ -1208,7 +1537,7 @@ class KatBotDB:
             """,
             (now, limit),
         ).fetchall()
-        return [self._row_to_memory(r) for r in rows]
+        return self._attach_person_tags([self._row_to_memory(r) for r in rows])
 
     def archive_expired_memories(self, now: float | None = None) -> int:
         """将已到达 expires_at 的 TTL 活跃记忆批量转入软归档。"""
@@ -1241,10 +1570,12 @@ class KatBotDB:
                 "SELECT * FROM memories WHERE status = ? ORDER BY id ASC LIMIT ?",
                 (status, limit),
             ).fetchall()
-        return [
+        pairs = [
             (self._row_to_memory(r), bytes(r["embedding"]) if r["embedding"] is not None else None)
             for r in rows
         ]
+        self._attach_person_tags([p[0] for p in pairs])
+        return pairs
 
     def add_memory_raw(self, item: MemoryItem, *, embedding_blob: bytes | None = None) -> MemoryItem:
         """直接插入一条记忆及可选原始 float32 字节（用于 JSON 无损导入）。"""
@@ -1275,25 +1606,44 @@ class KatBotDB:
             ),
         )
         item.id = int(cur.lastrowid)
+        merged_pids = list(item.person_ids)
+        if item.scope_type == "user" and item.scope_id and item.scope_id != "global":
+            if item.scope_id not in merged_pids:
+                merged_pids.insert(0, item.scope_id)
+        item.person_ids = self.set_memory_person_tags(item.id, merged_pids)
         self._maybe_commit()
         return item
+
+    def _row_to_plan(self, r: sqlite3.Row) -> PlanItem:
+        cols = set(r.keys())
+        raw_pids = r["person_ids_json"] if "person_ids_json" in cols else "[]"
+        try:
+            pids = [str(x).strip() for x in json.loads(raw_pids or "[]") if str(x).strip()]
+        except Exception:
+            pids = []
+        created_at = float(r["created_at"])
+        lb = float(r["last_boosted_at"]) if ("last_boosted_at" in cols and r["last_boosted_at"]) else created_at
+        return PlanItem(
+            id=int(r["id"]),
+            content=r["content"],
+            due_at=float(r["due_at"]) if r["due_at"] is not None else None,
+            chat_id=r["chat_id"],
+            status=r["status"],
+            created_at=created_at,
+            base_priority=float(r["base_priority"]) if "base_priority" in cols else 0.72,
+            priority_tier=str(r["priority_tier"] or "mid") if "priority_tier" in cols else "mid",
+            last_boosted_at=lb,
+            boost_count=int(r["boost_count"] or 0) if "boost_count" in cols else 0,
+            promoted_to_ltm=bool(r["promoted_to_ltm"]) if "promoted_to_ltm" in cols else False,
+            person_ids=pids,
+        )
 
     def list_all_plans(self, limit: int = 500) -> list[PlanItem]:
         rows = self._conn.execute(
             "SELECT * FROM plans ORDER BY id ASC LIMIT ?",
             (limit,),
         ).fetchall()
-        return [
-            PlanItem(
-                id=int(r["id"]),
-                content=r["content"],
-                due_at=float(r["due_at"]) if r["due_at"] is not None else None,
-                chat_id=r["chat_id"],
-                status=r["status"],
-                created_at=float(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_plan(r) for r in rows]
 
     def get_table_counts(self) -> dict[str, int]:
         """返回核心数据表的当前记录数，便于清空前预览确认。"""
@@ -1309,6 +1659,7 @@ class KatBotDB:
 
     def clear_memories(self) -> int:
         cnt = self.get_table_counts()["memories"]
+        self._conn.execute("DELETE FROM memory_person_tags")
         self._conn.execute("DELETE FROM memories")
         # 重建 FTS5 索引确保彻底干净
         self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
@@ -1400,35 +1751,61 @@ class KatBotDB:
                     results.append((item, 0.45))
                     seen_ids.add(item.id)
 
+        self._attach_person_tags([it for it, _ in results])
         return results[:limit]
 
     # ------------------------------------------------------------------
-    # 计划栈（Plans）
+    # 中期记忆池 / 计划栈（Plans）
     # ------------------------------------------------------------------
 
     def get_plan(self, plan_id: int) -> PlanItem | None:
         r = self._conn.execute("SELECT * FROM plans WHERE id = ?", (int(plan_id),)).fetchone()
         if r is None:
             return None
-        return PlanItem(
-            id=int(r["id"]),
-            content=r["content"],
-            due_at=float(r["due_at"]) if r["due_at"] is not None else None,
-            chat_id=r["chat_id"],
-            status=r["status"],
-            created_at=float(r["created_at"]),
-        )
+        return self._row_to_plan(r)
 
     def add_plan(
-        self, content: str, due_at: float | None = None, chat_id: str | None = None
+        self,
+        content: str,
+        due_at: float | None = None,
+        chat_id: str | None = None,
+        *,
+        base_priority: float = 0.72,
+        priority_tier: str = "mid",
+        last_boosted_at: float | None = None,
+        boost_count: int = 0,
+        promoted_to_ltm: bool = False,
+        person_ids: list[str] | None = None,
+        created_at: float | None = None,
+        status: str = "pending",
     ) -> PlanItem:
-        now = time.time()
+        now = float(created_at) if created_at is not None else time.time()
+        lb = float(last_boosted_at) if last_boosted_at is not None and last_boosted_at > 0 else now
+        clean_pids = list(
+            dict.fromkeys(str(u).strip() for u in (person_ids or []) if str(u).strip())
+        )
         cur = self._conn.execute(
             """
-            INSERT INTO plans(content, due_at, chat_id, status, created_at)
-            VALUES (?, ?, ?, 'pending', ?)
+            INSERT INTO plans(
+                content, due_at, chat_id, status, created_at,
+                base_priority, priority_tier, last_boosted_at,
+                boost_count, promoted_to_ltm, person_ids_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (content, due_at, chat_id, now),
+            (
+                content,
+                due_at,
+                chat_id,
+                status,
+                now,
+                float(base_priority),
+                str(priority_tier or "mid"),
+                lb,
+                int(boost_count),
+                1 if promoted_to_ltm else 0,
+                json.dumps(clean_pids, ensure_ascii=False),
+            ),
         )
         self._maybe_commit()
         return PlanItem(
@@ -1436,11 +1813,71 @@ class KatBotDB:
             content=content,
             due_at=due_at,
             chat_id=chat_id,
-            status="pending",
+            status=status,
             created_at=now,
+            base_priority=float(base_priority),
+            priority_tier=str(priority_tier or "mid"),
+            last_boosted_at=lb,
+            boost_count=int(boost_count),
+            promoted_to_ltm=bool(promoted_to_ltm),
+            person_ids=clean_pids,
         )
 
-    def list_pending_plans(self, limit: int = 10) -> list[PlanItem]:
+    def update_plan(
+        self,
+        plan_id: int,
+        *,
+        content: str | None = None,
+        due_at: Any = ...,
+        base_priority: float | None = None,
+        priority_tier: str | None = None,
+        last_boosted_at: float | None = None,
+        boost_count: int | None = None,
+        promoted_to_ltm: bool | None = None,
+        person_ids: list[str] | None = None,
+        status: str | None = None,
+    ) -> PlanItem | None:
+        existing = self.get_plan(plan_id)
+        if existing is None:
+            return None
+        new_content = content if content is not None else existing.content
+        new_due = existing.due_at if due_at is ... else due_at
+        new_bp = float(base_priority) if base_priority is not None else existing.base_priority
+        new_tier = str(priority_tier) if priority_tier is not None else existing.priority_tier
+        new_lb = float(last_boosted_at) if last_boosted_at is not None else existing.last_boosted_at
+        new_bc = int(boost_count) if boost_count is not None else existing.boost_count
+        new_prom = bool(promoted_to_ltm) if promoted_to_ltm is not None else existing.promoted_to_ltm
+        new_pids = (
+            list(dict.fromkeys(str(u).strip() for u in person_ids if str(u).strip()))
+            if person_ids is not None
+            else existing.person_ids
+        )
+        new_status = status if status is not None else existing.status
+        self._conn.execute(
+            """
+            UPDATE plans
+            SET content = ?, due_at = ?, base_priority = ?, priority_tier = ?,
+                last_boosted_at = ?, boost_count = ?, promoted_to_ltm = ?,
+                person_ids_json = ?, status = ?
+            WHERE id = ?
+            """,
+            (
+                new_content,
+                new_due,
+                new_bp,
+                new_tier,
+                new_lb,
+                new_bc,
+                1 if new_prom else 0,
+                json.dumps(new_pids, ensure_ascii=False),
+                new_status,
+                int(plan_id),
+            ),
+        )
+        self._maybe_commit()
+        return self.get_plan(plan_id)
+
+    def list_pending_plans(self, limit: int = 20) -> list[PlanItem]:
         rows = self._conn.execute(
             """
             SELECT * FROM plans
@@ -1450,17 +1887,7 @@ class KatBotDB:
             """,
             (limit,),
         ).fetchall()
-        return [
-            PlanItem(
-                id=int(r["id"]),
-                content=r["content"],
-                due_at=float(r["due_at"]) if r["due_at"] is not None else None,
-                chat_id=r["chat_id"],
-                status=r["status"],
-                created_at=float(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_plan(r) for r in rows]
 
     def get_due_plans(self, now: float | None = None) -> list[PlanItem]:
         ts = now if now is not None else time.time()
@@ -1472,17 +1899,7 @@ class KatBotDB:
             """,
             (ts,),
         ).fetchall()
-        return [
-            PlanItem(
-                id=int(r["id"]),
-                content=r["content"],
-                due_at=float(r["due_at"]),
-                chat_id=r["chat_id"],
-                status=r["status"],
-                created_at=float(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_plan(r) for r in rows]
 
     def update_plan_status(self, plan_id: int, status: str) -> None:
         self._conn.execute("UPDATE plans SET status = ? WHERE id = ?", (status, plan_id))
@@ -1578,6 +1995,7 @@ class KatBotDB:
     # ------------------------------------------------------------------
 
     def _row_to_profile(self, row: sqlite3.Row) -> UserProfile:
+        cols = set(row.keys())
         return UserProfile(
             user_id=str(row["user_id"]),
             canonical_name=str(row["canonical_name"] or ""),
@@ -1590,6 +2008,8 @@ class KatBotDB:
             at_success_ts=[float(x) for x in json.loads(row["at_success_ts_json"] or "[]")],
             last_interaction_summary=str(row["last_interaction_summary"] or ""),
             last_interaction_at=float(row["last_interaction_at"] or 0.0),
+            first_seen_chat_id=str(row["first_seen_chat_id"] or "") if "first_seen_chat_id" in cols else "",
+            first_seen_chat_name=str(row["first_seen_chat_name"] or "") if "first_seen_chat_name" in cols else "",
             updated_at=float(row["updated_at"] or 0.0),
         )
 
@@ -1640,8 +2060,10 @@ class KatBotDB:
         user_id: str,
         *,
         exclude_user_id: str | None = None,
+        first_seen_chat_name: str = "",
+        first_seen_chat_type: str = "group",
     ) -> str:
-        """确定性分配一个全局唯一的固定称呼：按候选顺序优先取原名，重名则自动加 #2/#3 区分。"""
+        """确定性分配全局唯一称呼：优先 QQ 昵称，撞名优先加初识群简称或“(私聊)”，再回退备用名/编号。"""
         rows = self._conn.execute(
             "SELECT user_id, canonical_name FROM user_profiles WHERE canonical_name != ''"
         ).fetchall()
@@ -1650,7 +2072,13 @@ class KatBotDB:
             for r in rows
             if exclude_user_id is None or str(r["user_id"]) != str(exclude_user_id)
         }
-        return self._pick_unique_from_taken(candidates, str(user_id), taken)
+        return self._pick_unique_from_taken(
+            candidates,
+            str(user_id),
+            taken,
+            first_seen_chat_name=first_seen_chat_name,
+            first_seen_chat_type=first_seen_chat_type,
+        )
 
     def upsert_user_profile(self, profile: UserProfile) -> UserProfile:
         self._conn.execute(
@@ -1658,8 +2086,9 @@ class KatBotDB:
             INSERT INTO user_profiles(
                 user_id, canonical_name, last_nickname, aliases_json, impression, familiarity,
                 affinity, at_attempt_ts_json, at_success_ts_json,
-                last_interaction_summary, last_interaction_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_interaction_summary, last_interaction_at,
+                first_seen_chat_id, first_seen_chat_name, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 canonical_name = excluded.canonical_name,
                 last_nickname = excluded.last_nickname,
@@ -1671,6 +2100,14 @@ class KatBotDB:
                 at_success_ts_json = excluded.at_success_ts_json,
                 last_interaction_summary = excluded.last_interaction_summary,
                 last_interaction_at = excluded.last_interaction_at,
+                first_seen_chat_id = CASE
+                    WHEN user_profiles.first_seen_chat_id != '' THEN user_profiles.first_seen_chat_id
+                    ELSE excluded.first_seen_chat_id
+                END,
+                first_seen_chat_name = CASE
+                    WHEN user_profiles.first_seen_chat_name != '' THEN user_profiles.first_seen_chat_name
+                    ELSE excluded.first_seen_chat_name
+                END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -1685,6 +2122,8 @@ class KatBotDB:
                 json.dumps(profile.at_success_ts[-60:]),
                 profile.last_interaction_summary,
                 profile.last_interaction_at,
+                profile.first_seen_chat_id,
+                profile.first_seen_chat_name,
                 profile.updated_at,
             ),
         )
@@ -2357,6 +2796,14 @@ class KatBotDB:
         row = self._conn.execute(
             "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE day_key LIKE ?",
             (f"{month_key}-%",),
+        ).fetchone()
+        return int(row["total"]) if row else 0
+
+    def sum_token_feeds_since(self, since_ts: float) -> int:
+        """汇总指定时间戳以来投喂的等效 Token 总量（供 5h 弹性窗口核算）。"""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM token_feeds WHERE created_at >= ?",
+            (since_ts,),
         ).fetchone()
         return int(row["total"]) if row else 0
 

@@ -403,6 +403,7 @@ class AgentSessionRunner:
                 rolling_memo=rolling_compact,
                 outbox_scheduled_count=ctx.outbox_scheduled_count,
                 reported_messages_sent=ctx.messages_sent_count,
+                was_active=bool(ctx.session_active_mode),
             )
             focus_chat_id = handoff.last_focus_chat_id
             next_wake_hint = last_wake.next_wake_hint

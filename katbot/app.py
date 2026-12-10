@@ -252,6 +252,9 @@ class KatBotApp:
             saved.sender_name,
             card=raw_card,
             raw_nickname=raw_nick,
+            chat_id=saved.chat_id,
+            chat_name=chat_name,
+            chat_type=saved.chat_type,
             is_admin=is_admin,
         )
         speaker_label = self.state.format_speaker_label(saved.sender_id, saved.sender_name)

@@ -85,7 +85,13 @@ def _serialize_memory_item(
     *,
     retention: float,
     has_embedding: bool,
+    people: Any | None = None,
 ) -> dict[str, Any]:
+    pnames = (
+        people.resolve_ids_to_canonical_names(item.person_ids)
+        if people is not None and item.person_ids
+        else []
+    )
     return {
         "id": item.id,
         "scope_type": item.scope_type,
@@ -102,6 +108,8 @@ def _serialize_memory_item(
         "expires_at": item.expires_at,
         "status": item.status,
         "has_embedding": has_embedding,
+        "person_ids": list(item.person_ids),
+        "person_names": pnames,
     }
 
 
@@ -401,9 +409,12 @@ class WebUIServer:
 
             if path == "/api/config":
                 try:
-                    mgr = ConfigPackManager(self._app.cfg)
+                    mgr = ConfigPackManager(self._app.cfg, db=self._app.db)
                     res = mgr.apply_patch(
-                        payload, persist=True, prompt_manager=self._app.prompts
+                        payload,
+                        persist=True,
+                        prompt_manager=self._app.prompts,
+                        psyche=self._app.state.psyche,
                     )
                 except ValueError as exc:
                     await self._write_json(writer, 400, {"error": str(exc)})
@@ -419,9 +430,12 @@ class WebUIServer:
                     await self._write_json(writer, 400, {"error": "pack is required"})
                     return
                 try:
-                    mgr = ConfigPackManager(self._app.cfg)
+                    mgr = ConfigPackManager(self._app.cfg, db=self._app.db)
                     res = mgr.apply_pack(
-                        pack_name, persist=True, prompt_manager=self._app.prompts
+                        pack_name,
+                        persist=True,
+                        prompt_manager=self._app.prompts,
+                        psyche=self._app.state.psyche,
                     )
                 except (FileNotFoundError, ValueError) as exc:
                     await self._write_json(writer, 400, {"error": str(exc)})
@@ -434,7 +448,7 @@ class WebUIServer:
             if path == "/api/config/packs/save":
                 pack_name = str(payload.get("name") or "").strip()
                 try:
-                    mgr = ConfigPackManager(self._app.cfg)
+                    mgr = ConfigPackManager(self._app.cfg, db=self._app.db)
                     saved_path = mgr.save_pack(
                         pack_name,
                         description=str(payload.get("description") or "").strip(),
@@ -445,6 +459,7 @@ class WebUIServer:
                             for t in (payload.get("tags") or [])
                             if str(t).strip()
                         ],
+                        include_calibration=bool(payload.get("include_calibration", True)),
                     )
                     if payload.get("set_active", True):
                         self._app.cfg.config_pack = validate_pack_name(pack_name)
@@ -470,13 +485,14 @@ class WebUIServer:
                 save_as = str(payload.get("save_as") or "").strip()
                 apply_now = bool(payload.get("apply_now", True))
                 try:
-                    mgr = ConfigPackManager(self._app.cfg)
+                    mgr = ConfigPackManager(self._app.cfg, db=self._app.db)
                     res = mgr.import_pack_text(
                         content,
                         fmt=fmt,
                         save_as=save_as,
                         apply_now=apply_now,
                         prompt_manager=self._app.prompts,
+                        psyche=self._app.state.psyche,
                     )
                 except Exception as exc:
                     await self._write_json(writer, 400, {"error": f"配置包导入失败: {exc}"})
@@ -534,6 +550,44 @@ class WebUIServer:
                     return
                 dismissed = self._app.state.console.dismiss_pending_event(ev_id)
                 await self._write_json(writer, 200, {"ok": True, "dismissed": dismissed})
+                return
+
+            if path == "/api/memories/delete":
+                raw_ids = payload.get("ids")
+                if raw_ids is None and payload.get("id") is not None:
+                    raw_ids = [payload.get("id")]
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    await self._write_json(writer, 400, {"error": "id or ids is required"})
+                    return
+                ids: list[int] = []
+                for x in raw_ids:
+                    try:
+                        v = int(x)
+                    except (TypeError, ValueError):
+                        await self._write_json(writer, 400, {"error": f"invalid memory id: {x!r}"})
+                        return
+                    if v > 0:
+                        ids.append(v)
+                if not ids:
+                    await self._write_json(writer, 400, {"error": "no valid positive memory ids"})
+                    return
+                hard_delete = bool(payload.get("hard_delete", True))
+                deleted = self._app.db.delete_memories(ids, hard_delete=hard_delete)
+                await self._write_json(
+                    writer,
+                    200,
+                    {"ok": True, "deleted": deleted, "ids": ids, "hard_delete": hard_delete},
+                )
+                return
+
+            if path == "/api/memories/purge_person":
+                include_profiles = bool(payload.get("include_profiles", True))
+                clear_midterm_tags = bool(payload.get("clear_midterm_person_tags", True))
+                counts = self._app.db.purge_person_memories_and_profiles(
+                    include_profiles=include_profiles,
+                    clear_midterm_person_tags=clear_midterm_tags,
+                )
+                await self._write_json(writer, 200, {"ok": True, **counts})
                 return
 
             if path == "/api/state/reset_adaptive":
@@ -688,10 +742,15 @@ class WebUIServer:
             pack = (query.get("pack") or [""])[0].strip() or None
             name = (query.get("name") or [""])[0].strip()
             desc = (query.get("desc") or [""])[0].strip()
+            inc_cal = (query.get("include_calibration") or ["1"])[0].strip().lower() not in ("0", "false", "no")
             try:
-                mgr = ConfigPackManager(self._app.cfg)
+                mgr = ConfigPackManager(self._app.cfg, db=self._app.db)
                 text, filename = mgr.export_pack_text(
-                    fmt=fmt, pack_name=pack, name=name, description=desc
+                    fmt=fmt,
+                    pack_name=pack,
+                    name=name,
+                    description=desc,
+                    include_calibration=inc_cal,
                 )
             except (FileNotFoundError, ValueError) as exc:
                 await self._write_json(writer, 400, {"error": str(exc)})
@@ -909,6 +968,15 @@ class WebUIServer:
                 "symbol": unit_ref["symbol"],
                 "est_per_1m_eff": unit_ref["est_per_1m_eff"],
                 "max_per_1m_eff": unit_ref["max_per_1m_eff"],
+                "window_5h_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.window_5h_budget, energy_cfg, role="main"
+                ),
+                "remaining_5h": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.remaining_5h, energy_cfg, role="main"
+                ),
+                "daily_target_budget": llm_cfg.estimate_effective_tokens_cost(
+                    e_cur.daily_target_budget, energy_cfg, role="main"
+                ),
                 "hourly_budget": llm_cfg.estimate_effective_tokens_cost(
                     e_cur.hourly_budget, energy_cfg, role="main"
                 ),
@@ -1001,7 +1069,7 @@ class WebUIServer:
         handoff = state.short_term.load_handoff()
         last_wake = state.short_term.load_last_wake()
         all_plans = state.plans.list_all(limit=100)
-        pending_plans = [p for p in all_plans if p.status == "pending"]
+        pending_plans = state.plans.list_pending_sorted(limit=max(20, state.plans.max_items + 5), now=now)
         other_plans = [p for p in reversed(all_plans) if p.status != "pending"][:15]
 
         emb_cfg = app.cfg.llm.resolve_embedding()
@@ -1136,6 +1204,23 @@ class WebUIServer:
                     "enabled": app.cfg.energy.enabled,
                     "tier": e_cur.tier,
                     "energy_pct": e_cur.energy_pct,
+                    "battery_pct": e_cur.battery_pct,
+                    "sleep_rate_per_hour": e_cur.sleep_rate_per_hour,
+                    "rest_rate_per_hour": e_cur.rest_rate_per_hour,
+                    "sustainable_waves_per_day": e_cur.sustainable_waves_per_day,
+                    "operating_regime": e_cur.operating_regime,
+                    "idle_tick_mult": e_cur.idle_tick_mult,
+                    "used_5h": e_cur.used_5h,
+                    "window_5h_budget": e_cur.window_5h_budget,
+                    "remaining_5h": e_cur.remaining_5h,
+                    "window_5h_pct": e_cur.window_5h_pct,
+                    "window_5h_cooldown": e_cur.window_5h_cooldown,
+                    "window_5h_enter_pct": e_cur.window_5h_enter_pct,
+                    "window_5h_exit_pct": e_cur.window_5h_exit_pct,
+                    "month_health": e_cur.month_health,
+                    "daily_target_budget": e_cur.daily_target_budget,
+                    "month_exhausted": e_cur.month_exhausted,
+                    "calibration": e_cur.calibration.to_dict(),
                     "hour_energy_pct": e_cur.hour_energy_pct,
                     "day_energy_pct": e_cur.day_energy_pct,
                     "week_energy_pct": e_cur.week_energy_pct,
@@ -1178,6 +1263,7 @@ class WebUIServer:
                     "effective_max_steps_rest": e_rest.effective_max_steps,
                     "effective_max_steps_active": e_active.effective_max_steps,
                     "recharging": e_cur.recharging,
+                    "recharge_reason": e_cur.recharge_reason,
                     "recharge_enter_pct": e_cur.recharge_enter_pct,
                     "recharge_exit_pct": e_cur.recharge_exit_pct,
                     "recharge_effective_exit_pct": e_cur.recharge_effective_exit_pct,
@@ -1258,28 +1344,8 @@ class WebUIServer:
             },
             "plans": {
                 "board_usage": state.plans.get_usage(pending_plans),
-                "pending": [
-                    {
-                        "id": p.id,
-                        "content": p.content,
-                        "due_at": p.due_at,
-                        "chat_id": p.chat_id,
-                        "status": p.status,
-                        "created_at": p.created_at,
-                    }
-                    for p in pending_plans
-                ],
-                "history": [
-                    {
-                        "id": p.id,
-                        "content": p.content,
-                        "due_at": p.due_at,
-                        "chat_id": p.chat_id,
-                        "status": p.status,
-                        "created_at": p.created_at,
-                    }
-                    for p in other_plans
-                ],
+                "pending": [state.plans.serialize_item(p, now) for p in pending_plans],
+                "history": [state.plans.serialize_item(p, now) for p in other_plans],
             },
         }
 
@@ -1361,7 +1427,12 @@ class WebUIServer:
                 continue
             ret = self._app.state.long_term.compute_retention(item, now)
             items.append(
-                _serialize_memory_item(item, retention=ret, has_embedding=(emb is not None))
+                _serialize_memory_item(
+                    item,
+                    retention=ret,
+                    has_embedding=(emb is not None),
+                    people=self._app.state.people,
+                )
             )
             if len(items) >= limit:
                 break
@@ -1383,6 +1454,7 @@ class WebUIServer:
                         hit.item,
                         retention=hit.retention_score,
                         has_embedding=hit.has_embedding,
+                        people=self._app.state.people,
                     ),
                     "final_score": hit.final_score,
                     "relevance_score": hit.relevance_score,
@@ -1480,7 +1552,7 @@ class WebUIServer:
             return None
         ev = self._app.state.evaluate_at_gate(prof.user_id, now)
 
-        # 该用户专属作用域记忆
+        # 该用户专属/人物标签锚定记忆（合并 scope_type='user' 与多人物标签 memory_person_tags）
         scoped_rows = self._app.db.list_memories_by_scope("user", prof.user_id, limit=50)
         scoped_ids: set[int] = set()
         scoped_memories = []
@@ -1488,7 +1560,25 @@ class WebUIServer:
             scoped_ids.add(item.id)
             ret = self._app.state.long_term.compute_retention(item, now)
             scoped_memories.append(
-                _serialize_memory_item(item, retention=ret, has_embedding=has_emb)
+                _serialize_memory_item(
+                    item,
+                    retention=ret,
+                    has_embedding=has_emb,
+                    people=self._app.state.people,
+                )
+            )
+        for tagged_item in self._app.db.list_memories_by_person(prof.user_id, status="all", limit=50):
+            if tagged_item.id in scoped_ids:
+                continue
+            scoped_ids.add(tagged_item.id)
+            ret = self._app.state.long_term.compute_retention(tagged_item, now)
+            scoped_memories.append(
+                _serialize_memory_item(
+                    tagged_item,
+                    retention=ret,
+                    has_embedding=False,
+                    people=self._app.state.people,
+                )
             )
 
         # 顺带执行一次纯 FTS5 关联召回（不调用远程 Embedding，避免 5s 自动刷新重复刷向量接口）
@@ -1510,6 +1600,7 @@ class WebUIServer:
                         hit.item,
                         retention=hit.retention_score,
                         has_embedding=hit.has_embedding,
+                        people=self._app.state.people,
                     ),
                     "final_score": hit.final_score,
                 }
@@ -1539,8 +1630,8 @@ class WebUIServer:
     def _build_config_state(self) -> dict[str, Any]:
         app = self._app
         cfg = app.cfg
-        mgr = ConfigPackManager(cfg)
-        snap = snapshot_config_dict(cfg)
+        mgr = ConfigPackManager(cfg, db=app.db)
+        snap = snapshot_config_dict(cfg, db=app.db)
 
         # 脱敏展示 models.toml 中配置的供应商源（绝不返回 api_key 明文）
         sources_sanitized = []
@@ -1606,8 +1697,9 @@ class WebUIServer:
                     "output_per_1m": p.effective_output_rate() if p else None,
                 }
 
-        b_h, b_d, b_w, b_m, awake_h, b_warnings = resolve_validated_budgets(cfg.energy, cfg.rhythm)
+        b_5h, b_d, b_w, b_m, awake_h, b_warnings = resolve_validated_budgets(cfg.energy, cfg.rhythm)
         unit_ref = cfg.llm.estimate_effective_tokens_cost(1_000_000, cfg.energy, role="main")
+        cal_snap = app.state.psyche.energy_engine.calibrator.snapshot()
 
         return {
             "now": time.time(),
@@ -1617,13 +1709,15 @@ class WebUIServer:
             "runtime_override_exists": mgr.runtime_override_path.is_file(),
             "models_file": cfg.llm.models_file,
             "config": snap,
+            "calibration": cal_snap.to_dict(),
             "sources": sources_sanitized,
             "pricing_catalog": list(catalog_map.values()),
             "packs": mgr.list_packs(),
             "prompt_packs": sorted(app.prompts._list_pack_names()),
             "budget_validation": {
                 "awake_hours": awake_h,
-                "effective_hourly": b_h,
+                "effective_window_5h": b_5h,
+                "effective_hourly": b_5h,
                 "effective_daily": b_d,
                 "effective_weekly": b_w,
                 "effective_monthly": b_m,

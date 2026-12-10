@@ -738,6 +738,12 @@ def register_chat_tools(
             vp.bottom_seq = max(vp.bottom_seq, out_msg.seq)
         ctx.record_observed(chat_id, chat_type, out_msg.seq, out_msg.seq, mode="verbatim")
 
+        notes_note = ""
+        if args.get("notes") and state is not None:
+            mut = await state.apply_midterm_notes_async(args.get("notes"), chat_id=chat_id)
+            if mut.has_changes:
+                notes_note = f"（中期记忆池：{mut.format_brief()}）"
+
         # v1.8.1 支持发完即单步合并收尾（省去额外一次 close_session 往返）
         if bool(args.get("and_close", False)):
             req_next_mode = _apply_send_and_close(
@@ -745,7 +751,7 @@ def register_chat_tools(
             )
             return (
                 f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{max_msgs} 条），"
-                f"并已同步收尾（next_mode={req_next_mode}）。{elevated_note}"
+                f"并已同步收尾（next_mode={req_next_mode}）。{elevated_note}{notes_note}"
             )
 
         if ctx.session_active_mode:
@@ -754,7 +760,7 @@ def register_chat_tools(
             tail_hint = "当前为非活跃态（发消息不会自动进入 ACTIVE）；若回完这句就撤，可直接 close_session(next_mode='rest')。"
         return (
             f"已发送给【{chat_name}】（本轮已发 {ctx.messages_sent_count}/{max_msgs} 条）。"
-            f"{elevated_note}{tail_hint}"
+            f"{elevated_note}{notes_note}{tail_hint}"
         )
 
     async def _handle_send_message_batch(
@@ -1014,6 +1020,7 @@ def register_chat_tools(
                     "mood": args.get("mood"),
                     "short_term_memo": args.get("short_term_memo"),
                     "enter_active": bool(args.get("enter_active", False)),
+                    "notes": args.get("notes"),
                 },
                 ctx,
             )
@@ -1109,13 +1116,19 @@ def register_chat_tools(
         if skipped_notes:
             summary_txt += f"（注：{'；'.join(skipped_notes)}）"
 
+        notes_note = ""
+        if args.get("notes") and state is not None:
+            mut = await state.apply_midterm_notes_async(args.get("notes"), chat_id=ctx.focus_chat_id)
+            if mut.has_changes:
+                notes_note = f"（中期记忆池：{mut.format_brief()}）"
+
         if bool(args.get("and_close", False)):
             chats_desc = "、".join(dict.fromkeys(it.chat_name for it in planned_items))
             req_next_mode = _apply_send_and_close(
                 args, ctx, f"批量回复了【{chats_desc}】共 {len(planned_items)} 条动作后自然收尾。"
             )
-            return f"{summary_txt}并已同步收尾（next_mode={req_next_mode}）。{elevated_note}"
-        return f"{summary_txt}{elevated_note}若已处理完毕可直接 close_session。"
+            return f"{summary_txt}并已同步收尾（next_mode={req_next_mode}）。{elevated_note}{notes_note}"
+        return f"{summary_txt}{elevated_note}{notes_note}若已处理完毕可直接 close_session。"
 
     # ------------------------------------------------------------------
     # Tool 6: react_or_poke —— 轻量非文字互动（贴表情 / 戳一戳）
@@ -1359,6 +1372,12 @@ def register_chat_tools(
                     )
                 react_note = f"（顺手轻互动：{r_msg}）"
 
+        notes_note = ""
+        if args.get("notes") and state is not None:
+            mut = await state.apply_midterm_notes_async(args.get("notes"), chat_id=ctx.focus_chat_id)
+            if mut.has_changes:
+                notes_note = f"（中期记忆池：{mut.format_brief()}）"
+
         ctx.should_close = True
         ctx.close_payload = {
             "short_term_memo": str(args.get("short_term_memo") or "").strip(),
@@ -1367,7 +1386,7 @@ def register_chat_tools(
             "next_mode": str(args.get("next_mode") or "").strip(),
             "next_wake_hint": str(args.get("next_wake_hint") or "").strip(),
         }
-        return f"本次清醒周期已收尾，状态已交接，准备按你指定的节律进入下一阶段。{react_note}"
+        return f"本次清醒周期已收尾，状态已交接，准备按你指定的节律进入下一阶段。{react_note}{notes_note}"
 
     # ------------------------------------------------------------------
     # Tool 9: list_chats —— 翻看自己当前所在的活跃群聊与最近私聊通讯录
@@ -1610,6 +1629,7 @@ def register_chat_tools(
                         "and_close": {"type": "boolean", "description": "发完收尾"},
                         "next_mode": {"type": "string"},
                         "session_vibe": {"type": "string"},
+                        "notes": {"type": "object", "description": "同close_session.notes"},
                         "memo": {"type": "string"},
                         "think_next": {"type": "boolean"},
                     },
@@ -1651,7 +1671,7 @@ def register_chat_tools(
             ),
             ToolSpec(
                 name="close_session",
-                description="结束本轮(纯潜水memo可留空;react可顺手贴表情或poke)。",
+                description="结束本轮(纯潜水memo可留空;react贴表情/poke;notes可顺手维护中期记忆池)。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1666,6 +1686,10 @@ def register_chat_tools(
                             "enum": ["rest", "active_soon", "active", "sleep"],
                         },
                         "react": {"type": "string", "description": "贴表情(赞/笑哭/ID)或poke"},
+                        "notes": {
+                            "type": "object",
+                            "description": "中期池:{add:[{text,priority(low/mid/high),people,delay_minutes,replace}],boost:[id],drop:[id]}",
+                        },
                     },
                 },
                 handler=handle_close_session,

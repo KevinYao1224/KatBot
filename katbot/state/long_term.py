@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import BotIdentityConfig, HorizonConfig, MemoryConfig
 from ..llm.base import BaseLLMClient
-from ..store.db import KatBotDB, unpack_embedding
-from ..store.models import HandoffState, MemoryItem, ObservedSpan, SessionClosedEvent
+from ..store.db import KatBotDB, tokenize_for_fts, unpack_embedding
+from ..store.models import HandoffState, MemoryItem, ObservedSpan, PlanItem, SessionClosedEvent
 from ..utils import format_relative_time
 from .short_term import ShortTermStateManager
 
@@ -534,18 +534,123 @@ class LongTermMemoryState:
         if len(self._deferred_spans) > 96:
             self._deferred_spans = self._deferred_spans[-64:]
 
+    def _format_person_tag_prefix(self, person_ids: list[str]) -> str:
+        """将记忆关联的底层 user_id 标签渲染为最新全局唯一称呼前缀（改名自动同步）。"""
+        if not person_ids:
+            return ""
+        names: list[str] = []
+        for uid in person_ids[:4]:
+            if self._people is not None:
+                cname = self._people.get_canonical_name(uid, uid)
+            else:
+                prof = self._db.get_user_profile(uid)
+                cname = (prof.canonical_name or prof.last_nickname or uid) if prof else uid
+            if cname and cname not in names:
+                names.append(cname)
+        return ("[" + " ".join(f"@{n}" for n in names) + "] ") if names else ""
+
+    @staticmethod
+    def _text_jaccard(a: str, b: str) -> float:
+        ta = set(tokenize_for_fts(a).split())
+        tb = set(tokenize_for_fts(b).split())
+        if not ta or not tb:
+            return 0.0
+        union = len(ta | tb)
+        return (len(ta & tb) / union) if union > 0 else 0.0
+
+    def recall_by_persons(
+        self,
+        user_ids: list[str],
+        *,
+        limit_per_person: int = 2,
+        total_limit: int = 3,
+    ) -> list[MemoryItem]:
+        """v1.11.0 0-Embedding 人物标签直查：按在场发言人 user_id 直接捞出绑定长期记忆。"""
+        return self._db.list_memories_by_persons(
+            user_ids,
+            limit_per_person=limit_per_person,
+            total_limit=total_limit,
+        )
+
+    async def promote_midterm_item(
+        self,
+        item: PlanItem,
+        *,
+        now: float | None = None,
+    ) -> MemoryItem | None:
+        """将达标的中期记忆池条目自动晋升进长期记忆库（保留全部人物标签 + 混合检索查重合并）。"""
+        text = " ".join((item.content or "").strip().split())
+        if not text:
+            return None
+        pids = list(dict.fromkeys(str(u).strip() for u in (item.person_ids or []) if str(u).strip()))
+        names = (
+            self._people.resolve_ids_to_canonical_names(pids)
+            if self._people is not None and pids
+            else []
+        )
+        kw = " ".join(names)
+
+        # 混合检索查重：若长期库已有极近义条目，合并人物标签与强化权重而非重复插入
+        recall_res = await self.recall_detailed(f"{text} {kw}".strip(), top_k=2, touch=False)
+        for hit in recall_res.hits:
+            sim = hit.vec_sim or 0.0
+            jacc = self._text_jaccard(hit.item.content, text)
+            if sim >= 0.86 or jacc >= 0.72:
+                merged_pids = list(dict.fromkeys([*hit.item.person_ids, *pids]))
+                new_imp = min(0.95, max(hit.item.importance, 0.65) + 0.05)
+                self._db.update_memory(
+                    hit.item.id,
+                    importance=new_imp,
+                    person_ids=merged_pids,
+                )
+                self._db.touch_memories([hit.item.id])
+                return self._db.get_memory(hit.item.id)
+
+        if len(pids) == 1:
+            scope_type, scope_id = "user", pids[0]
+        elif item.chat_id and item.chat_id.startswith("group:"):
+            scope_type, scope_id = "group", item.chat_id.split(":", 1)[-1]
+        elif item.chat_id and item.chat_id.startswith("private:"):
+            scope_type, scope_id = "user", item.chat_id.split(":", 1)[-1]
+            if scope_id not in pids:
+                pids.append(scope_id)
+        else:
+            scope_type, scope_id = "self", "global"
+
+        imp = min(
+            0.88,
+            max(0.62, 0.56 + 0.07 * max(0, item.boost_count) + 0.16 * float(item.base_priority)),
+        )
+        mem = await self.anote_impression(
+            content=text,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            category="episode",
+            keywords=kw,
+            importance=round(imp, 3),
+            confidence=0.85,
+            person_ids=pids,
+        )
+        logger.info("中期记忆池条目 #%d 自动晋升至长期记忆 #%d (people=%s)", item.id, mem.id, pids)
+        return mem
+
     def format_wake_impressions_section(
         self,
         rag_items: list[MemoryItem],
         serendipity_items: list[MemoryItem],
         now: float | None = None,
+        *,
+        midterm_texts: list[str] | None = None,
     ) -> str:
-        """v1.8.2 将高阈值预检索记忆与随机联想去重合并为去数据库味的自然印象区块。"""
+        """v1.11.0 将在场人物标签记忆、高阈值预检索记忆与随机联想去重合并为自然印象区块（自动去重中期池已有内容）。"""
         current = now if now is not None else time.time()
+        mt_list = [t for t in (midterm_texts or []) if t]
         merged: list[MemoryItem] = []
         seen_ids: set[int] = set()
         for item in (*rag_items, *serendipity_items):
             if item.id in seen_ids:
+                continue
+            if mt_list and any(self._text_jaccard(item.content, mt) >= 0.65 for mt in mt_list):
                 continue
             seen_ids.add(item.id)
             merged.append(item)
@@ -561,12 +666,13 @@ class LongTermMemoryState:
             text = " ".join((item.content or "").strip().split())
             if not text:
                 continue
+            tag_prefix = self._format_person_tag_prefix(item.person_ids)
             remain = max_chars - used_chars
             if lines and remain < 20:
                 break
             if len(text) > remain:
                 text = text[: max(16, remain - 1)].rstrip() + "…"
-            lines.append(f"- {prefix}{text}（约 {rel}）")
+            lines.append(f"- {tag_prefix}{prefix}{text}（约 {rel}）")
             used_chars += len(text)
         if not lines:
             return ""
@@ -584,7 +690,7 @@ class LongTermMemoryState:
     def format_memories_as_impressions(
         self, items: list[MemoryItem], now: float | None = None
     ) -> str:
-        """将结构化记忆翻译为去数据库味的人类模糊印象（带相对时间与确定度）。"""
+        """将结构化记忆翻译为去数据库味的人类模糊印象（带相对时间、人物标签与确定度）。"""
         if not items:
             return "脑子里搜了一圈，暂时没想起相关的事。"
         current = now if now is not None else time.time()
@@ -598,7 +704,8 @@ class LongTermMemoryState:
                 "user": "人物印象",
                 "self": "自己",
             }.get(m.scope_type, m.scope_type)
-            lines.append(f"- ({rel_time}·{scope_label}·{certainty}) {m.content}")
+            tag_prefix = self._format_person_tag_prefix(m.person_ids)
+            lines.append(f"- ({rel_time}·{scope_label}·{certainty}) {tag_prefix}{m.content}")
         return "\n".join(lines)
 
     def note_impression(
@@ -613,10 +720,14 @@ class LongTermMemoryState:
         confidence: float = 0.85,
         ttl_days: float | None = None,
         embedding: list[float] | None = None,
+        person_ids: list[str] | None = None,
     ) -> MemoryItem:
-        """同步写入一条长期记忆（可选携带已计算好的 embedding 向量）。"""
+        """同步写入一条长期记忆（可选携带已计算好的 embedding 向量与多人物 user_id 标签）。"""
         now = time.time()
         expires_at = (now + ttl_days * 86400.0) if ttl_days and ttl_days > 0 else None
+        pids = list(dict.fromkeys(str(u).strip() for u in (person_ids or []) if str(u).strip()))
+        if scope_type == "user" and scope_id and scope_id != "global" and scope_id not in pids:
+            pids.insert(0, str(scope_id))
         item = MemoryItem(
             scope_type=scope_type,
             scope_id=scope_id,
@@ -629,8 +740,9 @@ class LongTermMemoryState:
             last_accessed_at=now,
             expires_at=expires_at,
             status="active",
+            person_ids=pids,
         )
-        return self._db.add_memory(item, embedding=embedding)
+        return self._db.add_memory(item, embedding=embedding, person_ids=pids)
 
     async def anote_impression(
         self,
@@ -643,8 +755,9 @@ class LongTermMemoryState:
         importance: float = 0.6,
         confidence: float = 0.85,
         ttl_days: float | None = None,
+        person_ids: list[str] | None = None,
     ) -> MemoryItem:
-        """异步写入长期记忆：若已配置 Embedding API 则顺手计算并持久化 float32 向量。"""
+        """异步写入长期记忆：若已配置 Embedding API 则顺手计算并持久化 float32 向量与人物标签。"""
         embed_text = f"{content.strip()} {keywords.strip()}".strip()
         vec = await self._safe_embed_one(embed_text)
         return self.note_impression(
@@ -657,6 +770,7 @@ class LongTermMemoryState:
             confidence=confidence,
             ttl_days=ttl_days,
             embedding=vec,
+            person_ids=person_ids,
         )
 
     # ------------------------------------------------------------------
@@ -759,6 +873,7 @@ class LongTermMemoryState:
             merged_spans = self._merge_spans(combined_spans)
             transcript_blocks: list[str] = []
             query_seed_parts: list[str] = []
+            seen_speaker_ids: list[str] = []
 
             for span in merged_spans:
                 msgs = self._db.get_messages_range(
@@ -772,14 +887,17 @@ class LongTermMemoryState:
                 for m in msgs:
                     if m.is_self:
                         speaker = f"我({self._bot_cfg.name if self._bot_cfg else 'Kat'})"
-                    elif self._people is not None:
-                        label = self._people.format_speaker_label(m.sender_id, m.sender_name)
-                        speaker = f"{label}(id={m.sender_id})"
-                    elif self._bot_cfg is not None:
-                        label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
-                        speaker = f"{label}(id={m.sender_id})"
                     else:
-                        speaker = f"{m.sender_name}(id={m.sender_id})"
+                        if m.sender_id and m.sender_id != "system" and m.sender_id not in seen_speaker_ids:
+                            seen_speaker_ids.append(m.sender_id)
+                        if self._people is not None:
+                            label = self._people.format_speaker_label(m.sender_id, m.sender_name)
+                            speaker = f"{label}(id={m.sender_id})"
+                        elif self._bot_cfg is not None:
+                            label = self._bot_cfg.format_sender_label(m.sender_id, m.sender_name)
+                            speaker = f"{label}(id={m.sender_id})"
+                        else:
+                            speaker = f"{m.sender_name}(id={m.sender_id})"
                     lines.append(f"[{speaker}]: {m.content}")
                     query_seed_parts.append(m.content[:30])
                 transcript_blocks.append("\n".join(lines))
@@ -789,11 +907,38 @@ class LongTermMemoryState:
                 self._deferred_memos = []
                 return {"applied": 0, "interesting_memories": 0}
 
+            # v1.11.0 传入本轮发言人的已有印象档案 + 绑定人物标签记忆，修复旧版盲目覆写丢失历史特征的问题
+            profile_context_lines: list[str] = []
+            if self._people is not None and seen_speaker_ids:
+                for uid in seen_speaker_ids[:10]:
+                    prof = self._people.get(uid)
+                    if prof is None:
+                        continue
+                    cname = prof.canonical_name or prof.last_nickname or uid
+                    imp_txt = prof.impression or "(暂无印象)"
+                    tagged = self._db.list_memories_by_person(uid, status="active", limit=2)
+                    mem_hint = (
+                        " | 已锚定记忆: " + "；".join(m.content[:36] for m in tagged)
+                        if tagged
+                        else ""
+                    )
+                    profile_context_lines.append(
+                        f"- {cname}(id={uid}) [{prof.familiarity} | 好感 {prof.affinity:+.2f}]: {imp_txt}{mem_hint}"
+                    )
+            profiles_block = (
+                "【本轮发言人已有印象档案（如更新 profile_updates.impression 请在原有印象上增量融合，勿丢失重要旧特征）】\n"
+                + "\n".join(profile_context_lines)
+                + "\n\n"
+                if profile_context_lines
+                else ""
+            )
+
             memo_text = " | ".join(m for m in merged_memos if m) or "(无)"
             two_stage = bool(self._cfg.consolidation_two_stage)
             if two_stage:
                 user_prompt = (
                     f"【本轮交接备忘】\n{memo_text}\n\n"
+                    f"{profiles_block}"
                     f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
                 )
             else:
@@ -809,6 +954,7 @@ class LongTermMemoryState:
                 )
                 user_prompt = (
                     f"【本轮交接备忘】\n{memo_text}\n\n"
+                    f"{profiles_block}"
                     f"【相关已有记忆】\n{existing_block}\n\n"
                     f"【本轮亲眼看过的聊天片段】\n" + "\n\n".join(transcript_blocks)
                 )
@@ -1006,6 +1152,16 @@ class LongTermMemoryState:
                         continue
                     cat = str(op.get("category") or "fact")
                     imp = float(op.get("importance") or 0.55)
+                    raw_people = op.get("people") if op.get("people") is not None else op.get("person_ids")
+                    pids = (
+                        self._people.resolve_person_names_to_ids(raw_people)
+                        if self._people is not None and raw_people
+                        else (
+                            [str(x).strip() for x in raw_people if str(x).strip()]
+                            if isinstance(raw_people, list)
+                            else []
+                        )
+                    )
                     await self.anote_impression(
                         content=content,
                         scope_type=str(op.get("scope_type") or "self"),
@@ -1015,6 +1171,7 @@ class LongTermMemoryState:
                         importance=imp,
                         confidence=float(op.get("confidence") or 0.75),
                         ttl_days=float(op["ttl_days"]) if op.get("ttl_days") else None,
+                        person_ids=pids,
                     )
                     applied += 1
                     if imp >= 0.7 or cat in ("meme", "preference", "relation"):
@@ -1028,6 +1185,17 @@ class LongTermMemoryState:
                         new_vec = await self._safe_embed_one(
                             f"{new_content or ''} {new_keywords or ''}".strip()
                         )
+                    raw_people = op.get("people") if op.get("people") is not None else op.get("person_ids")
+                    merged_pids: list[str] | None = None
+                    if raw_people:
+                        new_pids = (
+                            self._people.resolve_person_names_to_ids(raw_people)
+                            if self._people is not None
+                            else ([str(x).strip() for x in raw_people if str(x).strip()] if isinstance(raw_people, list) else [])
+                        )
+                        existing_mem = self._db.get_memory(target_id)
+                        prev_pids = existing_mem.person_ids if existing_mem else []
+                        merged_pids = list(dict.fromkeys([*prev_pids, *new_pids]))
                     self._db.update_memory(
                         target_id,
                         content=new_content,
@@ -1035,6 +1203,7 @@ class LongTermMemoryState:
                         importance=float(op["importance"]) if op.get("importance") is not None else None,
                         confidence=float(op["confidence"]) if op.get("confidence") is not None else None,
                         embedding=new_vec,
+                        person_ids=merged_pids,
                     )
                     applied += 1
                 elif action == "INVALIDATE" and op.get("target_id") is not None:

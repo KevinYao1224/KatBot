@@ -128,23 +128,32 @@ sleep_end_hour = 8
 rest_maintenance_interval_sec = 600.0
 
 [energy]
-# Token 四池连续 ODE 阶梯精力引擎、心情条、预期消耗 ROI 与开发者投喂配置（v1.3.2）
+# v1.10.0 拟人社交电量 + 在线成本自校准 + 5h/月弹性配额 + 心情条与 ROI 配置
 enabled = true
 # 等效 Token 权重：未命中输入 1.0, KV Cache 命中 0.2, 输出(含CoT) 3.0
 prompt_weight = 1.0
 cached_weight = 0.2
 completion_weight = 3.0
-# 四级阶梯预算（月度为硬性上限，周/日/小时为预期池容量，由连续微分方程动态平滑向下释放，无跨点突变）
-# 需满足：hourly * 非睡眠小时数 > daily，daily * 7 > weekly，weekly * (30/7) > monthly（不满足时自动告警并上调下级预期容量）
-hourly_effective_budget = 150000
-daily_effective_budget = 650000
-weekly_effective_budget = 3600000
+# 核心财务配额（Layer 1）：月度硬性总额度 + 5h 弹性保险丝窗口（0 表示自动推导为 剩余日均可用 × window_5h_ratio）
 monthly_effective_budget = 12000000
-# 四级精力阈值：>=0.70 充沛 / 0.35-0.70 平稳 / 0.15-0.35 疲惫 / <0.15 告急休眠
+window_5h_budget = 0
+window_5h_ratio = 0.55
+window_5h_enter_pct = 10.0
+window_5h_exit_pct = 40.0
+# 拟人社交电量与 PFM 占空比参数（Layer 2：在线自校准自动匹配换模型/改架构后的真实单耗）
+comfort_waves_per_day = 4.5
+idle_budget_share = 0.22
+drain_per_message = 5.0
+drain_per_active_min = 2.5
+drain_per_10k_tokens = 0.8
+# 四级社交电量阈值：>=0.70 充沛 / 0.35-0.70 平稳 / 0.15-0.35 疲惫 / <0.15 告急休整
 abundant_threshold = 0.70
 normal_threshold = 0.35
 tired_threshold = 0.15
-# 极简 15 分钟防刷屏刹车（与 Token 精力正交，仅限短时发言密度）
+# 社交电量滞回小憩充能锁（<=15% 进小憩 -> >=70% 满血出关）
+recharge_enter_pct = 15.0
+recharge_exit_pct = 70.0
+# 极简 15 分钟防刷屏刹车（与社交电量正交，仅限短时发言密度）
 chatter_soft_msgs_15m = 6
 chatter_hard_msgs_15m = 10
 # 心情条基线、回归半衰期与长期死区负反馈（均值落在 [30, 70] 内零梯度不干涉，超出才动态调节增减增益）
@@ -154,11 +163,6 @@ mood_deadband_low = 30.0
 mood_deadband_high = 70.0
 mood_ema_hours = 48.0
 mood_adapt_rate = 0.08
-# 精力消耗节奏死区负反馈（清醒期长期精力均值落在 [0.35, 0.78] 内零梯度不干涉，超出才动态调节节律/互动乘子）
-energy_deadband_low = 0.35
-energy_deadband_high = 0.78
-energy_ema_hours = 24.0
-energy_adapt_rate = 0.06
 # 主动挑起话题（0-Token 非齐次泊松触发，与精力/心情/群点入及@频次/ROI 正相关，软目标约每天 1.5 次）
 proactive_enabled = true
 proactive_target_per_day = 1.5
@@ -176,6 +180,15 @@ feed_mood_per_10k = 1.5
 feed_mood_max_bonus = 12.0
 # 精力处于平稳段时后台记忆巩固的蓄水最小消息数
 consolidation_batch_min_msgs = 16
+
+# [calibration]
+# 在线单耗自校准先验（零隐私；由配置包导出时自动生成，供同模型新实例免磨合冷启动）
+# tokens_per_pt = 1000.0
+# tokens_per_peek = 6000.0
+# source_model = "qwen3.8-flash"
+# prompt_pack = "Basic"
+# thinking_mode = "dynamic"
+# sample_waves = 10.0
 
 [profiles]
 # 群成员个人印象档案 + 个体 @ 硬性概率忽略与负反馈稳态门控
@@ -251,19 +264,27 @@ enable_background_consolidation = true
 consolidation_two_stage = true
 serendipity_count = 1
 recall_default_top_k = 6
-# 醒来混合 Embedding RAG 高阈值预注入（touch=False 防永生、短超时降级 FTS5、宁缺毋滥）
+# 醒来混合 Embedding RAG 高阈值预注入（touch=False 防永生、短超时降级 FTS5、与中期池及在场人物标签互补去重）
 wake_rag_enabled = true
-wake_rag_top_k = 3
+wake_rag_top_k = 2
 wake_rag_min_vec_sim = 0.50
 wake_rag_min_fts_rel = 0.45
 wake_rag_max_chars = 200
 wake_rag_timeout_sec = 1.5
+wake_person_tag_max_items = 3
 default_half_life_days = 14.0
 archive_score_threshold = 0.12
-# 中期记忆笔记板硬性容量限制（常驻注入醒来上下文，满额需先删再写）
-board_max_items = 6
-board_max_total_chars = 180
-board_max_item_chars = 60
+# v1.11.0 优先级+快速时间衰减中期记忆池（满额自动淘汰最低有效优先级，达标自动晋升长期记忆）
+board_max_items = 8
+board_max_total_chars = 320
+board_max_item_chars = 55
+board_half_life_low_hours = 18.0
+board_half_life_mid_hours = 36.0
+board_half_life_high_hours = 60.0
+board_promote_min_age_hours = 36.0
+board_promote_min_eff_priority = 0.42
+board_promote_boost_count = 2
+board_promote_boost_min_age_hours = 12.0
 
 [webui]
 # 独立状态观测 WebUI（默认仅监听 127.0.0.1:3090，可通过 SSH 隧道拉回本地查看）

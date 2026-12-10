@@ -25,13 +25,7 @@ from ..config import KatBotConfig
 from ..store.db import KatBotDB, tokenize_for_fts
 from ..store.models import UserProfile
 from ..utils import format_relative_time
-from .psyche import (
-    RhythmState,
-    _ReservoirState,
-    local_day_key,
-    local_month_bounds,
-    resolve_validated_budgets,
-)
+from .psyche import RhythmState
 
 if TYPE_CHECKING:
     from .long_term import LongTermMemoryState
@@ -390,13 +384,15 @@ class DeveloperConsoleManager:
         }
 
     # ------------------------------------------------------------------
-    # 干预 3：精力四池 ODE 余额、防刷屏刹车与精力自适应乘子手动调整
+    # 干预 3：拟人社交电量、5h/月财务偏置、充能锁与在线单耗自校准手动调整
     # ------------------------------------------------------------------
 
     def adjust_energy(
         self,
         *,
-        mode: str = "set",  # "set" | "percent" | "delta"
+        mode: str = "percent",  # "percent" | "set" | "delta"
+        battery_pct: float | None = None,
+        window_5h_val: float | None = None,
         hour_val: float | None = None,
         day_val: float | None = None,
         week_val: float | None = None,
@@ -404,6 +400,8 @@ class DeveloperConsoleManager:
         refill_all: bool = False,
         clear_chatter: bool = False,
         recharging: bool | None = None,
+        window_cooldown: bool | None = None,
+        reset_calibration: bool = False,
         energy_ema: float | None = None,
         tick_pace_mult: float | None = None,
         at_willingness_mult: float | None = None,
@@ -413,137 +411,52 @@ class DeveloperConsoleManager:
         source: str = "webui",
         now: float | None = None,
     ) -> dict[str, Any]:
+        _ = (week_val, energy_ema, tick_pace_mult, at_willingness_mult, proactive_pace_mult)
         ts = now if now is not None else time.time()
         eng = self._psyche.energy_engine
         before_e = eng.evaluate(ts)
-        before_ea = self._psyche.energy_pace.evaluate(ts)
 
-        b_h, b_d, b_w, b_m, awake_h, _ = resolve_validated_budgets(
-            self._cfg.energy, self._cfg.rhythm
+        # 向后兼容旧字段映射：hour_val -> battery_pct（percent/delta）或 window_5h_val；day_val -> window_5h_val
+        mode_norm = (mode or "percent").strip().lower()
+        eff_battery = battery_pct
+        eff_5h = window_5h_val
+        if eff_battery is None and hour_val is not None:
+            if mode_norm in ("percent", "delta") and abs(float(hour_val)) <= 100.0:
+                eff_battery = float(hour_val)
+            else:
+                eff_5h = float(hour_val)
+        if eff_5h is None and day_val is not None:
+            eff_5h = float(day_val)
+
+        after_e = eng.adjust_state(
+            battery_pct=eff_battery,
+            window_5h_val=eff_5h,
+            month_val=month_val,
+            mode=mode_norm,
+            refill_all=refill_all,
+            recharging=recharging,
+            window_cooldown=window_cooldown,
+            clear_chatter=clear_chatter,
+            reset_calibration=reset_calibration,
+            now=ts,
         )
-        m_key, _, _, _ = local_month_bounds(ts)
-        day_key = local_day_key(ts)
-        fed_month = self._db.sum_month_token_feeds(m_key)
-        fed_today = self._db.sum_day_token_feeds(day_key)
-        cap_m = float(b_m + fed_month)
-        cap_w = float(b_w + fed_today)
-        cap_d = float(b_d + fed_today)
-        cap_h = float(b_h)
-
-        # 基于当前演化后的实时四池余额开始修改
-        m_rem = float(before_e.remaining_month)
-        w_rem = float(before_e.remaining_week)
-        d_rem = float(before_e.remaining_today)
-        h_rem = float(before_e.remaining_hour)
-
-        mode_norm = (mode or "set").strip().lower()
-        reservoir_touched = False
-
-        if refill_all:
-            m_rem, w_rem, d_rem, h_rem = cap_m, min(cap_w, cap_m), min(cap_d, cap_w), min(cap_h, cap_d)
-            reservoir_touched = True
-        else:
-            def _apply_one(cur: float, val: float | None, cap: float) -> tuple[float, bool]:
-                if val is None:
-                    return cur, False
-                v = float(val)
-                if mode_norm == "percent":
-                    return max(0.0, min(cap, cap * max(0.0, min(100.0, v)) / 100.0)), True
-                if mode_norm == "delta":
-                    return max(0.0, min(cap * 2.0, cur + v)), True
-                return max(0.0, min(cap * 2.0, v)), True
-
-            m_rem, t_m = _apply_one(m_rem, month_val, cap_m)
-            w_rem, t_w = _apply_one(w_rem, week_val, cap_w)
-            d_rem, t_d = _apply_one(d_rem, day_val, cap_d)
-            h_rem, t_h = _apply_one(h_rem, hour_val, cap_h)
-            reservoir_touched = t_m or t_w or t_d or t_h
-
-        if reservoir_touched:
-            # 维持非负与上级天花板约束（仅当上级被显式调低时自然联动，若下级被调高则顺带抬升上级避免被夹断）
-            if h_rem > d_rem and day_val is None:
-                d_rem = min(cap_d, h_rem)
-            if d_rem > w_rem and week_val is None:
-                w_rem = min(cap_w, d_rem)
-            if w_rem > m_rem and month_val is None:
-                m_rem = min(cap_m, w_rem)
-            w_rem = min(w_rem, m_rem)
-            d_rem = min(d_rem, w_rem)
-            h_rem = min(h_rem, d_rem)
-
-            st = _ReservoirState(
-                month_key=m_key,
-                month_rem=m_rem,
-                week_rem=w_rem,
-                day_rem=d_rem,
-                hour_rem=h_rem,
-                updated_at=ts,
-                monthly_budget=b_m,
-            )
-            eng._save_reservoir(st)
-
-        if clear_chatter:
-            eng._sent_ts = []
-            eng._save_chatter()
-
-        if refill_all and recharging is None:
-            eng.set_recharging(False, now=ts)
-        elif recharging is not None:
-            eng.set_recharging(bool(recharging), now=ts)
-
-        ea_touched = any(
-            x is not None
-            for x in (energy_ema, tick_pace_mult, at_willingness_mult, proactive_pace_mult)
-        )
-        if ea_touched:
-            self._db.set_state(
-                "energy_adaptive",
-                {
-                    "energy_ema": round(
-                        max(0.0, min(1.0, float(energy_ema)))
-                        if energy_ema is not None
-                        else before_ea.energy_ema,
-                        4,
-                    ),
-                    "tick_pace_mult": round(
-                        max(0.65, min(1.80, float(tick_pace_mult)))
-                        if tick_pace_mult is not None
-                        else before_ea.tick_pace_mult,
-                        4,
-                    ),
-                    "at_willingness_mult": round(
-                        max(0.55, min(1.45, float(at_willingness_mult)))
-                        if at_willingness_mult is not None
-                        else before_ea.at_willingness_mult,
-                        4,
-                    ),
-                    "proactive_pace_mult": round(
-                        max(0.40, min(1.80, float(proactive_pace_mult)))
-                        if proactive_pace_mult is not None
-                        else before_ea.proactive_pace_mult,
-                        4,
-                    ),
-                    "updated_at": ts,
-                },
-            )
-
-        after_e = eng.evaluate(ts)
         after_ea = self._psyche.energy_pace.evaluate(ts)
+
         changes = {
             "mode": "refill_all" if refill_all else mode_norm,
             "energy_pct": {"before": before_e.energy_pct, "after": after_e.energy_pct},
-            "hour_rem": {"before": round(before_e.remaining_hour, 1), "after": round(after_e.remaining_hour, 1)},
-            "day_rem": {"before": round(before_e.remaining_today, 1), "after": round(after_e.remaining_today, 1)},
-            "week_rem": {"before": round(before_e.remaining_week, 1), "after": round(after_e.remaining_week, 1)},
-            "month_rem": {"before": round(before_e.remaining_month, 1), "after": round(after_e.remaining_month, 1)},
+            "battery_pct": {"before": before_e.battery_pct, "after": after_e.battery_pct},
+            "window_5h_pct": {"before": before_e.window_5h_pct, "after": after_e.window_5h_pct},
+            "remaining_5h": {"before": round(before_e.remaining_5h, 1), "after": round(after_e.remaining_5h, 1)},
+            "remaining_month": {"before": round(before_e.remaining_month, 1), "after": round(after_e.remaining_month, 1)},
             "clear_chatter": clear_chatter,
-            "ea_touched": ea_touched,
+            "reset_calibration": reset_calibration,
         }
         msg = (console_message or "").strip()
         if notify_ai and not msg:
             msg = (
-                f"开发者手动调整了你的精力额度：综合精力 {before_e.energy_pct:.0f}% → "
-                f"{after_e.energy_pct:.0f}%（时 {after_e.hour_energy_pct:.0f}% / 日 {after_e.day_energy_pct:.0f}%）。"
+                f"开发者手动调整了你的精力状态：社交电量 {before_e.battery_pct:.0f}% → "
+                f"{after_e.battery_pct:.0f}%（5h窗口 {after_e.window_5h_pct:.0f}% / 月健康度 {after_e.month_health * 100:.0f}%）。"
             )
         ev = self.record_event(
             action="energy_adjust",
@@ -556,7 +469,15 @@ class DeveloperConsoleManager:
         return {
             "energy": {
                 "energy_pct": after_e.energy_pct,
+                "battery_pct": after_e.battery_pct,
                 "tier": after_e.tier,
+                "window_5h_pct": after_e.window_5h_pct,
+                "remaining_5h": after_e.remaining_5h,
+                "window_5h_budget": after_e.window_5h_budget,
+                "window_5h_cooldown": after_e.window_5h_cooldown,
+                "month_health": after_e.month_health,
+                "recharging": after_e.recharging,
+                "recharge_reason": after_e.recharge_reason,
                 "hour_energy_pct": after_e.hour_energy_pct,
                 "day_energy_pct": after_e.day_energy_pct,
                 "week_energy_pct": after_e.week_energy_pct,
@@ -566,6 +487,7 @@ class DeveloperConsoleManager:
                 "remaining_week": after_e.remaining_week,
                 "remaining_month": after_e.remaining_month,
                 "msgs_15m": after_e.msgs_15m,
+                "calibration": after_e.calibration.to_dict(),
             },
             "energy_adaptive": {
                 "energy_ema": after_ea.energy_ema,

@@ -111,12 +111,12 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
             # 合并后的 memory 与 read_chat 正常执行，且旧工具名零 Schema 成本向后兼容
             res_mem = await app.broker.execute("memory", {"action": "list"}, ctx)
-            self.assertIn("中期记忆笔记板", res_mem)
+            self.assertIn("中期记忆池", res_mem)
             res_list = await app.broker.execute("read_chat", {"action": "list"}, ctx)
             self.assertIn("通讯录", res_list)
             self.assertNotIn("manage_plan", core_names)
             res_alias = await app.broker.execute("manage_plan", {"action": "list"}, ctx)
-            self.assertIn("中期记忆笔记板", res_alias)
+            self.assertIn("中期记忆池", res_alias)
         finally:
             await app.stop()
 
@@ -137,32 +137,33 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("单条笔记过长", r_too_long)
 
-            # 2. 写入 2 条无定时笔记（共 22 字）
+            # 2. 写入 2 条无定时笔记（共 22 字，带不同优先级）
             r1 = await app.broker.execute(
-                "manage_notes", {"action": "add", "content": "猫猫同学周末去漫展"}, ctx
+                "manage_notes", {"action": "add", "content": "猫猫同学周末去漫展", "priority": "high"}, ctx
             )
-            self.assertIn("已写入中期笔记板", r1)
+            self.assertIn("已写入中期记忆池", r1)
             r2 = await app.broker.execute(
-                "manage_notes", {"action": "add", "content": "群里在聊黑神话DLC"}, ctx
+                "manage_notes", {"action": "add", "content": "群里在聊黑神话DLC", "priority": "low"}, ctx
             )
-            self.assertIn("已写入中期笔记板", r2)
+            self.assertIn("已写入中期记忆池", r2)
 
-            # 3. 满条数上限 (2/2) -> 拒绝写入并提示先删后写
-            r_full = await app.broker.execute(
-                "memory", {"action": "add", "text": "第三条写不进去"}, ctx
+            # 3. 满条数上限 (2/2) -> v1.11.0 自动淘汰最低优先级旧条目（#2），无需拒绝重试
+            r_evict = await app.broker.execute(
+                "memory", {"action": "add", "text": "第三条自动挤掉低优条目", "priority": "mid"}, ctx
             )
-            self.assertIn("已满", r_full)
-            self.assertIn("promote", r_full)
+            self.assertIn("自动淘汰", r_evict)
+            self.assertEqual(len(app.state.plans.list_pending()), 2)
 
-            # 4. 唤醒快照注入中期笔记板容量与内容
+            # 4. 唤醒快照注入中期记忆池容量与内容
             wake_sec = app.state.plans.format_wake_section()
-            self.assertIn("中期记忆笔记板", wake_sec)
+            self.assertIn("中期记忆池", wake_sec)
             self.assertIn("2/2 条", wake_sec)
             self.assertIn("猫猫同学周末去漫展", wake_sec)
 
             # 5. 删除第 1 条并选择沉淀进长期记忆（关联到 猫猫同学 -> user:u_cat）
             items = app.state.plans.list_pending()
-            id1, id2 = items[0].id, items[1].id
+            id1 = next(p.id for p in items if "漫展" in p.content)
+            id2 = next(p.id for p in items if p.id != id1)
             r_prom = await app.broker.execute(
                 "manage_notes",
                 {
@@ -190,12 +191,14 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(app.db.list_active_memories(limit=10)), 1)
             self.assertEqual(len(app.state.plans.list_pending()), 0)
 
-            # 7. 总字数超限校验（1 条 22 字 + 1 条 22 字 > 40 字）
-            await app.broker.execute("manage_notes", {"action": "add", "content": "A" * 22}, ctx)
-            r_char_full = await app.broker.execute(
-                "manage_notes", {"action": "add", "content": "B" * 22}, ctx
+            # 7. 总字数超限自动淘汰旧条目（1 条 22 字 + 1 条 22 字 > 40 字 -> 淘汰第一条，仅留新条）
+            await app.broker.execute("manage_notes", {"action": "add", "content": "A" * 22, "priority": "low"}, ctx)
+            r_char_evict = await app.broker.execute(
+                "manage_notes", {"action": "add", "content": "B" * 22, "priority": "high"}, ctx
             )
-            self.assertIn("已满", r_char_full)
+            self.assertIn("自动淘汰", r_char_evict)
+            self.assertEqual(len(app.state.plans.list_pending()), 1)
+            self.assertEqual(app.state.plans.list_pending()[0].content, "B" * 22)
         finally:
             await app.stop()
 
@@ -513,7 +516,7 @@ class V170FeaturesTests(unittest.IsolatedAsyncioTestCase):
         app = KatBotApp(cfg, transport=transport, llm=MockLLMClient(), capabilities=[])
         try:
             # 打空电量至 critical (0%)
-            app.state.psyche.energy_engine.record_usage(role="main", model="mock", prompt_tokens=12_000)
+            app.state.psyche.energy_engine.adjust_state(battery_pct=0.0, mode="percent")
             self.assertEqual(app.state.psyche.energy_engine.evaluate().tier, "critical")
 
             # 开发者群内普通发言（未 @）-> 静默入池不强唤醒

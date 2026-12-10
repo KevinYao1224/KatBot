@@ -58,10 +58,16 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "prompt_weight",
         "cached_weight",
         "completion_weight",
-        "hourly_effective_budget",
-        "daily_effective_budget",
-        "weekly_effective_budget",
         "monthly_effective_budget",
+        "window_5h_budget",
+        "window_5h_ratio",
+        "window_5h_enter_pct",
+        "window_5h_exit_pct",
+        "comfort_waves_per_day",
+        "idle_budget_share",
+        "drain_per_message",
+        "drain_per_active_min",
+        "drain_per_10k_tokens",
         "abundant_threshold",
         "normal_threshold",
         "tired_threshold",
@@ -75,10 +81,6 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "mood_deadband_high",
         "mood_ema_hours",
         "mood_adapt_rate",
-        "energy_deadband_low",
-        "energy_deadband_high",
-        "energy_ema_hours",
-        "energy_adapt_rate",
         "proactive_enabled",
         "proactive_target_per_day",
         "proactive_min_cooldown_hours",
@@ -92,6 +94,15 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "feed_mood_per_10k",
         "feed_mood_max_bonus",
         "consolidation_batch_min_msgs",
+    ),
+    "calibration": (
+        "tokens_per_pt",
+        "tokens_per_peek",
+        "source_model",
+        "prompt_pack",
+        "thinking_mode",
+        "sample_waves",
+        "calibrated_at",
     ),
     "rhythm": (
         "active_tick_min_sec",
@@ -185,11 +196,19 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "wake_rag_min_fts_rel",
         "wake_rag_max_chars",
         "wake_rag_timeout_sec",
+        "wake_person_tag_max_items",
         "default_half_life_days",
         "archive_score_threshold",
         "board_max_items",
         "board_max_total_chars",
         "board_max_item_chars",
+        "board_half_life_low_hours",
+        "board_half_life_mid_hours",
+        "board_half_life_high_hours",
+        "board_promote_min_age_hours",
+        "board_promote_min_eff_priority",
+        "board_promote_boost_count",
+        "board_promote_boost_min_age_hours",
     ),
 }
 
@@ -554,9 +573,31 @@ def apply_sanitized_payload_to_config(
             elif sec == "session" and f == "active_window_token_budget":
                 coerced = max(5_000, min(500_000, int(coerced)))
             elif sec == "energy" and f == "recharge_enter_pct":
-                coerced = max(0.0, min(40.0, float(coerced)))
+                coerced = max(0.0, min(45.0, float(coerced)))
             elif sec == "energy" and f == "recharge_exit_pct":
-                coerced = max(10.0, min(95.0, float(coerced)))
+                coerced = max(20.0, min(95.0, float(coerced)))
+            elif sec == "energy" and f == "window_5h_budget":
+                coerced = max(0, int(coerced))
+            elif sec == "energy" and f == "window_5h_ratio":
+                coerced = max(0.15, min(2.0, float(coerced)))
+            elif sec == "energy" and f == "window_5h_enter_pct":
+                coerced = max(0.0, min(40.0, float(coerced)))
+            elif sec == "energy" and f == "window_5h_exit_pct":
+                coerced = max(15.0, min(90.0, float(coerced)))
+            elif sec == "energy" and f == "comfort_waves_per_day":
+                coerced = max(1.0, min(12.0, float(coerced)))
+            elif sec == "energy" and f == "idle_budget_share":
+                coerced = max(0.05, min(0.50, float(coerced)))
+            elif sec == "energy" and f in ("drain_per_message", "drain_per_active_min", "drain_per_10k_tokens"):
+                coerced = max(0.0, min(30.0, float(coerced)))
+            elif sec == "calibration" and f in ("tokens_per_pt", "tokens_per_peek"):
+                coerced = max(0.0, min(500_000.0, float(coerced)))
+            elif sec == "calibration" and f == "sample_waves":
+                coerced = max(0.0, min(10_000.0, float(coerced)))
+            elif sec == "calibration" and f == "calibrated_at":
+                coerced = max(0.0, float(coerced))
+            elif sec == "calibration" and f in ("source_model", "prompt_pack", "thinking_mode"):
+                coerced = str(coerced).strip()[:120]
             elif sec == "rhythm" and f == "active_cycle_min_energy_pct":
                 coerced = max(10.0, min(95.0, float(coerced)))
             elif sec == "rhythm" and f in ("active_cycle_min_interval_min", "active_cycle_max_interval_min"):
@@ -637,7 +678,9 @@ def apply_sanitized_payload_to_config(
                 coerced = max(0.0, min(240.0, float(coerced)))
             elif sec == "energy" and f.endswith("_weight"):
                 coerced = max(0.01, float(coerced))
-            elif sec == "energy" and f.endswith("_budget"):
+            elif sec == "energy" and f == "monthly_effective_budget":
+                coerced = max(10_000, int(coerced))
+            elif sec == "energy" and f.endswith("_budget") and f != "window_5h_budget":
                 coerced = max(1000, int(coerced))
             setattr(target_obj, f, coerced)
             changed = True
@@ -667,10 +710,49 @@ def apply_sanitized_payload_to_config(
     }
 
 
+def _extract_live_calibration_dict(cfg: KatBotConfig, db: Any = None) -> dict[str, Any] | None:
+    """从运行期 SQLite（或 cfg.calibration）提取可导出的零隐私单耗校准先验。"""
+    if db is not None:
+        try:
+            raw = db.get_state("energy_calibration")
+            if isinstance(raw, dict):
+                ema_pts = float(raw.get("ema_pts") or 0.0)
+                ema_tok = float(raw.get("ema_tok") or 0.0)
+                waves = float(raw.get("sample_waves") or 0.0)
+                peek_tok = float(raw.get("peek_ema_tok") or 0.0)
+                if ema_pts > 1.0 and ema_tok > 0.0 and waves >= 0.5:
+                    tpp = round(ema_tok / ema_pts, 2)
+                    return {
+                        "tokens_per_pt": tpp,
+                        "tokens_per_peek": round(max(0.0, peek_tok), 1),
+                        "source_model": str(raw.get("source_model") or cfg.llm.route("main").model or "").strip(),
+                        "prompt_pack": str(raw.get("prompt_pack") or cfg.prompts.pack or "Basic").strip(),
+                        "thinking_mode": str(raw.get("thinking_mode") or "").strip(),
+                        "sample_waves": round(waves, 2),
+                        "calibrated_at": float(raw.get("updated_at") or time.time()),
+                    }
+        except Exception:
+            pass
+    cal = cfg.calibration
+    if cal.tokens_per_pt > 0.0:
+        return {
+            "tokens_per_pt": round(float(cal.tokens_per_pt), 2),
+            "tokens_per_peek": round(max(0.0, float(cal.tokens_per_peek)), 1),
+            "source_model": str(cal.source_model or "").strip(),
+            "prompt_pack": str(cal.prompt_pack or "").strip(),
+            "thinking_mode": str(cal.thinking_mode or "").strip(),
+            "sample_waves": round(max(0.0, float(cal.sample_waves)), 2),
+            "calibrated_at": float(cal.calibrated_at or 0.0),
+        }
+    return None
+
+
 def snapshot_config_dict(
     cfg: KatBotConfig,
     *,
     meta: dict[str, Any] | None = None,
+    db: Any = None,
+    include_calibration: bool = True,
 ) -> dict[str, Any]:
     """提取当前运行配置的完整脱敏快照（零密钥，可直接保存为配置包或导出分享）。"""
     skim_r = cfg.llm.route("skim")
@@ -729,6 +811,12 @@ def snapshot_config_dict(
         },
     }
     for sec, allowed_fields in SAFE_SECTION_FIELDS.items():
+        if sec == "calibration":
+            if include_calibration:
+                cal_dict = _extract_live_calibration_dict(cfg, db=db)
+                if cal_dict is not None:
+                    snap["calibration"] = cal_dict
+            continue
         obj = getattr(cfg, sec)
         snap[sec] = {f: getattr(obj, f) for f in allowed_fields}
     return snap
@@ -737,8 +825,9 @@ def snapshot_config_dict(
 class ConfigPackManager:
     """配置包管理器：扫描 configs/、解析多级 extends 继承、热保存 runtime_config.toml 及统一导入导出。"""
 
-    def __init__(self, cfg: KatBotConfig) -> None:
+    def __init__(self, cfg: KatBotConfig, *, db: Any = None) -> None:
         self._cfg = cfg
+        self._db = db
 
     @property
     def configs_dir(self) -> Path:
@@ -829,14 +918,15 @@ class ConfigPackManager:
 
     def persist_runtime_overrides(self) -> Path:
         """将当前脱敏运行配置持久化到 <data_dir>/runtime_config.toml，确保重启不丢失且不污染密钥文件。"""
-        snap = snapshot_config_dict(self._cfg)
+        snap = snapshot_config_dict(self._cfg, db=self._db)
         doc: dict[str, Any] = {
             "config_pack": self._cfg.config_pack or "",
             "updated_at": time.time(),
             "llm_preset": snap["llm_preset"],
         }
         for sec in SAFE_SECTION_FIELDS:
-            doc[sec] = snap[sec]
+            if sec in snap:
+                doc[sec] = snap[sec]
 
         path = self.runtime_override_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -856,10 +946,16 @@ class ConfigPackManager:
         *,
         persist: bool = True,
         prompt_manager: Any = None,
+        psyche: Any = None,
     ) -> dict[str, Any]:
         res = apply_sanitized_payload_to_config(
             self._cfg, patch, prompt_manager=prompt_manager
         )
+        if psyche is not None and hasattr(psyche, "energy_engine"):
+            try:
+                psyche.energy_engine.on_config_changed(self._cfg)
+            except Exception:
+                logger.exception("配置变更通知精力自校准器失败（已忽略）")
         if persist:
             saved_path = self.persist_runtime_overrides()
             res["persisted_to"] = str(saved_path)
@@ -871,12 +967,18 @@ class ConfigPackManager:
         *,
         persist: bool = True,
         prompt_manager: Any = None,
+        psyche: Any = None,
     ) -> dict[str, Any]:
         merged, chain = self.resolve_pack(pack_name)
         merged["config_pack"] = chain[0]
         res = apply_sanitized_payload_to_config(
             self._cfg, merged, prompt_manager=prompt_manager
         )
+        if psyche is not None and hasattr(psyche, "energy_engine"):
+            try:
+                psyche.energy_engine.on_config_changed(self._cfg)
+            except Exception:
+                logger.exception("配置包应用通知精力自校准器失败（已忽略）")
         res["pack"] = chain[0]
         res["chain"] = chain
         if persist:
@@ -893,11 +995,14 @@ class ConfigPackManager:
         author: str = "",
         extends: str = "",
         tags: list[str] | None = None,
+        include_calibration: bool = True,
     ) -> Path:
         safe = validate_pack_name(pack_name)
         if payload is None:
             data = snapshot_config_dict(
                 self._cfg,
+                db=self._db,
+                include_calibration=include_calibration,
                 meta={
                     "name": safe,
                     "description": description or f"从当前配置保存的配置包 ({safe})",
@@ -938,7 +1043,7 @@ class ConfigPackManager:
                 doc,
                 header_comment=(
                     f"KatBot 可分享配置包：{safe}\n"
-                    "本文件仅包含非密钥配置（模型选型、成本预算、活跃节律、人格包等），可直接导出分享。"
+                    "本文件仅包含非密钥配置（模型选型、成本预算、活跃节律、人格包、校准先验等），可直接导出分享。"
                 ),
             ),
             encoding="utf-8",
@@ -953,6 +1058,7 @@ class ConfigPackManager:
         name: str = "",
         description: str = "",
         author: str = "",
+        include_calibration: bool = True,
     ) -> tuple[str, str]:
         """导出配置包为 TOML 或 JSON 文本，返回 (文本内容, 建议文件名)。"""
         if pack_name:
@@ -969,12 +1075,19 @@ class ConfigPackManager:
                 "bundle_type": "katbot_config_pack",
                 "exported_at": time.time(),
                 "meta": meta,
-                **{k: v for k, v in merged.items() if k not in ("meta", "config_pack")},
+                **{
+                    k: v
+                    for k, v in merged.items()
+                    if k not in ("meta", "config_pack")
+                    and (include_calibration or k != "calibration")
+                },
             }
         else:
             pack_label = name or self._cfg.config_pack or "katbot_config"
             payload = snapshot_config_dict(
                 self._cfg,
+                db=self._db,
+                include_calibration=include_calibration,
                 meta={
                     "name": pack_label,
                     "description": description or "KatBot 导出的脱敏配置包（可直接分享导入）",
@@ -1005,6 +1118,7 @@ class ConfigPackManager:
         save_as: str = "",
         apply_now: bool = True,
         prompt_manager: Any = None,
+        psyche: Any = None,
     ) -> dict[str, Any]:
         """解析并导入 TOML 或 JSON 格式配置包，支持存入 configs/ 包库及/或立即热生效。"""
         text = (raw_text or "").strip()
@@ -1030,7 +1144,7 @@ class ConfigPackManager:
             sec in clean for sec in SAFE_SECTION_FIELDS
         )
         if not has_any_section:
-            raise ValueError("配置包中未包含任何有效配置段（llm_preset / prompts / energy / rhythm / session / horizon / profiles / memory）")
+            raise ValueError("配置包中未包含任何有效配置段（llm_preset / prompts / energy / calibration / rhythm / session / horizon / profiles / memory）")
 
         saved_pack_name: str | None = None
         saved_path: str | None = None
@@ -1044,7 +1158,9 @@ class ConfigPackManager:
         if apply_now:
             if saved_pack_name:
                 clean["config_pack"] = saved_pack_name
-            apply_res = self.apply_patch(clean, persist=True, prompt_manager=prompt_manager)
+            apply_res = self.apply_patch(
+                clean, persist=True, prompt_manager=prompt_manager, psyche=psyche
+            )
 
         return {
             "format": fmt_norm,

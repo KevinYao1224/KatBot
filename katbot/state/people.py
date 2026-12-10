@@ -87,6 +87,9 @@ class PeopleStateManager:
         *,
         extra_candidates: list[str] | None = None,
         allocate_name: bool = False,
+        first_seen_chat_id: str = "",
+        first_seen_chat_name: str = "",
+        first_seen_chat_type: str = "group",
     ) -> UserProfile:
         uid = str(user_id)
         prof = self._db.get_user_profile(uid)
@@ -94,15 +97,27 @@ class PeopleStateManager:
             if allocate_name and not prof.canonical_name:
                 candidates = [*(extra_candidates or []), nickname, prof.last_nickname, *prof.aliases]
                 prof.canonical_name = self._db.allocate_unique_canonical_name(
-                    candidates, uid, exclude_user_id=uid
+                    candidates,
+                    uid,
+                    exclude_user_id=uid,
+                    first_seen_chat_name=first_seen_chat_name or prof.first_seen_chat_name,
+                    first_seen_chat_type=first_seen_chat_type,
                 )
+            if first_seen_chat_id and not prof.first_seen_chat_id:
+                prof.first_seen_chat_id = first_seen_chat_id
+            if first_seen_chat_name and not prof.first_seen_chat_name:
+                prof.first_seen_chat_name = first_seen_chat_name
             return prof
         fam = "开发者" if self._bot_cfg.is_admin(uid) else "陌生"
         canonical = ""
         if allocate_name:
             candidates = [*(extra_candidates or []), nickname]
             canonical = self._db.allocate_unique_canonical_name(
-                candidates, uid, exclude_user_id=uid
+                candidates,
+                uid,
+                exclude_user_id=uid,
+                first_seen_chat_name=first_seen_chat_name,
+                first_seen_chat_type=first_seen_chat_type,
             )
         aliases: list[str] = []
         for cand in [canonical, nickname, *(extra_candidates or [])]:
@@ -116,6 +131,8 @@ class PeopleStateManager:
             aliases=aliases[-12:],
             familiarity=fam,
             affinity=0.0,
+            first_seen_chat_id=first_seen_chat_id,
+            first_seen_chat_name=first_seen_chat_name,
             updated_at=time.time(),
         )
 
@@ -126,31 +143,50 @@ class PeopleStateManager:
         *,
         card: str = "",
         raw_nickname: str = "",
+        chat_id: str = "",
+        chat_name: str = "",
+        chat_type: str = "",
         is_admin: bool = False,
     ) -> UserProfile | None:
-        """收到消息时 0-Token 轻量建档/刷新：首次见到某 QQ 号硬编码分配唯一固定称呼，后续仅同步最新名片与别名。"""
+        """收到消息时 0-Token 轻量建档/刷新：
+        v1.11.0 唯一称呼初始化优先使用 QQ 个人昵称（而非群名片）；
+        若 QQ 昵称发生撞名，则优先在后面标注首次见到该用户的群简称或“(私聊)”。
+        """
         uid = str(user_id or "")
         if not uid or uid in ("system", self._bot_cfg.self_id):
             return None
         nick = (nickname or "").strip()
         card_clean = (card or "").strip()
         raw_nick_clean = (raw_nickname or "").strip()
+        cid = (chat_id or "").strip()
+        ctype = (chat_type or ("private" if cid.startswith("private:") else "group")).strip()
+        cname = "私聊" if ctype == "private" else (chat_name or "").strip()
 
         existing = self._db.get_user_profile(uid)
-        candidates = [c for c in (card_clean, nick, raw_nick_clean) if c]
+        # v1.11.0 候选顺序：QQ 个人昵称优先 > 通用显示名 > 群名片
+        candidates = [c for c in (raw_nick_clean, nick, card_clean) if c]
         prof = self._get_or_create(
             uid,
-            nick or card_clean or raw_nick_clean,
+            nick or raw_nick_clean or card_clean,
             extra_candidates=candidates,
             allocate_name=True,
+            first_seen_chat_id=cid,
+            first_seen_chat_name=cname,
+            first_seen_chat_type=ctype,
         )
 
         changed = existing is None or not existing.canonical_name
+        if cid and not prof.first_seen_chat_id:
+            prof.first_seen_chat_id = cid
+            changed = True
+        if cname and not prof.first_seen_chat_name:
+            prof.first_seen_chat_name = cname
+            changed = True
         latest_display = nick or card_clean or raw_nick_clean
         if latest_display and latest_display != prof.last_nickname:
             prof.last_nickname = latest_display
             changed = True
-        for name_cand in (prof.canonical_name, card_clean, nick, raw_nick_clean):
+        for name_cand in (prof.canonical_name, raw_nick_clean, nick, card_clean):
             if name_cand and name_cand not in prof.aliases:
                 prof.aliases.append(name_cand)
                 prof.aliases = prof.aliases[-12:]
@@ -162,6 +198,38 @@ class PeopleStateManager:
             prof.updated_at = time.time()
             self._db.upsert_user_profile(prof)
         return prof
+
+    def resolve_person_names_to_ids(self, refs: list[str] | str | None) -> list[str]:
+        """将唯一称呼/昵称/QQ号列表解析为稳定底层 user_id 列表（去重保序）。"""
+        if not refs:
+            return []
+        raw_list = (
+            [x.strip() for x in refs.replace("，", ",").split(",") if x.strip()]
+            if isinstance(refs, str)
+            else [str(x).strip() for x in refs if str(x).strip()]
+        )
+        out: list[str] = []
+        for token in raw_list:
+            clean = token.lstrip("@").strip()
+            if not clean:
+                continue
+            prof = self._db.find_user_profile(clean)
+            uid = prof.user_id if prof is not None else (clean if clean.isdigit() else "")
+            if uid and uid not in out:
+                out.append(uid)
+        return out
+
+    def resolve_ids_to_canonical_names(self, user_ids: list[str]) -> list[str]:
+        """将 user_id 列表实时映射为当前全局唯一称呼列表（改名后即时同步）。"""
+        out: list[str] = []
+        for uid in user_ids or []:
+            u = str(uid or "").strip()
+            if not u:
+                continue
+            name = self.get_canonical_name(u, u)
+            if name and name not in out:
+                out.append(name)
+        return out
 
     def get_canonical_name(self, user_id: str, fallback_name: str = "") -> str:
         """获取某 QQ 号的全局唯一固定称呼；若尚未建档则立即按硬编码规则分配并落盘。"""
@@ -534,6 +602,11 @@ class PeopleStateManager:
                 f"近期互动：近15分钟 @ 了 {ev.attempts_15m} 次，近1小时成功 @ 醒 {ev.success_60m} 次（稳态目标约 {ev.target_per_hour:.1f} 次/h），正常发言 {ev.normal_msgs_60m} 条"
             )
         cur_nick = prof.last_nickname or canonical
+        first_seen_line = (
+            f"\n初识来源：{prof.first_seen_chat_name}"
+            if prof.first_seen_chat_name
+            else ""
+        )
         last_inter_line = ""
         if prof.last_interaction_summary:
             rel = (
@@ -546,7 +619,7 @@ class PeopleStateManager:
             f"【人物印象档案：{canonical}】\n"
             f"固定称呼（唯一识别名）：{canonical}\n"
             f"当前群名片/昵称：{cur_nick}\n"
-            f"曾用昵称/外号：{aliases_str}\n"
+            f"曾用昵称/外号：{aliases_str}{first_seen_line}\n"
             f"熟络度：{prof.familiarity}\n"
             f"个人印象：{prof.impression or '(暂时没什么特别印象)'}{last_inter_line}\n"
             f"{at_line}"

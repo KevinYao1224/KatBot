@@ -663,9 +663,13 @@
 
       <div class="card">
         <div class="card-title">
-          <span>长期记忆库浏览</span>
-          <span id="mem-count-badge" class="badge b-blue">0 条</span>
+          <span>长期记忆库浏览（支持直接作废或彻底删除受污染 RAG 条目）</span>
+          <div class="row" style="gap:6px">
+            <span id="mem-count-badge" class="badge b-blue">0 条</span>
+            <button class="btn" id="btn-mem-purge-person" style="padding:3px 9px;font-size:12px;border-color:rgba(248,113,113,0.45);color:var(--red)">清理全部人物记忆与档案</button>
+          </div>
         </div>
+        <div id="mem-action-toast" class="feed-toast" style="margin-bottom:8px"></div>
         <div class="search-bar">
           <select id="mem-status">
             <option value="active">活跃 (active)</option>
@@ -687,7 +691,7 @@
             <option value="meme">meme</option>
             <option value="relation">relation</option>
           </select>
-          <input type="text" id="mem-filter" class="grow" placeholder="前端按正文/关键词快速过滤..." />
+          <input type="text" id="mem-filter" class="grow" placeholder="前端按正文/关键词/人物标签快速过滤..." />
           <button class="btn" id="btn-mem-reload">刷新列表</button>
         </div>
         <div id="mem-list" class="scroll-box"></div>
@@ -801,16 +805,15 @@
     <section class="panel" id="panel-cfg-cost">
       <div class="card" style="margin-bottom:14px">
         <div class="card-title">
-          <span>四池连续 ODE 预算控制（月为硬性总额度，周 / 日 / 小时平滑动态释放）</span>
-          <span id="cfg-cost-check-badge" class="badge b-green">校验通过</span>
+          <span>v1.10.0 拟人社交电量 + 5h/月弹性配额与在线成本自校准</span>
+          <span id="cfg-cost-check-badge" class="badge b-green">配置正常</span>
         </div>
         <div id="cfg-cost-live-preview" class="kv-grid" style="margin-bottom:12px"></div>
         <div id="cfg-cost-warnings-box" style="margin-bottom:10px"></div>
         <div class="search-bar" style="margin-bottom:10px;flex-wrap:wrap">
-          <label class="toggle-label"><input type="checkbox" id="cfg-lock-budget-ratio" checked /> <strong>锁定四池比例</strong>（调整任一额度时自动等比例联动缩放其余三池）</label>
-          <button class="btn" id="btn-cfg-apply-rec-ratio" style="padding:4px 10px;font-size:12px">按当前月额套用推荐比例 (1 : 7.5 : 45 : 150)</button>
-          <button class="btn" id="btn-cfg-scale-down" style="padding:4px 8px;font-size:12px">整体 ×0.8</button>
-          <button class="btn" id="btn-cfg-scale-up" style="padding:4px 8px;font-size:12px">整体 ×1.25</button>
+          <button class="btn" id="btn-cfg-apply-rec-ratio" style="padding:4px 10px;font-size:12px">将 5h 窗口设为自动推导 (0)</button>
+          <button class="btn" id="btn-cfg-scale-down" style="padding:4px 8px;font-size:12px">月预算 ×0.8</button>
+          <button class="btn" id="btn-cfg-scale-up" style="padding:4px 8px;font-size:12px">月预算 ×1.25</button>
           <span id="cfg-ratio-display" class="muted mono" style="font-size:11.5px"></span>
         </div>
         <div class="form-grid" id="cfg-energy-form"></div>
@@ -974,7 +977,7 @@
           <div class="tail-item" style="margin-bottom:12px;font-size:12.5px">
             <strong>导出包含的全部内部状态：</strong>
             <div class="muted" style="margin-top:4px">
-              ① 全部长期记忆（含 float32 语义向量） · ② 全部群成员档案（唯一称呼/好感/互动与@时间戳） · ③ 待办与历史计划栈 · ④ 短期交接备忘与原话尾巴 · ⑤ 上次唤醒记录 · ⑥ 连续心情条、四池 ODE 精力状态与 15m 刹车 · ⑦ 全部群/用户 ROI 性价比统计 · ⑧ 开发者投喂与近 30 天 Token 用量账本 · ⑨ 会话游标与脱敏配置快照。
+              ① 全部长期记忆（含 float32 语义向量） · ② 全部群成员档案（唯一称呼/好感/互动与@时间戳） · ③ 待办与历史计划栈 · ④ 短期交接备忘与原话尾巴 · ⑤ 上次唤醒记录 · ⑥ 连续心情条、拟人社交电量、在线单耗自校准与 15m 刹车 · ⑦ 全部群/用户 ROI 性价比统计 · ⑧ 开发者投喂与近 30 天 Token 用量账本 · ⑨ 会话游标与脱敏配置快照（含 [calibration] 先验）。
             </div>
           </div>
           <div class="row" style="margin-bottom:12px">
@@ -1003,7 +1006,7 @@
             <label class="field-check"><input type="checkbox" id="imp-state-replace" /> <strong>覆盖还原</strong>（先清空现有状态再导入；不勾选为增量合并）</label>
             <label class="field-check"><input type="checkbox" id="imp-state-plans" checked /> 导入计划栈（Plans）</label>
             <label class="field-check"><input type="checkbox" id="imp-state-handoff" checked /> 导入短期交接与上次唤醒</label>
-            <label class="field-check"><input type="checkbox" id="imp-state-psyche" checked /> 导入心情条与四池 ODE 精力状态</label>
+            <label class="field-check"><input type="checkbox" id="imp-state-psyche" checked /> 导入心情条、社交电量与在线单耗自校准</label>
             <label class="field-check"><input type="checkbox" id="imp-state-roi" checked /> 导入群/用户 ROI 统计</label>
             <label class="field-check"><input type="checkbox" id="imp-state-feeds" checked /> 导入投喂记录</label>
             <label class="field-check"><input type="checkbox" id="imp-state-usage" /> 同时导入历史 Token 用量账本</label>
@@ -1081,30 +1084,26 @@
 
       <div class="card">
         <div class="card-title">
-          <span>手动调整 Token 四池 ODE 余额与精力自适应节奏乘子</span>
+          <span>手动调整拟人社交电量、5h/月配额偏置与在线单耗自校准</span>
           <span id="dbg-energy-cur" class="badge b-green">-</span>
         </div>
         <div class="search-bar" style="margin-bottom:10px">
           <select id="dbg-en-mode">
             <option value="percent">按百分比设置 (0 ~ 100%)</option>
-            <option value="set">按绝对等效 Token 数设置</option>
-            <option value="delta">按相对增减 delta (+/- Token)</option>
+            <option value="set">按绝对数值设置</option>
+            <option value="delta">按相对增减 delta (+/-)</option>
           </select>
-          <button class="btn" id="btn-dbg-en-refill">一键四池满电 (100%)</button>
-          <button class="btn" id="btn-dbg-en-low">模拟低电 (时/日=10%)</button>
-          <button class="btn" id="btn-dbg-en-unlock">解除充电锁</button>
-          <button class="btn" id="btn-dbg-en-lock">上充电锁</button>
+          <button class="btn" id="btn-dbg-en-refill">一键满血 (100%)</button>
+          <button class="btn" id="btn-dbg-en-low">模拟低电 (电量=10%)</button>
+          <button class="btn" id="btn-dbg-en-unlock">解除充能/冷却锁</button>
+          <button class="btn" id="btn-dbg-en-lock">开启小憩充能锁</button>
+          <button class="btn" id="btn-dbg-en-reset-cal">重置单耗自校准</button>
           <label class="toggle-label"><input type="checkbox" id="dbg-en-clear-chatter" /> 同时清空 15m 防刷屏计数</label>
         </div>
         <div class="form-grid" style="margin-bottom:10px">
-          <div class="field"><label>小时池 (hour，留空不改)</label><input type="number" id="dbg-en-hour" step="any" placeholder="例如 80" /></div>
-          <div class="field"><label>日池 (day，留空不改)</label><input type="number" id="dbg-en-day" step="any" placeholder="例如 80" /></div>
-          <div class="field"><label>周池 (week，留空不改)</label><input type="number" id="dbg-en-week" step="any" placeholder="保持当前" /></div>
-          <div class="field"><label>月硬池 (month，留空不改)</label><input type="number" id="dbg-en-month" step="any" placeholder="保持当前" /></div>
-          <div class="field"><label>精力长期 EMA (0-1，可选)</label><input type="number" id="dbg-en-ema" step="0.05" min="0" max="1" placeholder="保持当前" /></div>
-          <div class="field"><label>心跳间隔乘子 tick_pace_mult (0.65-1.80)</label><input type="number" id="dbg-en-tick" step="0.05" min="0.65" max="1.8" placeholder="保持当前" /></div>
-          <div class="field"><label>@/私聊意愿乘子 at_willingness_mult (0.55-1.45)</label><input type="number" id="dbg-en-at" step="0.05" min="0.55" max="1.45" placeholder="保持当前" /></div>
-          <div class="field"><label>主动话题乘子 proactive_pace_mult (0.40-1.80)</label><input type="number" id="dbg-en-pro" step="0.05" min="0.4" max="1.8" placeholder="保持当前" /></div>
+          <div class="field"><label>拟人社交电量 (0-100%，留空不改)</label><input type="number" id="dbg-en-battery" step="5" min="0" max="100" placeholder="例如 85" /></div>
+          <div class="field"><label>5h 弹性保险丝窗口 (留空不改)</label><input type="number" id="dbg-en-5h" step="any" placeholder="按所选模式输入" /></div>
+          <div class="field"><label>月硬性预算余量偏置 (留空不改)</label><input type="number" id="dbg-en-month" step="any" placeholder="按所选模式输入" /></div>
         </div>
         <div class="search-bar" style="margin-bottom:6px">
           <label class="toggle-label"><input type="checkbox" id="dbg-en-notify" /> 通知 AI（Console Message）</label>
@@ -1351,27 +1350,37 @@
       const bc = pricing.budget_cost;
       const tc = pricing.today_cost || {};
 
-      // Top KPIs
-      const fmtPoolBar = (label, pct, rem, cap, extra) => `
+      // Top KPIs (v1.10.0 Social Battery + 5h Fuse + Progress-Normalized Monthly Budget)
+      const fmtPoolBar = (label, pct, rightText) => `
         <div style="margin-top:5px">
           <div class="row kpi-sub" style="font-size:11.5px">
             <span>${label} <span class="mono" style="color:${energyColor(pct)}">${pct}%</span></span>
-            <span class="mono">${Math.round(rem).toLocaleString()} / ${Math.round(cap).toLocaleString()}${extra || ''}</span>
+            <span class="mono">${rightText}</span>
           </div>
-          <div class="bar-track" style="height:5px;margin:3px 0 0"><div class="bar-fill" style="width:${pct}%;background:${energyColor(pct)}"></div></div>
+          <div class="bar-track" style="height:5px;margin:3px 0 0"><div class="bar-fill" style="width:${Math.max(0, Math.min(100, pct))}%;background:${energyColor(pct)}"></div></div>
         </div>
       `;
-      const rechargePill = e.recharging
-        ? `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.14);color:#fbbf24">⚡ 休整充电锁生效中：时 ${e.hour_energy_pct}% → ${e.recharge_effective_exit_pct}% 出关（仅开发者可唤醒）</div>`
-        : `<div class="kpi-sub" style="margin-top:5px">滞回充电锁：小时池 ≤ ${e.recharge_enter_pct ?? 5}% 进充电 → ≥ ${e.recharge_effective_exit_pct ?? 70}% 出关</div>`;
+      const batPct = e.battery_pct ?? e.energy_pct;
+      const win5hPct = e.window_5h_pct ?? e.day_energy_pct;
+      const mHealthPct = Math.round((e.month_health ?? 1) * 100);
+      const regimeBadge = e.operating_regime === 'budget_constrained'
+        ? '<span class="badge b-amber">预算降频</span>'
+        : '<span class="badge b-green">生理主导</span>';
+      let rechargePill = `<div class="kpi-sub" style="margin-top:5px">小憩锁 ≤ ${e.recharge_enter_pct ?? 15}% → ≥ ${e.recharge_exit_pct ?? 70}% · 5h保险丝 ≤ ${e.window_5h_enter_pct ?? 10}% → ≥ ${e.window_5h_exit_pct ?? 40}%</div>`;
+      if (e.month_exhausted) {
+        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(239,68,68,0.16);color:#f87171">⛔ 本月硬预算已耗尽（仅开发者应急通道放行）</div>`;
+      } else if (e.window_5h_cooldown) {
+        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.16);color:#fbbf24">⚡ 5h 保险丝冷却中：${win5hPct}% → ${e.window_5h_exit_pct}% 解锁（仅开发者可唤醒）</div>`;
+      } else if (e.recharging) {
+        rechargePill = `<div class="kpi-sub" style="margin-top:6px;padding:4px 7px;border-radius:6px;background:rgba(245,158,11,0.14);color:#fbbf24">💤 小憩充能中：电量 ${batPct}% → ${e.recharge_exit_pct}% 满血出关（仅开发者可唤醒）</div>`;
+      }
       $('kpi-row').innerHTML = `
         <div class="card">
-          <div class="kpi-label">Token 四池阶梯精力（${esc(e.tier)} · 连续 ODE）</div>
-          <div class="kpi-value" style="color:${energyColor(e.energy_pct)};margin-bottom:2px">${e.energy_pct}%</div>
-          ${fmtPoolBar('时', e.hour_energy_pct, e.remaining_hour, e.hourly_budget, bc && bc.remaining_hour ? ` · ${esc(bc.remaining_hour.est_formatted)}` : '')}
-          ${fmtPoolBar('日', e.day_energy_pct, e.remaining_today, e.daily_effective_budget, bc && bc.remaining_today ? ` · ${esc(bc.remaining_today.est_formatted)}` : '')}
-          ${fmtPoolBar('周', e.week_energy_pct, e.remaining_week, e.weekly_budget, bc && bc.remaining_week ? ` · ${esc(bc.remaining_week.est_formatted)}` : '')}
-          ${fmtPoolBar('月(硬)', e.month_energy_pct, e.remaining_month, e.monthly_effective_budget, bc && bc.remaining_month ? ` · ${esc(bc.remaining_month.est_formatted)}` : '')}
+          <div class="kpi-label">拟人社交电量与 5h/月弹性配额（${esc(e.tier)}） ${regimeBadge}</div>
+          <div class="kpi-value" style="color:${energyColor(e.energy_pct)};margin-bottom:2px">${e.energy_pct}% <span style="font-size:12.5px;color:var(--muted)">约 ${e.sustainable_waves_per_day ?? '-'} 波/天</span></div>
+          ${fmtPoolBar('社交电量', batPct, `睡+${e.sleep_rate_per_hour ?? 0}%/h · 休+${e.rest_rate_per_hour ?? 0}%/h`)}
+          ${fmtPoolBar('5h 保险丝', win5hPct, `${Math.round(e.remaining_5h ?? e.remaining_hour).toLocaleString()} / ${Math.round(e.window_5h_budget ?? e.hourly_budget).toLocaleString()}${bc && bc.remaining_5h ? ` · ${esc(bc.remaining_5h.est_formatted)}` : ''}`)}
+          ${fmtPoolBar(`月度硬额 (健康度 ${mHealthPct}%)`, e.month_energy_pct, `${Math.round(e.remaining_month).toLocaleString()} / ${Math.round(e.monthly_effective_budget).toLocaleString()}${bc && bc.remaining_month ? ` · ${esc(bc.remaining_month.est_formatted)}` : ''}`)}
           ${rechargePill}
         </div>
         <div class="card">
@@ -1395,10 +1404,11 @@
         </div>
       `;
 
-      // Psyche detail + Adaptive Deadband + Proactive Topic
-      const ea = data.psyche.energy_adaptive || { energy_ema: 0.56, deadband_zone: 'normal', tick_pace_mult: 1, at_willingness_mult: 1, proactive_pace_mult: 1 };
+      // Psyche detail + Online Cost Calibration + Proactive Topic
+      const ea = data.psyche.energy_adaptive || { energy_ema: 1.0, deadband_zone: 'budget_abundant', tick_pace_mult: 1, at_willingness_mult: 1, proactive_pace_mult: 1 };
+      const cal = e.calibration || {};
       const pro = data.proactive || { enabled: false, eligible: false, reason: 'disabled', target_per_day: 0, effective_per_day: 0, today_count: 0, hours_since_last: 0, candidates: [] };
-      const eaZoneText = ea.deadband_zone === 'normal' ? '死区内(零梯度)' : (ea.deadband_zone === 'fast_burn' ? '耗尽过快(节能刹车)' : '长期闲置(温和提速)');
+      const regimeLabel = e.operating_regime === 'budget_constrained' ? '预算约束(自动降频中)' : '预算宽裕(生理节律主导)';
       const proTop = (pro.candidates && pro.candidates.length)
         ? pro.candidates.slice(0, 3).map((c) => `${esc(c.chat_name)}(w=${c.weight}, 开${c.opens_7d}/@${c.ats_7d})`).join(' · ')
         : '暂无满足静默/防独白条件的候选群';
@@ -1408,12 +1418,12 @@
         <div class="kv-grid">
           <div class="kv"><div class="k">生物节律</div><div class="v">${esc(r.state_label)}</div></div>
           <div class="kv"><div class="k">活跃允许 / 速览模型 / 记忆巩固</div><div class="v">${e.allow_active ? '允许ACTIVE' : '禁ACTIVE'} · ${e.allow_skim_llm ? '可速览' : '仅缓存'} · ${esc(e.consolidation_mode)}</div></div>
-          <div class="kv"><div class="k">ODE 动态释放流速（月→周 / 周→日 / 日→时）</div><div class="v">+${Math.round(e.rate_m_to_w_per_day).toLocaleString()}/d · +${Math.round(e.rate_w_to_d_per_day).toLocaleString()}/d · +${Math.round(e.rate_d_to_h_per_hour).toLocaleString()}/h</div></div>
-          <div class="kv"><div class="k">精力节奏死区自适应 (${esc(eaZoneText)})</div><div class="v">EMA ${(ea.energy_ema * 100).toFixed(1)}% · tick×${ea.tick_pace_mult} · @×${ea.at_willingness_mult} · 主动×${ea.proactive_pace_mult}</div></div>
+          <div class="kv"><div class="k">PFM 自动推导（${esc(regimeLabel)}）</div><div class="v">睡 +${e.sleep_rate_per_hour ?? 0}%/h · 休 +${e.rest_rate_per_hour ?? 0}%/h · 巡检×${e.idle_tick_mult ?? 1} · 可持续 ${e.sustainable_waves_per_day ?? '-'} 波/天</div></div>
+          <div class="kv"><div class="k">在线成本自校准 (${esc(cal.seed_source || 'default')} · 指纹 ${esc(cal.fingerprint_match || '-')})</div><div class="v">${Math.round(cal.tokens_per_pt || 0).toLocaleString()} tok/点 (单波 ~${Math.round(cal.est_tokens_per_wave || 0).toLocaleString()}) · 巡检 ~${Math.round(cal.tokens_per_peek || 0).toLocaleString()} · ${cal.sample_waves ?? 0} 波</div></div>
+          <div class="kv"><div class="k">月度健康度 & 剩余日均可用额度</div><div class="v">${Math.round((e.month_health ?? 1) * 100)}% · B_day* = ${Math.round(e.daily_target_budget ?? 0).toLocaleString()}/天（剩余 ${e.month_remaining_days} 天）</div></div>
           <div class="kv"><div class="k">主动挑起话题（软目标 ${pro.target_per_day}/天 · 今日 ${pro.today_count} 次）</div><div class="v">${pro.enabled ? `${pro.effective_per_day}/天 (${esc(pro.reason)}) · 距上次 ${pro.hours_since_last}h` : '已关闭'}</div></div>
           <div class="kv"><div class="k">主动冒泡候选群（点入/回应@/ROI 正相关）</div><div class="v" style="font-size:12px">${proTop}</div></div>
-          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃) & 单轮配额</div><div class="v">${e.min_unread_to_wake_rest >= 9999 ? '冻结(告急)' : e.min_unread_to_wake_rest + ' 条'} / ${e.min_unread_to_wake_active} 条 · ${e.effective_max_messages_rest}/${e.effective_max_messages_active} 句</div></div>
-          <div class="kv"><div class="k">@ 精力系数 / 冷却倍率 / 步数上限</div><div class="v">×${e.at_energy_multiplier} / ×${e.at_cooldown_multiplier} · ${e.effective_max_steps_rest}/${e.effective_max_steps_active}步</div></div>
+          <div class="kv"><div class="k">未读唤醒门槛 (休息 / 活跃) & 单轮配额</div><div class="v">${e.min_unread_to_wake_rest >= 9999 ? '冻结' : e.min_unread_to_wake_rest + ' 条'} / ${e.min_unread_to_wake_active} 条 · ${e.effective_max_messages_rest}/${e.effective_max_messages_active} 句 · 步数 ${e.effective_max_steps_rest}/${e.effective_max_steps_active}</div></div>
         </div>
       `;
 
@@ -1507,10 +1517,10 @@
         <div class="tail-list">${tailHtml}</div>
       `;
 
-      // Mid-Term Note Board (Plans)
+      // Mid-Term Priority Pool (Plans)
       const pend = data.plans.pending || [];
       const hist = data.plans.history || [];
-      const bu = data.plans.board_usage || { count: pend.length, max_items: 6, chars: 0, max_total_chars: 180 };
+      const bu = data.plans.board_usage || { count: pend.length, max_items: 8, chars: 0, max_total_chars: 320 };
       const charPct = Math.min(100, Math.round((bu.chars / Math.max(1, bu.max_total_chars)) * 100));
       $('ov-plans-count').textContent = `${bu.count}/${bu.max_items} 条 · ${bu.chars}/${bu.max_total_chars} 字`;
       let plansHtml = `
@@ -1524,23 +1534,32 @@
           if (p.due_at) {
             dueTxt = p.due_at <= now ? '已到点' : `${Math.ceil((p.due_at - now) / 60)} 分钟后 (${fmtTime(p.due_at)})`;
           }
+          const eff = Number(p.effective_priority ?? p.base_priority ?? 0.72);
+          const heatCls = eff >= 0.7 ? 'b-green' : (eff >= 0.4 ? 'b-blue' : 'b-muted');
+          const ptags = (p.person_names || []).map((nm) => `<span class="badge b-purple">@${esc(nm)}</span>`).join(' ');
+          const boostBadge = p.boost_count > 0 ? `<span class="badge b-amber">续×${p.boost_count}</span>` : '';
+          const promBadge = p.promoted_to_ltm ? `<span class="badge b-green">已入长期</span>` : '';
           return `
             <div class="mem-card">
-              <div class="row">
-                <strong>#${p.id} ${esc(p.content)}</strong>
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <div class="row" style="gap:5px;flex-wrap:wrap">
+                  <span class="badge ${heatCls}">${esc(p.heat || '中')}·${eff.toFixed(2)}</span>
+                  <strong>#${p.id} ${esc(p.content)}</strong>
+                  ${ptags} ${boostBadge} ${promBadge}
+                </div>
                 <span class="badge ${p.due_at && p.due_at <= now ? 'b-red' : (p.due_at ? 'b-amber' : 'b-muted')}">${esc(dueTxt)}</span>
               </div>
-              <div class="muted" style="font-size:12px;margin-top:4px">关联会话: ${esc(p.chat_id || '-')} · 创建于 ${fmtRel(p.created_at, now)}</div>
+              <div class="muted" style="font-size:12px;margin-top:4px">档位: ${esc(p.priority_tier || 'mid')} · 会话: ${esc(p.chat_id || '-')} · 创建于 ${fmtRel(p.created_at, now)}</div>
             </div>
           `;
         }).join('');
       } else {
-        plansHtml += '<div class="empty" style="padding:12px">中期笔记板目前空着（模型可自主写入，满额需先删或转存长期记忆）</div>';
+        plansHtml += '<div class="empty" style="padding:12px">中期记忆池目前空着（满额自动淘汰最低优先级，久留/续火自动晋升长期记忆）</div>';
       }
       if (hist.length) {
-        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期移除 / 已转存长期记忆</div>` + hist.slice(0, 6).map((p) => `
+        plansHtml += `<div class="kpi-label" style="margin:10px 0 6px">近期淘汰 / 移除 / 已转存长期记忆</div>` + hist.slice(0, 6).map((p) => `
           <div class="tail-item">
-            <span class="badge ${p.status === 'promoted' ? 'b-green' : 'b-muted'}">${p.status === 'promoted' ? '已转长期' : esc(p.status)}</span> #${p.id} ${esc(p.content)}
+            <span class="badge ${p.status === 'promoted' ? 'b-green' : (p.status === 'evicted' ? 'b-amber' : 'b-muted')}">${p.status === 'promoted' ? '已转长期' : (p.status === 'evicted' ? '自动淘汰' : esc(p.status))}</span> #${p.id} ${esc(p.content)}
           </div>
         `).join('');
       }
@@ -1557,15 +1576,15 @@
         ? `<div class="tail-item unread" style="margin-bottom:10px;font-size:12px"><strong>阶梯预算自动修正提示：</strong><br/>${e.budget_warnings.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
         : '';
       const budgetControlHtml = `
-        <div class="kpi-label" style="margin:12px 0 6px">四池成本控制预算折算（${bc ? `按主模型 ${esc(bc.model)} · ` : ''}权重 入${data.meta.energy_cfg.prompt_weight} / 缓${data.meta.energy_cfg.cached_weight} / 出${data.meta.energy_cfg.completion_weight} · 非睡眠 ${e.awake_hours}h/天）</div>
+        <div class="kpi-label" style="margin:12px 0 6px">5h/月弹性配额与在线成本自校准核算（${bc ? `按主模型 ${esc(bc.model)} · ` : ''}权重 入${data.meta.energy_cfg.prompt_weight} / 缓${data.meta.energy_cfg.cached_weight} / 出${data.meta.energy_cfg.completion_weight} · 非睡眠 ${e.awake_hours}h/天）</div>
         ${budgetWarningsHtml}
         <div class="kv-grid" style="margin-bottom:10px">
-          <div class="kv"><div class="k">小时预期池 (hourly · ×${e.awake_hours}h &gt; 日)</div><div class="v">${fmtBudgetLine(e.hourly_budget, bc && bc.hourly_budget)}</div></div>
-          <div class="kv"><div class="k">日预期池 (daily · ×7天 &gt; 周${e.fed_today > 0 ? ` · 含投喂+${e.fed_today.toLocaleString()}` : ''})</div><div class="v">${fmtBudgetLine(e.daily_effective_budget, bc && bc.daily_effective_budget)}</div></div>
-          <div class="kv"><div class="k">周预期池 (weekly · ×30/7 &gt; 月)</div><div class="v">${fmtBudgetLine(e.weekly_budget, bc && bc.weekly_budget)}</div></div>
-          <div class="kv"><div class="k">月硬性总额度 (monthly HARD${e.fed_month > 0 ? ` · 含本月投喂+${e.fed_month.toLocaleString()}` : ''})</div><div class="v" style="color:var(--amber)">${fmtBudgetLine(e.monthly_effective_budget, bc && bc.monthly_effective_budget)}</div></div>
-          <div class="kv"><div class="k">本月已用 / 剩余硬额度</div><div class="v" style="color:var(--green)">已用 ${Math.round(e.used_month).toLocaleString()} · 剩 ${fmtBudgetLine(e.remaining_month, bc && bc.remaining_month)}</div></div>
-          <div class="kv"><div class="k">当前实时 ODE 释放速率</div><div class="v">月→周 +${Math.round(e.rate_m_to_w_per_day).toLocaleString()}/d · 周→日 +${Math.round(e.rate_w_to_d_per_day).toLocaleString()}/d · 日→时 +${Math.round(e.rate_d_to_h_per_hour).toLocaleString()}/h</div></div>
+          <div class="kv"><div class="k">5h 弹性保险丝窗口 (余 ${e.window_5h_pct}%)</div><div class="v">${fmtBudgetLine(e.window_5h_budget, bc && bc.window_5h_budget)}</div></div>
+          <div class="kv"><div class="k">本月剩余日均可用额度 (B_day* · 剩 ${e.month_remaining_days} 天)</div><div class="v">${fmtBudgetLine(e.daily_target_budget, bc && bc.daily_target_budget)}</div></div>
+          <div class="kv"><div class="k">月度硬总额度 (monthly HARD${e.fed_month > 0 ? ` · 含本月投喂+${e.fed_month.toLocaleString()}` : ''})</div><div class="v" style="color:var(--amber)">${fmtBudgetLine(e.monthly_effective_budget, bc && bc.monthly_effective_budget)}</div></div>
+          <div class="kv"><div class="k">本月已用 / 剩余硬额度 (健康度 ${Math.round((e.month_health ?? 1) * 100)}%)</div><div class="v" style="color:var(--green)">已用 ${Math.round(e.used_month).toLocaleString()} · 剩 ${fmtBudgetLine(e.remaining_month, bc && bc.remaining_month)}</div></div>
+          <div class="kv"><div class="k">在线实测单耗 (模型 ${esc((e.calibration && e.calibration.source_model) || '-')})</div><div class="v">${Math.round((e.calibration && e.calibration.tokens_per_pt) || 0).toLocaleString()} tok/点 · 单波约 ${Math.round((e.calibration && e.calibration.est_tokens_per_wave) || 0).toLocaleString()} · 巡检约 ${Math.round((e.calibration && e.calibration.tokens_per_peek) || 0).toLocaleString()}</div></div>
+          <div class="kv"><div class="k">PFM 自适应输出</div><div class="v">睡 +${e.sleep_rate_per_hour}%/h · 休 +${e.rest_rate_per_hour}%/h · 巡检倍率 ×${e.idle_tick_mult} · 可持续 ${e.sustainable_waves_per_day} 波/天</div></div>
         </div>
       `;
       const pricingRows = (pricing.active_models || []);
@@ -1605,6 +1624,7 @@
     function renderMemoryCard(m, scoreMeta = null) {
       const retPct = Math.min(100, Math.round((m.retention || 0) * 100));
       const scopeCls = m.scope_type === 'user' ? 'b-purple' : (m.scope_type === 'group' ? 'b-blue' : 'b-muted');
+      const personBadges = (m.person_names || []).map((nm) => `<span class="badge b-purple">@${esc(nm)}</span>`).join(' ');
       const scoreHtml = scoreMeta ? `
         <div class="row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);font-size:12px">
           <span class="badge b-green">综合分 ${scoreMeta.final_score.toFixed(4)}</span>
@@ -1615,17 +1635,22 @@
         </div>
       ` : '';
       return `
-        <div class="mem-card">
-          <div class="row" style="margin-bottom:6px">
-            <div class="row" style="gap:6px">
+        <div class="mem-card" data-mem-id="${m.id}">
+          <div class="row" style="margin-bottom:6px;gap:6px;flex-wrap:wrap">
+            <div class="row" style="gap:6px;flex-wrap:wrap">
               <span class="mono muted">#${m.id}</span>
               <span class="badge ${scopeCls}">${esc(m.scope_type)}:${esc(m.scope_id)}</span>
               <span class="badge b-muted">${esc(m.category)}</span>
               <span class="badge ${m.has_embedding ? 'b-green' : 'b-amber'}">${m.has_embedding ? 'VEC' : 'FTS'}</span>
+              ${personBadges}
               ${m.status !== 'active' ? `<span class="badge b-red">${esc(m.status)}</span>` : ''}
             </div>
-            <div class="mono muted" style="font-size:12px">
-              imp=${m.importance} · conf=${m.confidence} · hits=${m.access_count} · ${fmtRel(m.created_at)}
+            <div class="row" style="gap:6px">
+              <span class="mono muted" style="font-size:12px">
+                imp=${m.importance} · conf=${m.confidence} · hits=${m.access_count} · ${fmtRel(m.created_at)}
+              </span>
+              ${m.status === 'active' ? `<button class="btn" style="padding:2px 7px;font-size:11.5px" onclick="deleteMemoryEntry(${m.id}, false)">作废</button>` : ''}
+              <button class="btn" style="padding:2px 7px;font-size:11.5px;border-color:rgba(248,113,113,0.45);color:var(--red)" onclick="deleteMemoryEntry(${m.id}, true)">删除</button>
             </div>
           </div>
           <div style="font-size:14px">${esc(m.content)}</div>
@@ -1640,6 +1665,24 @@
       `;
     }
 
+    async function deleteMemoryEntry(memId, hardDelete) {
+      const label = hardDelete ? '彻底删除（从 SQLite 与 RAG 索引中永久移除）' : '标记作废 (invalidated)';
+      if (hardDelete && !confirm(`确定要${label}长期记忆 #${memId} 吗？`)) return;
+      try {
+        await postJson('/api/memories/delete', { id: memId, hard_delete: Boolean(hardDelete) });
+        showToast('mem-action-toast', true, `已${hardDelete ? '彻底删除' : '作废'}长期记忆 #${memId}`);
+        state.memories = (state.memories || []).filter((it) => it.id !== memId);
+        renderMemoryList();
+        const ragQ = ($('rag-query') && $('rag-query').value || '').trim();
+        if (ragQ) {
+          await runRagSearch();
+        }
+      } catch (e) {
+        showToast('mem-action-toast', false, `删除失败：${e.message}`);
+      }
+    }
+    window.deleteMemoryEntry = deleteMemoryEntry;
+
     async function loadMemories() {
       const status = $('mem-status').value;
       const scope = $('mem-scope').value;
@@ -1651,7 +1694,7 @@
 
     function renderMemoryList() {
       const kw = ($('mem-filter').value || '').trim().toLowerCase();
-      const list = state.memories.filter((m) => !kw || (m.content + ' ' + m.keywords + ' ' + m.scope_id).toLowerCase().includes(kw));
+      const list = state.memories.filter((m) => !kw || (m.content + ' ' + m.keywords + ' ' + m.scope_id + ' ' + (m.person_names || []).join(' ')).toLowerCase().includes(kw));
       $('mem-count-badge').textContent = `${list.length} 条`;
       $('mem-list').innerHTML = list.length ? list.map((m) => renderMemoryCard(m)).join('') : '<div class="empty">没有符合条件的长期记忆</div>';
     }
@@ -2060,19 +2103,25 @@
     }
 
     const ENERGY_FIELDS = [
-      { k: 'enabled', label: '启用 Token 四池精力引擎', type: 'bool' },
-      { k: 'hourly_effective_budget', label: '小时预期额度 (eff Token)', type: 'int', step: 10000 },
-      { k: 'daily_effective_budget', label: '日预期额度 (eff Token)', type: 'int', step: 50000 },
-      { k: 'weekly_effective_budget', label: '周预期额度 (eff Token)', type: 'int', step: 100000 },
-      { k: 'monthly_effective_budget', label: '月硬性总额度 (HARD eff Token)', type: 'int', step: 500000 },
+      { k: 'enabled', label: '启用拟人社交电量与 5h/月配额引擎', type: 'bool' },
+      { k: 'monthly_effective_budget', label: '月度硬总额度 (HARD eff Token)', type: 'int', step: 500000 },
+      { k: 'window_5h_budget', label: '5h 保险丝基准额度 (0=自动推导)', type: 'int', step: 50000 },
+      { k: 'window_5h_ratio', label: '5h 窗口自动推导占比 (×剩余日均)', type: 'float', step: 0.05 },
+      { k: 'window_5h_enter_pct', label: '5h 保险丝进冷却阈值 (%)', type: 'float', step: 5 },
+      { k: 'window_5h_exit_pct', label: '5h 保险丝解锁阈值 (%)', type: 'float', step: 5 },
+      { k: 'comfort_waves_per_day', label: '生理舒适上限 (满血波次/天)', type: 'float', step: 0.5 },
+      { k: 'idle_budget_share', label: '休息期空转巡检预算上限占比', type: 'float', step: 0.02 },
+      { k: 'drain_per_message', label: '每发送 1 句消耗社交电量', type: 'float', step: 0.5 },
+      { k: 'drain_per_active_min', label: '活跃水群每分钟消耗社交电量', type: 'float', step: 0.5 },
+      { k: 'drain_per_10k_tokens', label: '每 10k 等效 Token 轻度认知耗电', type: 'float', step: 0.2 },
       { k: 'prompt_weight', label: '未命中输入权重', type: 'float', step: 0.1 },
       { k: 'cached_weight', label: 'KV 缓存命中权重', type: 'float', step: 0.05 },
       { k: 'completion_weight', label: '输出(含CoT)权重', type: 'float', step: 0.5 },
       { k: 'abundant_threshold', label: '充沛档阈值 (0-1)', type: 'float', step: 0.05 },
       { k: 'normal_threshold', label: '平稳档阈值 (0-1)', type: 'float', step: 0.05 },
       { k: 'tired_threshold', label: '疲惫/告急分界阈值 (0-1)', type: 'float', step: 0.05 },
-      { k: 'recharge_enter_pct', label: '滞回充电进锁线 (小时池%, 默认5)', type: 'float', step: 1 },
-      { k: 'recharge_exit_pct', label: '滞回充电出关线 (小时池%, 默认70)', type: 'float', step: 5 },
+      { k: 'recharge_enter_pct', label: '小憩充能进锁线 (社交电量%, 默认15)', type: 'float', step: 5 },
+      { k: 'recharge_exit_pct', label: '小憩充能出关线 (社交电量%, 默认70)', type: 'float', step: 5 },
       { k: 'chatter_soft_msgs_15m', label: '15m 防刷屏软阈值(句)', type: 'int', step: 1 },
       { k: 'chatter_hard_msgs_15m', label: '15m 防刷屏硬阈值(句)', type: 'int', step: 1 },
       { k: 'mood_baseline', label: '心情回归基线 (0-100)', type: 'float', step: 5 },
@@ -2081,10 +2130,6 @@
       { k: 'mood_deadband_high', label: '心情死区上限 (高于此启动负反馈)', type: 'float', step: 5 },
       { k: 'mood_ema_hours', label: '心情长期均值窗口 (小时)', type: 'float', step: 6 },
       { k: 'mood_adapt_rate', label: '心情死区自适应学习率', type: 'float', step: 0.02 },
-      { k: 'energy_deadband_low', label: '精力死区下限 (0-1，耗尽过快线)', type: 'float', step: 0.05 },
-      { k: 'energy_deadband_high', label: '精力死区上限 (0-1，长期闲置线)', type: 'float', step: 0.05 },
-      { k: 'energy_ema_hours', label: '精力长期均值窗口 (小时)', type: 'float', step: 4 },
-      { k: 'energy_adapt_rate', label: '精力节奏自适应学习率', type: 'float', step: 0.02 },
       { k: 'proactive_enabled', label: '启用主动挑起话题（休息期 0-Token 泊松触发）', type: 'bool' },
       { k: 'proactive_target_per_day', label: '主动挑话题软目标 (次/天)', type: 'float', step: 0.5 },
       { k: 'proactive_min_cooldown_hours', label: '两次主动挑话题最小间隔 (小时)', type: 'float', step: 0.5 },
@@ -2114,7 +2159,7 @@
       { k: 'sleep_end_hour', label: '睡眠结束小时 (0-23)', type: 'int', step: 1 },
       { k: 'ignore_at_during_sleep', label: '深夜睡眠忽略普通群友 @', type: 'bool' },
       { k: 'active_cycle_enabled', label: '启用 RESTING⇄ACTIVE 周期上线水群', type: 'bool' },
-      { k: 'active_cycle_min_energy_pct', label: '水群周期最低小时精力(%)', type: 'float', step: 5 },
+      { k: 'active_cycle_min_energy_pct', label: '水群周期最低社交电量(%)', type: 'float', step: 5 },
       { k: 'active_cycle_min_interval_min', label: '自动水群最小间隔(分钟)', type: 'float', step: 15 },
       { k: 'active_cycle_max_interval_min', label: '自动水群最大间隔(分钟)', type: 'float', step: 15 },
       { k: 'active_cycle_hot_unread', label: '单群热聊触发水群未读条数', type: 'int', step: 1 },
@@ -2192,141 +2237,85 @@
     function updateCostLivePreview() {
       if (!state.configState) return;
       const bv = state.configState.budget_validation || {};
+      const cal = state.configState.calibration || {};
       const awakeH = bv.awake_hours || 17;
       const unitRef = bv.unit_ref;
-      const bh = parseInt($('ce-hourly_effective_budget')?.value || '0', 10) || 0;
-      const bd = parseInt($('ce-daily_effective_budget')?.value || '0', 10) || 0;
-      const bw = parseInt($('ce-weekly_effective_budget')?.value || '0', 10) || 0;
-      const bm = parseInt($('ce-monthly_effective_budget')?.value || '0', 10) || 0;
+      const bm = Math.max(10000, parseInt($('ce-monthly_effective_budget')?.value || '12000000', 10) || 12000000);
+      const raw5h = Math.max(0, parseInt($('ce-window_5h_budget')?.value || '0', 10) || 0);
+      const ratio5h = Math.max(0.15, Math.min(2.0, parseFloat($('ce-window_5h_ratio')?.value || '0.55') || 0.55));
+      const comfortWaves = Math.max(1.0, Math.min(12.0, parseFloat($('ce-comfort_waves_per_day')?.value || '4.5') || 4.5));
+      const idleShare = Math.max(0.05, Math.min(0.5, parseFloat($('ce-idle_budget_share')?.value || '0.22') || 0.22));
+
+      const plannedDaily = Math.round(bm / 30);
+      const eff5h = raw5h > 0 ? Math.min(bm, raw5h) : Math.min(bm, Math.max(10000, Math.round(plannedDaily * ratio5h)));
+      const tpp = Math.max(50, Number(cal.tokens_per_pt || 1000));
+      const estWaveTok = tpp * 70;
+      const estWavesByBudget = (plannedDaily * (1 - idleShare)) / estWaveTok;
+      const effWaves = Math.min(comfortWaves, estWavesByBudget);
 
       const warns = [];
-      if (bw * 30 <= bm * 7) warns.push(`周额度×(30/7)=${Math.round(bw * 30 / 7).toLocaleString()} ≤ 月硬性额度(${bm.toLocaleString()})`);
-      if (bd * 7 <= bw) warns.push(`日额度×7=${(bd * 7).toLocaleString()} ≤ 周额度(${bw.toLocaleString()})`);
-      if (bh * awakeH <= bd) warns.push(`小时额度×非睡眠${awakeH}h=${Math.round(bh * awakeH).toLocaleString()} ≤ 日额度(${bd.toLocaleString()})`);
-      if (bh > bd || bd > bw || bw > bm) warns.push('需满足：小时 ≤ 日 ≤ 周 ≤ 月');
+      if (raw5h > bm) warns.push(`5h 窗口额度(${raw5h.toLocaleString()}) 超过月硬总额度(${bm.toLocaleString()})`);
 
       const badge = $('cfg-cost-check-badge');
       badge.className = warns.length ? 'badge b-amber' : 'badge b-green';
-      badge.textContent = warns.length ? `${warns.length} 项阶梯不等式需注意` : `阶梯不等式校验通过 (非睡眠 ${awakeH}h)`;
+      badge.textContent = warns.length ? `${warns.length} 项配置需注意` : `预计支撑 ${effWaves.toFixed(1)} 波/天 (非睡眠 ${awakeH}h)`;
 
       $('cfg-cost-warnings-box').innerHTML = warns.length
-        ? `<div class="tail-item unread" style="font-size:12px"><strong>实时校验提示（保存后引擎将自动上调不满足项的下级预期容量，月度硬额度保持不变）：</strong><br/>${warns.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
+        ? `<div class="tail-item unread" style="font-size:12px">${warns.map((w) => `• ${esc(w)}`).join('<br/>')}</div>`
         : '';
 
+      const ratioEl = $('cfg-ratio-display');
+      if (ratioEl) {
+        ratioEl.textContent = `计划日均 ${plannedDaily.toLocaleString()} eff · 当前单耗 ${Math.round(tpp).toLocaleString()} tok/点 (${esc(cal.source_model || '-')}, ${cal.sample_waves ?? 0}波)`;
+      }
+
       const fmtCostCell = (toks) => {
-        const base = `${toks.toLocaleString()} eff`;
+        const base = `${Math.round(toks).toLocaleString()} eff`;
         if (!unitRef) return base;
         const est = (toks / 1e6) * unitRef.est_per_1m_eff;
         const cap = (toks / 1e6) * unitRef.max_per_1m_eff;
         return `${base} · 约 ${fmtMoney(est, unitRef.symbol)} (上限 ${fmtMoney(cap, unitRef.symbol)})`;
       };
       $('cfg-cost-live-preview').innerHTML = `
-        <div class="kv"><div class="k">小时预期池 (×${awakeH}h = ${Math.round(bh * awakeH).toLocaleString()})</div><div class="v">${esc(fmtCostCell(bh))}</div></div>
-        <div class="kv"><div class="k">日预期池 (×7天 = ${(bd * 7).toLocaleString()})</div><div class="v">${esc(fmtCostCell(bd))}</div></div>
-        <div class="kv"><div class="k">周预期池 (×30/7 = ${Math.round(bw * 30 / 7).toLocaleString()})</div><div class="v">${esc(fmtCostCell(bw))}</div></div>
-        <div class="kv"><div class="k">月硬性总额度（HARD 月度上限）</div><div class="v" style="color:var(--amber)">${esc(fmtCostCell(bm))}</div></div>
+        <div class="kv"><div class="k">月度硬总额度（HARD 月上限）</div><div class="v" style="color:var(--amber)">${esc(fmtCostCell(bm))}</div></div>
+        <div class="kv"><div class="k">计划日均额度 (月÷30)</div><div class="v">${esc(fmtCostCell(plannedDaily))}</div></div>
+        <div class="kv"><div class="k">5h 弹性保险丝窗口 (${raw5h > 0 ? '手动基准' : `自动 ×${ratio5h}`})</div><div class="v">${esc(fmtCostCell(eff5h))}</div></div>
+        <div class="kv"><div class="k">按当前实测单耗预估节奏</div><div class="v">${effWaves.toFixed(1)} 满血波/天 (${estWavesByBudget >= comfortWaves ? '预算宽裕·生理主导' : '预算约束·自动降频'})</div></div>
       `;
-    }
-
-    const BUDGET_KEYS = ['hourly_effective_budget', 'daily_effective_budget', 'weekly_effective_budget', 'monthly_effective_budget'];
-    const BUDGET_STEPS = {
-      hourly_effective_budget: 1000,
-      daily_effective_budget: 5000,
-      weekly_effective_budget: 50000,
-      monthly_effective_budget: 100000,
-    };
-    let budgetRatioAnchor = null;
-
-    function snapshotBudgetAnchor() {
-      const snap = {};
-      BUDGET_KEYS.forEach((k) => {
-        snap[k] = Math.max(1000, parseInt($(`ce-${k}`)?.value || '0', 10) || 0);
-      });
-      budgetRatioAnchor = snap;
-      updateRatioDisplay();
-    }
-
-    function updateRatioDisplay() {
-      const el = $('cfg-ratio-display');
-      if (!el) return;
-      const bh = Math.max(1, parseInt($('ce-hourly_effective_budget')?.value || '0', 10) || 1);
-      const bd = parseInt($('ce-daily_effective_budget')?.value || '0', 10) || 0;
-      const bw = parseInt($('ce-weekly_effective_budget')?.value || '0', 10) || 0;
-      const bm = parseInt($('ce-monthly_effective_budget')?.value || '0', 10) || 0;
-      el.textContent = `当前比例 1 : ${(bd / bh).toFixed(1)} : ${(bw / bh).toFixed(1)} : ${(bm / bh).toFixed(1)}`;
     }
 
     function roundToStep(val, step, minVal) {
       return Math.max(minVal, Math.round(val / step) * step);
     }
 
-    function scaleBudgetsFrom(changedKey) {
-      if ($('cfg-lock-budget-ratio')?.checked && budgetRatioAnchor && budgetRatioAnchor[changedKey] > 0) {
-        const curVal = parseInt($(`ce-${changedKey}`)?.value || '0', 10) || 0;
-        if (curVal > 0) {
-          const factor = curVal / budgetRatioAnchor[changedKey];
-          BUDGET_KEYS.forEach((k) => {
-            if (k === changedKey) return;
-            const targetEl = $(`ce-${k}`);
-            if (!targetEl) return;
-            const scaled = roundToStep(budgetRatioAnchor[k] * factor, BUDGET_STEPS[k], k === 'hourly_effective_budget' ? 1000 : 2000);
-            targetEl.value = String(scaled);
-          });
-        }
-      } else {
-        snapshotBudgetAnchor();
-      }
-      updateRatioDisplay();
-      updateCostLivePreview();
-    }
-
     function applyRecommendedRatioFromMonth() {
-      const bm = Math.max(100000, parseInt($('ce-monthly_effective_budget')?.value || '12000000', 10) || 12000000);
-      // 推荐黄金比例 H : D : W : M = 1 : 7.5 : 45 : 150（即 H=M/150, D=0.05M, W=0.30M, M=1.00M）
-      const bw = roundToStep(bm * 0.30, 50000, 10000);
-      const bd = roundToStep(bm * 0.05, 5000, 5000);
-      const bh = roundToStep(bm / 150.0, 1000, 2000);
-      if ($('ce-hourly_effective_budget')) $('ce-hourly_effective_budget').value = String(bh);
-      if ($('ce-daily_effective_budget')) $('ce-daily_effective_budget').value = String(bd);
-      if ($('ce-weekly_effective_budget')) $('ce-weekly_effective_budget').value = String(bw);
-      if ($('ce-monthly_effective_budget')) $('ce-monthly_effective_budget').value = String(bm);
-      snapshotBudgetAnchor();
+      if ($('ce-window_5h_budget')) $('ce-window_5h_budget').value = '0';
       updateCostLivePreview();
     }
 
     function scaleAllBudgets(mult) {
-      if (!budgetRatioAnchor) snapshotBudgetAnchor();
-      BUDGET_KEYS.forEach((k) => {
-        const el = $(`ce-${k}`);
-        if (!el) return;
-        const cur = parseInt(el.value || '0', 10) || 0;
-        if (cur > 0) {
-          el.value = String(roundToStep(cur * mult, BUDGET_STEPS[k], k === 'hourly_effective_budget' ? 1000 : 2000));
-        }
-      });
-      snapshotBudgetAnchor();
+      const el = $('ce-monthly_effective_budget');
+      if (!el) return;
+      const cur = parseInt(el.value || '0', 10) || 0;
+      if (cur > 0) {
+        el.value = String(roundToStep(cur * mult, 100000, 100000));
+      }
       updateCostLivePreview();
     }
 
     function renderConfigCost(data) {
       const energyObj = (data.config && data.config.energy) || {};
       renderFormFields('cfg-energy-form', 'ce', ENERGY_FIELDS, energyObj);
-      BUDGET_KEYS.forEach((k) => {
+      ['monthly_effective_budget', 'window_5h_budget', 'window_5h_ratio', 'comfort_waves_per_day', 'idle_budget_share'].forEach((k) => {
         const el = $(`ce-${k}`);
         if (el) {
-          el.oninput = () => scaleBudgetsFrom(k);
-          el.onchange = () => {
-            if (!$('cfg-lock-budget-ratio')?.checked) snapshotBudgetAnchor();
-            updateCostLivePreview();
-          };
+          el.oninput = updateCostLivePreview;
+          el.onchange = updateCostLivePreview;
         }
       });
-      const lockEl = $('cfg-lock-budget-ratio');
-      if (lockEl) lockEl.onchange = () => snapshotBudgetAnchor();
       if ($('btn-cfg-apply-rec-ratio')) $('btn-cfg-apply-rec-ratio').onclick = applyRecommendedRatioFromMonth;
       if ($('btn-cfg-scale-down')) $('btn-cfg-scale-down').onclick = () => scaleAllBudgets(0.8);
       if ($('btn-cfg-scale-up')) $('btn-cfg-scale-up').onclick = () => scaleAllBudgets(1.25);
-      snapshotBudgetAnchor();
       updateCostLivePreview();
     }
 
@@ -2477,7 +2466,7 @@
       const r = ov.psyche.rhythm;
       if ($('dbg-mood-cur')) $('dbg-mood-cur').textContent = `${m.score}/100 (${m.label}) · EMA ${m.long_ema ?? 50}`;
       if ($('dbg-rhythm-cur')) $('dbg-rhythm-cur').textContent = r.state.toUpperCase();
-      if ($('dbg-energy-cur')) $('dbg-energy-cur').textContent = `综合 ${e.energy_pct}% · 时${e.hour_energy_pct}% 日${e.day_energy_pct}% 周${e.week_energy_pct}% 月${e.month_energy_pct}%`;
+      if ($('dbg-energy-cur')) $('dbg-energy-cur').textContent = `电量 ${e.battery_pct ?? e.energy_pct}% · 5h窗口 ${e.window_5h_pct ?? e.day_energy_pct}% · 月健康度 ${Math.round((e.month_health ?? 1) * 100)}%`;
     }
 
     function renderDebugMemoryPicklist(items) {
@@ -3120,21 +3109,16 @@
         const res = await postJson('/api/console/action', {
           action: 'energy_adjust',
           mode: $('dbg-en-mode').value,
-          hour_val: $('dbg-en-hour').value,
-          day_val: $('dbg-en-day').value,
-          week_val: $('dbg-en-week').value,
-          month_val: $('dbg-en-month').value,
+          battery_pct: $('dbg-en-battery')?.value ?? '',
+          window_5h_val: $('dbg-en-5h')?.value ?? '',
+          month_val: $('dbg-en-month')?.value ?? '',
           clear_chatter: $('dbg-en-clear-chatter').checked,
-          energy_ema: $('dbg-en-ema').value,
-          tick_pace_mult: $('dbg-en-tick').value,
-          at_willingness_mult: $('dbg-en-at').value,
-          proactive_pace_mult: $('dbg-en-pro').value,
           notify_ai: $('dbg-en-notify').checked || Boolean($('dbg-en-msg').value.trim()),
           console_message: $('dbg-en-msg').value.trim(),
           wake_now: $('dbg-en-wake').checked,
           ...extraPayload,
         });
-        showToast('toast-dbg-en', true, `精力已调整：综合 ${res.energy.energy_pct}% (时${res.energy.hour_energy_pct}% / 日${res.energy.day_energy_pct}%)`);
+        showToast('toast-dbg-en', true, `精力已调整：社交电量 ${res.energy.battery_pct}% / 5h窗口 ${res.energy.window_5h_pct}% / 月健康度 ${Math.round((res.energy.month_health ?? 1) * 100)}%`);
         $('dbg-en-msg').value = '';
         await refreshActiveTab(false);
         await loadDebugConsole();
@@ -3144,9 +3128,10 @@
     }
     $('btn-dbg-en-apply').onclick = () => submitDebugEnergy({});
     $('btn-dbg-en-refill').onclick = () => submitDebugEnergy({ refill_all: true });
-    $('btn-dbg-en-low').onclick = () => submitDebugEnergy({ mode: 'percent', hour_val: 10, day_val: 10, week_val: '', month_val: '' });
-    if ($('btn-dbg-en-unlock')) $('btn-dbg-en-unlock').onclick = () => submitDebugEnergy({ recharging: false });
+    $('btn-dbg-en-low').onclick = () => submitDebugEnergy({ mode: 'percent', battery_pct: 10, window_5h_val: '', month_val: '' });
+    if ($('btn-dbg-en-unlock')) $('btn-dbg-en-unlock').onclick = () => submitDebugEnergy({ recharging: false, window_cooldown: false });
     if ($('btn-dbg-en-lock')) $('btn-dbg-en-lock').onclick = () => submitDebugEnergy({ recharging: true });
+    if ($('btn-dbg-en-reset-cal')) $('btn-dbg-en-reset-cal').onclick = () => submitDebugEnergy({ reset_calibration: true });
     if ($('btn-an-24h')) $('btn-an-24h').onclick = () => loadAnalytics(24);
     if ($('btn-an-7d')) $('btn-an-7d').onclick = () => loadAnalytics(168);
 
@@ -3222,6 +3207,20 @@
         showToast('toast-dbg-cmsg', false, e.message);
       }
     };
+    if ($('btn-mem-purge-person')) {
+      $('btn-mem-purge-person').onclick = async () => {
+        if (!confirm('确定要清空所有与人物相关的长期记忆、人物标签及人物档案吗？（纯群梗与自身记忆会保留，此操作不可撤销）')) return;
+        try {
+          const res = await postJson('/api/memories/purge_person', { include_profiles: true });
+          showToast('mem-action-toast', true, `清理完成：已删人物记忆 ${res.memories_deleted} 条、人物档案 ${res.profiles_deleted} 份、标签 ${res.tags_deleted} 个`);
+          await loadMemories();
+          if ($('rag-query') && $('rag-query').value.trim()) await runRagSearch();
+        } catch (e) {
+          showToast('mem-action-toast', false, `清理失败：${e.message}`);
+        }
+      };
+    }
+
     $('btn-dbg-events-reload').onclick = loadDebugConsole;
 
     refreshActiveTab(false);

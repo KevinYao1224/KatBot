@@ -114,8 +114,12 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
         recharging_val: bool | None = (
             None if raw_rech in (None, "") else bool(raw_rech)
         )
+        raw_wcd = payload.get("window_cooldown")
+        wcd_val: bool | None = None if raw_wcd in (None, "") else bool(raw_wcd)
         res = console.adjust_energy(
-            mode=str(payload.get("mode") or "set"),
+            mode=str(payload.get("mode") or "percent"),
+            battery_pct=_opt_float("battery_pct"),
+            window_5h_val=_opt_float("window_5h_val"),
             hour_val=_opt_float("hour_val"),
             day_val=_opt_float("day_val"),
             week_val=_opt_float("week_val"),
@@ -123,6 +127,8 @@ async def handle_console_action(app: KatBotApp, payload: dict[str, Any]) -> dict
             refill_all=bool(payload.get("refill_all", False)),
             clear_chatter=bool(payload.get("clear_chatter", False)),
             recharging=recharging_val,
+            window_cooldown=wcd_val,
+            reset_calibration=bool(payload.get("reset_calibration", False)),
             energy_ema=_opt_float("energy_ema"),
             tick_pace_mult=_opt_float("tick_pace_mult"),
             at_willingness_mult=_opt_float("at_willingness_mult"),

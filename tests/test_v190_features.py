@@ -356,7 +356,7 @@ class V190FeaturesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_5_v190_schema_prompt_webui_outbox_and_config_pack(self) -> None:
         """验证 v1.9.0 版本号、Schema/Prompt 预算、WebUI /api/overview outbox 字段与配置包往返。"""
-        self.assertEqual(__version__, "1.9.0")
+        self.assertEqual(__version__, "1.11.0")
         cfg = _make_v190_config(self._tmp_dir / "t5", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         webui = WebUIServer(app)

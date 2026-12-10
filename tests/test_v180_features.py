@@ -226,20 +226,18 @@ class V180FeaturesTests(unittest.IsolatedAsyncioTestCase):
         app = KatBotApp(cfg, transport=transport, llm=MockLLMClient(), capabilities=[])
         try:
             t0 = time.time()
-            # 1. 打掉 96% 小时电量（剩 4% <= 5%）-> 触发滞回充电锁
-            app.state.psyche.record_llm_usage(
-                role="main", model="mock", prompt_tokens=96_000, completion_tokens=0, now=t0
-            )
+            # 1. 社交电量降至 4%（<= 5%）-> 触发滞回小憩充能锁
+            app.state.psyche.energy_engine.adjust_state(battery_pct=4.0, mode="percent", now=t0)
             e_low = app.state.psyche.energy_engine.evaluate(t0)
             self.assertTrue(e_low.recharging)
             self.assertEqual(e_low.at_energy_multiplier, 0.0)
             self.assertFalse(e_low.allow_active)
 
-            # 2. 投喂 +40,000 -> 小时池升至 44%（仍 < 70% 出关线）-> 保持充电锁！彻底杜绝半死不活冒头
+            # 2. 投喂 +40,000 -> 社交电量回升至 ~44%（仍 < 70% 出关线）-> 保持充电锁！彻底杜绝半死不活冒头
             app.state.console.feed_tokens(40_000, note="补一半", source="cli", now=t0 + 10)
             e_mid = app.state.psyche.energy_engine.evaluate(t0 + 10)
-            self.assertGreater(e_mid.hour_energy_pct, 40.0)
-            self.assertLess(e_mid.hour_energy_pct, 70.0)
+            self.assertGreater(e_mid.battery_pct, 40.0)
+            self.assertLess(e_mid.battery_pct, 70.0)
             self.assertTrue(e_mid.recharging)
             self.assertEqual(e_mid.at_energy_multiplier, 0.0)
 
@@ -259,23 +257,24 @@ class V180FeaturesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(wakes), 1)
             self.assertEqual(wakes[0].reason, WakeReason.ADMIN_MESSAGE)
 
-            # 3. 继续投喂 +30,000 -> 小时池升至 74% (>= 70%) -> 自动解锁满血出关！
+            # 3. 继续投喂 +30,000 -> 社交电量升至 >= 70% -> 自动解锁满血出关！
             app.state.console.feed_tokens(30_000, note="充满出关", source="cli", now=t0 + 20)
             e_hi = app.state.psyche.energy_engine.evaluate(t0 + 20)
-            self.assertGreaterEqual(e_hi.hour_energy_pct, 70.0)
+            self.assertGreaterEqual(e_hi.battery_pct, 70.0)
             self.assertFalse(e_hi.recharging)
             self.assertTrue(e_hi.allow_active)
 
-            # 4. 日末/月末防锁死校验：若日池本身仅剩 50,000 (小时上限的 50%)，出关线自动降至 45%（50%*90%），绝不卡死
+            # 4. 5h 弹性保险丝滞回防锁死：若本月余量本身仅剩 5h 窗口的一半，出关线自动对齐防卡死
+            cfg.energy.window_5h_budget = 100_000
             app.state.console.adjust_energy(
-                mode="set", hour_val=4_000, day_val=50_000, week_val=50_000, month_val=50_000, recharging=True, now=t0 + 30
+                mode="set", window_5h_val=5_000, month_val=50_000, window_cooldown=True, now=t0 + 30
             )
             e_eod_locked = app.state.psyche.energy_engine.evaluate(t0 + 30)
+            self.assertTrue(e_eod_locked.window_5h_cooldown)
             self.assertTrue(e_eod_locked.recharging)
-            self.assertAlmostEqual(e_eod_locked.recharge_effective_exit_pct, 45.0, places=1)
 
             app.state.console.adjust_energy(
-                mode="set", hour_val=46_000, day_val=50_000, week_val=50_000, month_val=50_000, now=t0 + 40
+                mode="set", window_5h_val=46_000, month_val=50_000, now=t0 + 40
             )
             e_eod_unlocked = app.state.psyche.energy_engine.evaluate(t0 + 40)
             self.assertFalse(e_eod_unlocked.recharging)

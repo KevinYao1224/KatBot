@@ -37,7 +37,7 @@ from ..store.models import (
 from .console import DeveloperConsoleManager
 from .long_term import LongTermMemoryState
 from .people import AtGateEvaluation, PeopleStateManager
-from .plans import PlanStateManager
+from .plans import NoteMutationResult, PlanStateManager
 from .proactive import ProactiveCandidate, ProactiveEvaluation, ProactiveTopicManager
 from .psyche import PsycheSnapshot, PsycheStateManager, RhythmState, local_day_key
 from .roi import ROIEvaluation, ROIStateManager
@@ -99,7 +99,7 @@ class BotState:
         self.short_term = ShortTermStateManager(
             db, cfg.horizon, bot_cfg=cfg.bot, people=self.people
         )
-        self.plans = PlanStateManager(db, cfg.memory)
+        self.plans = PlanStateManager(db, cfg.memory, people=self.people)
         self.long_term = LongTermMemoryState(
             db,
             llm,
@@ -111,7 +111,12 @@ class BotState:
             short_term=self.short_term,
         )
         self.psyche = PsycheStateManager(
-            db, cfg.rhythm, cfg.energy, cfg.session, homeostasis_cfg=cfg.homeostasis
+            db,
+            cfg.rhythm,
+            cfg.energy,
+            cfg.session,
+            homeostasis_cfg=cfg.homeostasis,
+            full_cfg=cfg,
         )
         self.roi = ROIStateManager(db, cfg.energy)
         self.proactive = ProactiveTopicManager(db, cfg.energy, cfg.rhythm)
@@ -191,6 +196,9 @@ class BotState:
         *,
         card: str = "",
         raw_nickname: str = "",
+        chat_id: str = "",
+        chat_name: str = "",
+        chat_type: str = "",
         is_admin: bool = False,
     ) -> UserProfile | None:
         return self.people.observe_sender(
@@ -198,6 +206,9 @@ class BotState:
             nickname,
             card=card,
             raw_nickname=raw_nickname,
+            chat_id=chat_id,
+            chat_name=chat_name,
+            chat_type=chat_type,
             is_admin=is_admin,
         )
 
@@ -367,14 +378,49 @@ class BotState:
     def allow_skim_llm(self, now: float | None = None) -> bool:
         return self.psyche.energy_engine.evaluate(now).allow_skim_llm
 
+    async def apply_midterm_notes_async(
+        self,
+        notes_payload: Any,
+        *,
+        chat_id: str | None = None,
+        now: float | None = None,
+    ) -> NoteMutationResult:
+        """执行 close_session / send_message 中携带的 notes 批量操作，并立即晋升被淘汰但已达标的旧条目。"""
+        ts = now if now is not None else time.time()
+        res = self.plans.apply_batch_ops(notes_payload, chat_id=chat_id, now=ts)
+        for ev_item in res.promotable_evicted:
+            try:
+                mem = await self.long_term.promote_midterm_item(ev_item, now=ts)
+                if mem is not None:
+                    self.plans.mark_promoted_to_ltm(ev_item.id)
+            except Exception:
+                logger.exception("被淘汰中期记忆 #%d 自动晋升长期记忆失败（已忽略）", ev_item.id)
+        return res
+
+    async def promote_due_midterm_items(self, now: float | None = None) -> int:
+        """扫描并晋升所有满足「久留保热」或「高频续火」双条件的中期记忆池条目（0 额外 LLM 推理）。"""
+        ts = now if now is not None else time.time()
+        promotable = self.plans.collect_promotable_items(ts)
+        promoted_cnt = 0
+        for item in promotable:
+            try:
+                mem = await self.long_term.promote_midterm_item(item, now=ts)
+                if mem is not None:
+                    self.plans.mark_promoted_to_ltm(item.id)
+                    promoted_cnt += 1
+            except Exception:
+                logger.exception("中期记忆池 #%d 周期自动晋升长期记忆失败（已忽略）", item.id)
+        return promoted_cnt
+
     async def handle_session_closed(self, event: SessionClosedEvent) -> None:
-        """订阅 SessionClosedEvent：按当前 Token 精力等级执行后台巩固，产出有趣记忆时追加心情与 ROI 正反馈。"""
+        """订阅 SessionClosedEvent：按当前 Token 精力等级执行后台巩固 + 顺手检查中期记忆池自动晋升。"""
         e_snap = self.psyche.energy_engine.evaluate(event.ended_at)
         res = await self.long_term.handle_session_closed(
             event,
             consolidation_mode=e_snap.consolidation_mode,
             batch_min_msgs=self._cfg.energy.consolidation_batch_min_msgs,
         )
+        await self.promote_due_midterm_items(now=event.ended_at)
         interesting = int(res.get("interesting_memories") or 0)
         if interesting > 0:
             bonus = min(6.0, interesting * 3.0)
@@ -440,13 +486,16 @@ class BotState:
         is_active = self.psyche.rhythm.state == RhythmState.ACTIVE
         e_snap = self.psyche.energy_engine.evaluate(ts, is_active=is_active)
 
-        # 电量告急 (<15%) 或小时池处于滞回休整充电锁：冻结所有普通心跳与普通 @ 心跳（仅管理员豁免）
-        if e_snap.tier == "critical" or e_snap.recharging:
-            tag = (
-                f"recharging({e_snap.hour_energy_pct:.0f}%->{e_snap.recharge_effective_exit_pct:.0f}%)"
-                if e_snap.recharging
-                else f"energy_critical({e_snap.energy_pct:.0f}%)"
-            )
+        # 电量告急 / 休整充电锁 / 5h 保险丝冷却：冻结所有普通心跳与普通 @ 心跳（仅管理员豁免）
+        if e_snap.tier == "critical" or e_snap.recharging or e_snap.month_exhausted:
+            if e_snap.month_exhausted:
+                tag = "month_exhausted"
+            elif e_snap.window_5h_cooldown:
+                tag = f"window_5h_fuse({e_snap.window_5h_pct:.0f}%->{e_snap.window_5h_exit_pct:.0f}%)"
+            elif e_snap.recharging:
+                tag = f"recharging({e_snap.battery_pct:.0f}%->{e_snap.recharge_effective_exit_pct:.0f}%)"
+            else:
+                tag = f"energy_critical({e_snap.energy_pct:.0f}%)"
             return False, tag, top_u
 
         has_special_dm = any(
@@ -537,10 +586,10 @@ class BotState:
         if rhythm.state != RhythmState.RESTING or rhythm.is_sleep_hour(ts):
             return False, "not_resting_awake", None
         e_snap = self.psyche.energy_engine.evaluate(ts)
-        if e_snap.recharging or e_snap.tier == "critical" or not e_snap.allow_active:
+        if e_snap.recharging or e_snap.tier == "critical" or e_snap.month_exhausted or not e_snap.allow_active:
             return False, "recharging_or_low_energy", None
-        if e_snap.hour_energy_pct < float(rcfg.active_cycle_min_energy_pct):
-            return False, f"hour_energy_below_cycle_min({e_snap.hour_energy_pct:.0f}%)", None
+        if e_snap.battery_pct < float(rcfg.active_cycle_min_energy_pct):
+            return False, f"battery_below_cycle_min({e_snap.battery_pct:.0f}%)", None
 
         ranked = self.rank_unreads_for_wake(unreads, ts)
         top_u = ranked[0][0]
@@ -615,7 +664,7 @@ class BotState:
         )
         handoff = self.short_term.load_handoff()
         last_wake = self.short_term.load_last_wake()
-        pending_plans = self.plans.list_pending(limit=6)
+        pending_plans = self.plans.list_pending_sorted(limit=self.plans.max_items, now=ts)
         if signal.reason == WakeReason.PROACTIVE_TOPIC:
             spark_cnt = max(2, int(self._cfg.memory.serendipity_count))
             sparks = self.long_term.sample_serendipity(count=spark_cnt)
@@ -755,8 +804,9 @@ class BotState:
         rolling_memo: str = "",
         outbox_scheduled_count: int = 0,
         reported_messages_sent: int | None = None,
+        was_active: bool = False,
     ) -> tuple[HandoffState, LastWakeRecord]:
-        """Session 结束时同步原子落盘：防刷屏计数 + 心情条 + ROI 预期性价比 + 短期交接 + 上次唤醒行为。"""
+        """Session 结束时同步原子落盘：防刷屏 + 心情条 + 社交电量与单耗自校准 + ROI + 短期交接 + 上次唤醒。"""
         # 1. 登记近 15 分钟发言时间戳（极简防刷屏刹车）
         self.psyche.energy_engine.record_sent_messages(
             [m.created_at for m in sent_messages], now=ended_at
@@ -765,6 +815,21 @@ class BotState:
         # 2. 更新心情条（由 close_session.session_vibe 驱动，0 额外 LLM 调用）
         vibe = str(close_payload.get("session_vibe") or "neutral").strip().lower()
         mood_delta, _mood_snap = self.psyche.apply_session_vibe(vibe, now=ended_at)
+
+        # 2b. v1.10.0 结算本轮社交耗电并在线更新单耗自校准器（区分空转巡检与真实社交波次）
+        actual_sent_cnt = (
+            int(reported_messages_sent)
+            if reported_messages_sent is not None
+            else (len(sent_messages) + int(outbox_scheduled_count or 0))
+        )
+        self.psyche.record_session_activity(
+            sent_count=actual_sent_cnt,
+            active_duration_sec=max(0.0, float(ended_at) - float(started_at)),
+            session_effective_tokens=float(session_effective_tokens or 0.0),
+            was_active=bool(was_active),
+            mood_score=_mood_snap.score,
+            now=ended_at,
+        )
 
         # 3. 更新预期性价比 ROI 统计（用户维度 & 访问过的群维度）
         eff_cost = (

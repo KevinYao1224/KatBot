@@ -8,6 +8,7 @@
     {
       "scope_type": "user" | "group" | "self",
       "scope_id": "对应用户QQ号或群ID或global",
+      "people": ["涉及的人物唯一称呼或QQ号（可多人，无则空数组）"],
       "category": "fact" | "preference" | "episode" | "meme" | "relation",
       "content": "一句简短自然的原子印象描述",
       "keywords": "用空格分隔的2-5个检索关键词",
@@ -20,7 +21,7 @@
     {
       "user_id": "对应发言人的数字QQ号(来自片段中的 id=...)",
       "nickname": "对方昵称",
-      "impression": "可选：1-2句简短口语化人物画像（仅在有明显新印象时填写）",
+      "impression": "可选：在上方已有印象基础上增量融合后的1-2句口语化人物画像（务必保留未过时的旧特征，仅在有新发现时填写）",
       "last_interaction": "可选：30字以内概括刚刚与该群友发生了什么直接互动（仅在双方有真实互动时填写）",
       "familiarity": "陌生" | "眼熟" | "熟络",
       "affinity_delta": 0.0 或小幅修正(-0.25到+0.15，若此人反复用无聊内容刷@可给负值，聊得有趣可给小正值)

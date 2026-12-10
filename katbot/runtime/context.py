@@ -98,26 +98,40 @@ class WakeContextBuilder:
         # 1. 按并发上限与字符预算打包 1~G 个优先会话（先对全部选中会话触发旧 Outbox 取消，再读快照）
         unreads = self._db.get_unread_summaries()
         ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
-        preview_section, rag_queries = self._build_wake_preview(
+        preview_section, rag_queries, present_speakers = self._build_wake_preview(
             signal=signal,
             ranked_unreads=[u for u, _ in ranked_unreads],
             now=now,
             ctx=ctx,
             on_chats_selected=on_chats_selected,
         )
-        # 2. 单次批量 embed + 单次内存余弦扫描，轮询合并去重为单一自然印象区块
+        # 2. v1.11.0 0-Embedding 人物标签直查（优先挂出在场人物的锚定长期记忆）+ 远期混合 RAG 补充
+        person_items: list[MemoryItem] = []
+        person_limit = max(0, int(self._cfg.memory.wake_person_tag_max_items or 0))
+        if present_speakers and person_limit > 0:
+            person_items = self._state.long_term.recall_by_persons(
+                present_speakers, limit_per_person=2, total_limit=person_limit
+            )
+
         rag_items: list[MemoryItem] = []
         if rag_queries and self._cfg.memory.wake_rag_enabled:
             rag_items = await self._state.long_term.recall_for_wake_preload_batch(
                 rag_queries, now=now
             )
 
+        merged_preload: list[MemoryItem] = []
+        seen_ids: set[int] = set()
+        for it in (*person_items, *rag_items):
+            if it.id not in seen_ids:
+                seen_ids.add(it.id)
+                merged_preload.append(it)
+
         rendered, _ = self._prepare_and_render_wake(
             signal=signal,
             now=now,
             extra_blocks=extra_blocks,
             ctx=ctx,
-            preloaded_rag_items=rag_items,
+            preloaded_rag_items=merged_preload,
             prebuilt_unreads=ranked_unreads,
             prebuilt_preview=preview_section,
             collect_rag_query_only=False,
@@ -232,22 +246,34 @@ class WakeContextBuilder:
 
         # v1.9.0 多群并发分档字符预算预览（自动展开 1~G 个优先会话 + #m 精确句柄 + 统一在场人物印象）
         rag_queries: list[str] = []
+        present_speakers: list[str] = []
         if prebuilt_preview is not None:
             preview_section = prebuilt_preview
         else:
-            preview_section, rag_queries = self._build_wake_preview(
+            preview_section, rag_queries, present_speakers = self._build_wake_preview(
                 signal=signal,
                 ranked_unreads=[u for u, _ in ranked_unreads],
                 now=now,
                 ctx=ctx,
             )
 
-        # v1.8.2 融合预检索长期记忆与随机联想为单一自然印象区块（无强命中时保持原随机联想或留空）
-        if preloaded_rag_items:
+        # 同步调用路径（无 preloaded_rag_items）同样支持 0-Embedding 人物标签直查
+        effective_preloaded = list(preloaded_rag_items or [])
+        if preloaded_rag_items is None and present_speakers:
+            person_limit = max(0, int(self._cfg.memory.wake_person_tag_max_items or 0))
+            if person_limit > 0:
+                effective_preloaded = self._state.long_term.recall_by_persons(
+                    present_speakers, limit_per_person=2, total_limit=person_limit
+                )
+
+        # v1.11.0 融合在场人物标签记忆、预检索长期记忆与随机联想，并自动去重中期记忆池已有内容
+        midterm_texts = [p.content for p in snap.pending_plans]
+        if effective_preloaded:
             impressions_section = self._state.long_term.format_wake_impressions_section(
-                preloaded_rag_items,
+                effective_preloaded,
                 snap.serendipity_sparks,
                 now=now,
+                midterm_texts=midterm_texts,
             )
         else:
             impressions_section = snap.serendipity_section
@@ -344,11 +370,11 @@ class WakeContextBuilder:
         now: float,
         ctx: ToolExecutionContext | None,
         on_chats_selected: Any | None = None,
-    ) -> tuple[str, list[str]]:
-        """v1.9.0 多群并发醒来预览：展开 1~G 个高优会话，消息带 [mN] 精确句柄，末尾合并统一发言人印象。"""
+    ) -> tuple[str, list[str], list[str]]:
+        """v1.9.0/v1.11.0 多群并发醒来预览：展开 1~G 个高优会话，返回 (preview_text, rag_queries, present_speaker_ids)。"""
         h_cfg = self._cfg.horizon
         if not h_cfg.wake_preview_enabled:
-            return "", []
+            return "", [], []
 
         high_intent = signal.reason in _HIGH_INTENT_WAKE_REASONS
         raw_limit = (
@@ -357,7 +383,7 @@ class WakeContextBuilder:
             else int(h_cfg.wake_preview_messages or 0)
         )
         if raw_limit <= 0:
-            return "", []
+            return "", [], []
         single_char_budget = (
             int(h_cfg.wake_preview_active_max_chars or 900)
             if high_intent
@@ -386,7 +412,7 @@ class WakeContextBuilder:
                 selected_ids.append(u.chat_id)
 
         if not selected_ids:
-            return "", []
+            return "", [], []
 
         # 先通知清理所有被选中群的旧 Outbox 草稿，彻底关闭 await RAG 窗口期竞态
         if on_chats_selected is not None:
@@ -399,7 +425,7 @@ class WakeContextBuilder:
             if fetched:
                 valid_chats.append((cid, fetched))
         if not valid_chats:
-            return "", []
+            return "", [], []
 
         n_chats = len(valid_chats)
         chat_blocks: list[str] = []
@@ -544,6 +570,13 @@ class WakeContextBuilder:
             depth += 1
 
         trigger_uid = str((signal.meta or {}).get("sender_id") or "").strip() or None
+        present_speakers = list(
+            dict.fromkeys(
+                u
+                for u in ([trigger_uid, *interleaved_speakers] if trigger_uid else interleaved_speakers)
+                if u and u not in ("system", self._cfg.bot.self_id)
+            )
+        )
         brief_txt = self._state.format_speaker_briefs(
             interleaved_speakers,
             trigger_user_id=trigger_uid,
@@ -553,4 +586,4 @@ class WakeContextBuilder:
         joined = "\n\n".join(chat_blocks)
         if brief_txt:
             joined = f"{joined}\n\n{brief_txt}"
-        return joined, rag_queries
+        return joined, rag_queries, present_speakers

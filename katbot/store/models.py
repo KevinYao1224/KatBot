@@ -83,18 +83,25 @@ class MemoryItem:
     last_accessed_at: float = field(default_factory=time.time)
     expires_at: float | None = None  # 临时记忆 TTL，None 表示无硬过期
     status: str = "active"  # "active" | "invalidated" | "archived"
+    person_ids: list[str] = field(default_factory=list)  # v1.11.0 关联的多人物 user_id 标签
 
 
 @dataclass(slots=True)
 class PlanItem:
-    """机器人自己维护的计划/意图条目。"""
+    """机器人自主维护的中期记忆池条目（带优先级、快速时间衰减、多人物标签与可选定时提醒）。"""
 
     id: int = 0
     content: str = ""
     due_at: float | None = None
     chat_id: str | None = None
-    status: str = "pending"  # "pending" | "done" | "cancelled"
+    status: str = "pending"  # "pending" | "done" | "cancelled" | "promoted" | "evicted" | "expired"
     created_at: float = field(default_factory=time.time)
+    base_priority: float = 0.72  # 初始优先级：low=0.45 / mid=0.72 / high=1.0
+    priority_tier: str = "mid"  # "low" | "mid" | "high"
+    last_boosted_at: float = 0.0  # 最近一次写入或重置优先级的时间（0 表示回退 created_at）
+    boost_count: int = 0  # 被模型主动续火/重置优先级的次数
+    promoted_to_ltm: bool = False  # 是否已沉淀进长期记忆（防重复晋升）
+    person_ids: list[str] = field(default_factory=list)  # 关联的多人物 user_id 标签
 
 
 @dataclass(slots=True)
@@ -112,6 +119,8 @@ class UserProfile:
     at_success_ts: list[float] = field(default_factory=list)  # 近期成功把 Bot @ 醒的时间戳
     last_interaction_summary: str = ""  # v1.8.2 最近一次与该群友真实互动一句话锚点
     last_interaction_at: float = 0.0
+    first_seen_chat_id: str = ""  # v1.11.0 首次见到此人的会话 ID（用于重名群标注与溯源）
+    first_seen_chat_name: str = ""  # v1.11.0 首次见到此人的群名或“私聊”
     updated_at: float = field(default_factory=time.time)
 
 

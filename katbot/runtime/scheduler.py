@@ -194,13 +194,18 @@ class CognitiveScheduler:
         self._last_tick_at = now
         self._state.maybe_decay_rhythm(now)
 
-        # 1. 休息/睡眠期顺手执行低频维护（经由 BotState 执行长期记忆衰减归档）
+        # 1. 休息/睡眠期顺手执行低频维护（经由 BotState 执行长期记忆衰减归档 + 中期记忆池自动晋升）
         ran_maint, _archived = self._state.run_rest_maintenance(now)
-        if ran_maint and self._rest_maintenance_hook is not None:
+        if ran_maint:
             try:
-                await self._rest_maintenance_hook()
+                await self._state.promote_due_midterm_items(now=now)
             except Exception:
-                logger.exception("休息期扩展维护钩子执行失败")
+                logger.exception("休息期中期记忆池自动晋升失败")
+            if self._rest_maintenance_hook is not None:
+                try:
+                    await self._rest_maintenance_hook()
+                except Exception:
+                    logger.exception("休息期扩展维护钩子执行失败")
 
         # 2. 深夜睡眠态下，不因到点计划或普通闲聊心跳唤醒
         if self._state.is_sleeping():
