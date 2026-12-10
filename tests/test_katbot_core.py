@@ -496,6 +496,7 @@ class KatBotCoreTests(unittest.IsolatedAsyncioTestCase):
         cfg.data_dir = self._tmp_dir
         cfg.memory.enable_background_consolidation = True
         cfg.horizon.open_chat_latest_count = 3
+        cfg.horizon.wake_preview_enabled = False
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
         try:

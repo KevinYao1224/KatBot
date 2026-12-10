@@ -1329,7 +1329,7 @@ def register_chat_tools(
         return f"本次清醒周期已收尾，状态已交接，准备按你指定的节律进入下一阶段。{react_note}{notes_note}"
 
     # ------------------------------------------------------------------
-    # Tool 9: list_chats —— 翻看自己当前所在的活跃群聊与最近私聊通讯录
+    # Tool 9: list_chats —— 翻看自己当前所在的活跃群聊与最近私聊通讯录（顺手附带各会话最后 1-2 条消息预览）
     # ------------------------------------------------------------------
     async def handle_list_chats(args: dict[str, Any], _ctx: ToolExecutionContext) -> str:
         limit = max(1, min(50, int(args.get("limit") or 20)))
@@ -1343,8 +1343,26 @@ def register_chat_tools(
             kind = "群聊" if c.chat_type == "group" else "私聊"
             unread = unread_map.get(c.chat_id, 0)
             u_tag = f" | {unread} 条未读" if unread > 0 else ""
+            tail_msgs = db.get_latest_messages(c.chat_id, 2)
+            tail_parts: list[str] = []
+            for tm in tail_msgs:
+                if tm.is_self:
+                    sp = "你"
+                elif state is not None:
+                    sp = state.get_canonical_name(tm.sender_id, tm.sender_name)
+                elif people_mgr is not None:
+                    sp = people_mgr.get_canonical_name(tm.sender_id, tm.sender_name)
+                else:
+                    sp = tm.sender_name
+                snip = " ".join((tm.content or "").strip().split())
+                if not snip:
+                    continue
+                if len(snip) > 26:
+                    snip = snip[:25].rstrip() + "…"
+                tail_parts.append(f"{sp}「{snip}」")
+            tail_tag = (" | 最新: " + " / ".join(tail_parts)) if tail_parts else ""
             lines.append(
-                f"- [{kind}] {c.name} ({c.chat_id}){u_tag} · 最近活跃 {format_relative_time(c.last_active_at, now)}"
+                f"- [{kind}] {c.name} ({c.chat_id}){u_tag} · 最近活跃 {format_relative_time(c.last_active_at, now)}{tail_tag}"
             )
         return "当前所在的活跃会话列表：\n" + "\n".join(lines)
 
@@ -1454,28 +1472,77 @@ def register_chat_tools(
         return f"不支持的引用类型: {kind}"
 
     # ------------------------------------------------------------------
-    # Unified Core Tool: read_chat —— 合并 open_chat / scroll_up / skim_chat / inspect_ref / list_chats
+    # Unified Core Tool: read_chat —— 合并 open_chat / scroll_up / skim_chat / inspect_ref / list_chats（支持 chat_ids 批量并发读）
     # ------------------------------------------------------------------
+    def _extract_batch_chat_refs(args: dict[str, Any]) -> list[str]:
+        raw_many = args.get("chat_ids")
+        refs: list[str] = []
+        if isinstance(raw_many, list):
+            for x in raw_many:
+                s = str(x or "").strip()
+                if s:
+                    refs.append(s)
+        elif isinstance(raw_many, str) and raw_many.strip():
+            for seg in raw_many.replace("，", ",").split(","):
+                s = seg.strip()
+                if s:
+                    refs.append(s)
+        raw_one = args.get("chat_id")
+        if isinstance(raw_one, list):
+            for x in raw_one:
+                s = str(x or "").strip()
+                if s:
+                    refs.append(s)
+        elif isinstance(raw_one, str) and raw_one.strip():
+            refs.append(raw_one.strip())
+        # 去重保序，单批上限 5 个会话防止上下文膨胀
+        return list(dict.fromkeys(refs))[:5]
+
     async def handle_read_chat(args: dict[str, Any], ctx: ToolExecutionContext) -> str:
         action = str(args.get("action") or "open").strip().lower()
+        batch_refs = _extract_batch_chat_refs(args)
+
         if action in ("open", "view", "enter"):
-            return await handle_open_chat(args, ctx)
+            if len(batch_refs) > 1:
+                parts = [await handle_open_chat({**args, "chat_id": ref}, ctx) for ref in batch_refs]
+                return "\n\n".join(parts)
+            single_args = {**args, "chat_id": batch_refs[0]} if batch_refs else args
+            return await handle_open_chat(single_args, ctx)
+
         if action in ("up", "scroll_up", "scroll"):
             raw_steps = args.get("page") if args.get("page") is not None else args.get("steps")
             if raw_steps is None and str(args.get("target") or "").strip().isdigit():
                 raw_steps = int(str(args["target"]).strip())
+            if len(batch_refs) > 1:
+                parts: list[str] = []
+                for ref in batch_refs:
+                    res = await handle_scroll_up({"chat_id": ref, "steps": raw_steps or 1}, ctx)
+                    parts.append(f"【{ref}】\n{res}")
+                return "\n\n".join(parts)
             return await handle_scroll_up(
-                {"chat_id": args.get("chat_id"), "steps": raw_steps or 1},
+                {"chat_id": batch_refs[0] if batch_refs else args.get("chat_id"), "steps": raw_steps or 1},
                 ctx,
             )
+
         if action == "skim":
+            target = args.get("target") or "earlier_unread"
+            if len(batch_refs) > 1:
+                # 并发调用各群 Skim Subagent，大幅降低多群速览延迟
+                results = await asyncio.gather(
+                    *(
+                        handle_skim_chat({"chat_id": ref, "target": target}, ctx)
+                        for ref in batch_refs
+                    )
+                )
+                return "\n\n".join(results)
             return await handle_skim_chat(
                 {
-                    "chat_id": args.get("chat_id"),
-                    "target": args.get("target") or "earlier_unread",
+                    "chat_id": batch_refs[0] if batch_refs else args.get("chat_id"),
+                    "target": target,
                 },
                 ctx,
             )
+
         if action in ("ref", "inspect", "inspect_ref"):
             return await handle_inspect_ref(
                 {
@@ -1496,15 +1563,16 @@ def register_chat_tools(
         [
             ToolSpec(
                 name="read_chat",
-                description="首群已预览。open切群/up翻屏/skim速览/ref看引用或转发/list列表。",
+                description="读聊天(首群已预览;chat_ids批读):open/up/skim/ref/list。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["open", "up", "skim", "ref", "list"]},
-                        "chat_id": {"type": "string", "description": "会话ID/名"},
-                        "target": {"type": "string", "description": "skim时间或f1/r1"},
+                        "chat_id": {"type": "string"},
+                        "chat_ids": {"type": "array", "items": {"type": "string"}},
+                        "target": {"type": "string", "description": "skim时间/f1/r1"},
                         "mode": {"type": "string", "enum": ["browse", "skim"]},
-                        "page": {"type": "integer", "description": "屏数/页码/条数"},
+                        "page": {"type": "integer"},
                         "memo": {"type": "string"},
                         "think_next": {"type": "boolean"},
                     },

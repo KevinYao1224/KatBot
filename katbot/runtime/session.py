@@ -304,15 +304,92 @@ class AgentSessionRunner:
                 idle_text_turns = 0
                 step_tool_msgs: list[dict[str, Any]] = []
 
-                for idx, tc in enumerate(resp.tool_calls):
-                    exec_args = {
-                        k: v for k, v in (tc.arguments or {}).items() if k not in ("memo", "think_next")
-                    }
-                    self._trace(
-                        "tool_call",
-                        f"[Tool->] {tc.name}({json.dumps(tc.arguments, ensure_ascii=False)})",
+                def _is_concurrent_readonly_call(name: str, exec_args: dict[str, Any]) -> bool:
+                    if name in (
+                        "recall_memory",
+                        "open_chat",
+                        "scroll_up",
+                        "skim_chat",
+                        "inspect_ref",
+                        "list_chats",
+                        "glance_keyword",
+                        "check_person",
+                        "read_chat",
+                    ):
+                        return True
+                    if name == "memory":
+                        act = str(exec_args.get("action") or "").strip().lower()
+                        return act in ("", "recall", "search", "query", "list")
+                    return False
+
+                def _can_run_calls_concurrently(
+                    prepared: list[tuple[Any, dict[str, Any]]]
+                ) -> bool:
+                    if len(prepared) < 2:
+                        return False
+                    seen_viewport_chats: set[str] = set()
+                    for tc_item, e_args in prepared:
+                        if not _is_concurrent_readonly_call(tc_item.name, e_args):
+                            return False
+                        is_vp_op = tc_item.name in ("open_chat", "scroll_up", "skim_chat") or (
+                            tc_item.name == "read_chat"
+                            and str(e_args.get("action") or "open").strip().lower()
+                            in ("open", "view", "enter", "up", "scroll_up", "scroll", "skim")
+                        )
+                        if is_vp_op:
+                            raw_cid = e_args.get("chat_id")
+                            raw_cids = e_args.get("chat_ids")
+                            if raw_cids:
+                                targets = (
+                                    [str(x).strip() for x in raw_cids if str(x).strip()]
+                                    if isinstance(raw_cids, list)
+                                    else [str(raw_cids).strip()]
+                                )
+                            else:
+                                targets = [str(raw_cid or "").strip()]
+                            # 未指定 chat_id（依赖 focus_chat_id）或同会话重复操作保持严格顺序执行
+                            if not targets or any(not t for t in targets):
+                                return False
+                            for t in targets:
+                                if t in seen_viewport_chats:
+                                    return False
+                                seen_viewport_chats.add(t)
+                    return True
+
+                prepared_calls = [
+                    (
+                        tc,
+                        {
+                            k: v
+                            for k, v in (tc.arguments or {}).items()
+                            if k not in ("memo", "think_next")
+                        },
                     )
-                    result_text = await self._broker.execute(tc.name, exec_args, ctx)
+                    for tc in resp.tool_calls
+                ]
+
+                if _can_run_calls_concurrently(prepared_calls):
+                    for tc, _ in prepared_calls:
+                        self._trace(
+                            "tool_call",
+                            f"[Tool->] {tc.name}({json.dumps(tc.arguments, ensure_ascii=False)})",
+                        )
+                    raw_results = await asyncio.gather(
+                        *(
+                            self._broker.execute(tc.name, exec_args, ctx)
+                            for tc, exec_args in prepared_calls
+                        )
+                    )
+                else:
+                    raw_results = []
+                    for tc, exec_args in prepared_calls:
+                        self._trace(
+                            "tool_call",
+                            f"[Tool->] {tc.name}({json.dumps(tc.arguments, ensure_ascii=False)})",
+                        )
+                        raw_results.append(await self._broker.execute(tc.name, exec_args, ctx))
+
+                for idx, ((tc, exec_args), result_text) in enumerate(zip(prepared_calls, raw_results)):
                     breadcrumbs.append(_make_breadcrumb(steps, tc.name, exec_args, result_text))
                     if len(breadcrumbs) > breadcrumb_cap * 2:
                         breadcrumbs = breadcrumbs[-breadcrumb_cap:]

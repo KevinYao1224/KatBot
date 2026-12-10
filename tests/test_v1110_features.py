@@ -556,6 +556,148 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await app.stop()
 
+    async def test_7_unified_resting_preview_list_snippets_batch_read_and_concurrent_reads(self) -> None:
+        """验证非活跃/活跃视野一致化、空池提示、红点与 list 末尾消息预览、read_chat(chat_ids) 批量并发及同一步只读并发。"""
+        import asyncio
+
+        cfg = _make_v1110_config(self._tmp_dir / "t7", self._repo_root)
+        self.assertEqual(cfg.horizon.wake_preview_messages, cfg.horizon.wake_preview_active_messages)
+        self.assertEqual(cfg.horizon.wake_preview_max_chars, cfg.horizon.wake_preview_active_max_chars)
+
+        skim_active = 0
+        skim_max_concurrency = 0
+
+        class _ConcurrentSkimLLM(BaseLLMClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.main_step = 0
+
+            async def chat(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                role: str = "main",
+                temperature: float | None = None,
+                max_tokens: int | None = None,
+                enable_thinking: bool | None = None,
+                usage_meta: dict[str, Any] | None = None,
+            ) -> LLMResponse:
+                nonlocal skim_active, skim_max_concurrency
+                if role == "skim":
+                    skim_active += 1
+                    skim_max_concurrency = max(skim_max_concurrency, skim_active)
+                    try:
+                        await asyncio.sleep(0.08)
+                        return LLMResponse(content="大家在聊周末安排和游戏梗。")
+                    finally:
+                        skim_active -= 1
+                self.main_step += 1
+                if self.main_step == 1:
+                    # 同一步并行发出两个不同群的 read_chat(skim)，应真并发执行
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCall("sk1", "read_chat", {"action": "skim", "chat_id": "group:701"}),
+                            ToolCall("sk2", "read_chat", {"action": "skim", "chat_id": "group:702"}),
+                        ]
+                    )
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "cl1",
+                            "close_session",
+                            {"notes": {"add": [{"text": "四个群都在聊周末活动", "priority": "mid"}]}},
+                        )
+                    ]
+                )
+
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=_ConcurrentSkimLLM(), capabilities=[])
+        try:
+            # 按 704 -> 703 -> 702 -> 701 顺序注入，使 701/702/703 位于前 3 优先预览，704 位于红点栏第 4 位
+            for idx, gid in ((4, "704"), (3, "703"), (2, "702"), (1, "701")):
+                cnt = 14 if idx <= 2 else 2
+                for j in range(1, cnt + 1):
+                    await transport.inject_message(
+                        chat_id=f"group:{gid}",
+                        chat_name=f"测试群{idx}",
+                        sender_id=f"u_{idx}",
+                        sender_name=f"群友{idx}",
+                        content=f"群{idx}消息第{j}条内容",
+                        raw={"sender": {"nickname": f"群友{idx}"}},
+                    )
+
+            # 1. 验证空池不再隐身 + 红点栏第 4 群附带末尾消息摘要且不推进游标
+            obs = await app.context_builder.build_wake_observation_async(
+                WakeSignal(reason=WakeReason.HEARTBEAT, priority=10)
+            )
+            self.assertIn("中期记忆池（0/8 条 · 空）", obs)
+            self.assertIn("最新:", obs)
+            self.assertIn("群4消息第2条内容", obs)
+            self.assertEqual(app.db.get_read_cursor("group:704"), 0)
+
+            # 2. 验证 read_chat(action="list") 附带各群最新消息预览，且不推进第 4 群游标
+            ctx = ToolExecutionContext(session_id="s_batch")
+            list_out = await app.broker.execute("read_chat", {"action": "list"}, ctx)
+            self.assertIn("最新:", list_out)
+            self.assertIn("群4消息第2条内容", list_out)
+            self.assertEqual(app.db.get_read_cursor("group:704"), 0)
+
+            # 3. 验证 read_chat(action="open", chat_ids=[...]) 一次打开多个群
+            open_out = await app.broker.execute(
+                "read_chat", {"action": "open", "chat_ids": ["group:703", "group:704"]}, ctx
+            )
+            self.assertIn("测试群3", open_out)
+            self.assertIn("测试群4", open_out)
+            self.assertIn("group:703", ctx.viewports)
+            self.assertIn("group:704", ctx.viewports)
+
+            # 4. 验证 read_chat(action="skim", chat_ids=[...]) 并发执行
+            skim_max_concurrency = 0
+            await app.broker.execute(
+                "read_chat", {"action": "open", "chat_ids": ["group:701", "group:702"]}, ctx
+            )
+            # 重置游标让 701/702 保留 earlier_unread
+            app.db.advance_read_cursor("group:701", 0)
+            app.db.advance_read_cursor("group:702", 0)
+            ctx_skim = ToolExecutionContext(session_id="s_skim")
+            # 直接在 ctx_skim 中模拟已有 earlier_unread 视口
+            m701 = app.db.get_latest_messages("group:701", 14)
+            m702 = app.db.get_latest_messages("group:702", 14)
+            from katbot.tools.registry import ChatViewport
+            ctx_skim.viewports["group:701"] = ChatViewport(
+                chat_id="group:701", chat_type="group",
+                top_seq=m701[-5].seq, bottom_seq=m701[-1].seq,
+                earlier_unread_start_seq=m701[0].seq, earlier_unread_end_seq=m701[-6].seq,
+            )
+            ctx_skim.viewports["group:702"] = ChatViewport(
+                chat_id="group:702", chat_type="group",
+                top_seq=m702[-5].seq, bottom_seq=m702[-1].seq,
+                earlier_unread_start_seq=m702[0].seq, earlier_unread_end_seq=m702[-6].seq,
+            )
+            skim_batch_out = await app.broker.execute(
+                "read_chat", {"action": "skim", "chat_ids": ["group:701", "group:702"]}, ctx_skim
+            )
+            self.assertIn("测试群1", skim_batch_out)
+            self.assertIn("测试群2", skim_batch_out)
+            self.assertEqual(skim_max_concurrency, 2)
+
+            # 5. 验证 SessionRunner 同一步多只读 Tool Call 真并发（清 skim_cache 后重测）
+            app.db._conn.execute("DELETE FROM skim_cache")
+            app.db._conn.commit()
+            app.db._conn.execute("UPDATE chat_cursors SET last_read_seq = 0")
+            app.db._conn.commit()
+            skim_max_concurrency = 0
+            out = await app.scheduler.run_session_once(
+                WakeSignal(reason=WakeReason.HEARTBEAT, priority=10)
+            )
+            self.assertEqual(out.close_reason, "model_closed")
+            self.assertEqual(skim_max_concurrency, 2)
+            # 并且非活跃期退场通过 notes.add 0 额外步数记入了中期记忆池
+            self.assertEqual(len(app.state.plans.list_pending()), 1)
+        finally:
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

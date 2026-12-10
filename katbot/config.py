@@ -440,8 +440,8 @@ class HorizonConfig:
     handoff_tail_count: int = 8  # 两次唤醒交接自动附带的最后 5-10 句原文
     open_chat_latest_count: int = 8  # 进群默认展示的最新原文条数
     wake_preview_enabled: bool = True  # v1.8.1 醒来快照自动内联最优先会话最新原文预览，省去“看一眼就潜水”的多余 read_chat
-    wake_preview_messages: int = 5  # 普通心跳醒来内联预览最多展示的最新消息条数（0 表示关闭）
-    wake_preview_max_chars: int = 450  # v1.8.2 普通心跳醒来预览字符软预算（防止长文刷屏吹爆动态区）
+    wake_preview_messages: int = 10  # 醒来内联预览最多展示的最新消息条数（与活跃期一致，避免休息期只看半截话被迫二次翻屏）
+    wake_preview_max_chars: int = 900  # 单群醒来预览字符软预算（多群受 wake_preview_total_max_chars 封顶）
     wake_preview_active_messages: int = 10  # 高意向唤醒(@/私聊/活跃周期/计划到点)内联预览最大条数
     wake_preview_active_max_chars: int = 900  # 高意向唤醒内联预览字符软预算
     wake_preview_max_chats: int = 3  # v1.9.0 单次多群并发唤醒最多同时展开的会话数（1=单群模式）
@@ -462,7 +462,7 @@ class SessionConfig:
     """单次 Agent Session 的预算护栏与连聊参数（区分非活跃轻聊与 ACTIVE 连续发言监听）。"""
 
     max_duration_sec: float = 90.0  # 非活跃期单次清醒最长时长（90 秒）
-    max_steps: int = 8  # 非活跃期单次 Session 最大步数
+    max_steps: int = 8  # 非活跃期单次 Session 最大步数（读写能力同活跃期一致，鼓励 1-2 步批处理收尾）
     soft_limit_ratio: float = 0.8  # 达到预算 80% 注入温和收尾提醒
     max_messages_sent: int = 2  # 非活跃期单群最大发送消息条数（随口回一两句不进 ACTIVE）
     rest_batch_max_messages: int = 4  # v1.9.0 非活跃期跨群批处理单轮总发言上限（单群仍受 max_messages_sent 限制）

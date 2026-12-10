@@ -217,10 +217,10 @@ open_chat_brief_max_people = 4
 handoff_tail_count = 8
 # 点进未读很多的群聊时，默认只展示最底部最新几条原文
 open_chat_latest_count = 8
-# 醒来快照自动内联最优先目标/未读会话（支持多群并发展开，统一人物与记忆池，无群间隔离）
+# 醒来快照自动内联最优先目标/未读会话（非活跃与活跃统一视野，支持多群并发展开，统一人物与记忆池，无群间隔离）
 wake_preview_enabled = true
-wake_preview_messages = 5
-wake_preview_max_chars = 450
+wake_preview_messages = 10
+wake_preview_max_chars = 900
 wake_preview_active_messages = 10
 wake_preview_active_max_chars = 900
 wake_preview_max_chats = 3
@@ -239,7 +239,7 @@ dynamic_near_age_max_mult = 3.0
 dynamic_mid_max_mult = 2.0
 
 [session]
-# 非活跃期单次清醒最长时长（90 秒）与最大步数/发言数（允许随口回一两句且不进 ACTIVE）
+# 非活跃期单次清醒最长时长（90 秒）与最大步数/发言数（读写能力同活跃期一致，鼓励 1-2 步批处理完事）
 max_duration_sec = 90.0
 max_steps = 8
 # 达到预算 80% 时注入温和收尾提示，100% 时强制交接退出

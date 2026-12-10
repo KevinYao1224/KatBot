@@ -658,7 +658,11 @@ class PlanStateManager:
             else self.list_pending_sorted(limit=self.max_items, now=current)
         )
         if not items:
-            return ""
+            return (
+                f"【中期记忆池（0/{self.max_items} 条 · 空）】\n"
+                "目前空着。无论发言还是潜水，退场时若看到值得记 1–3 天的群话题、人物近况或待跟进事，"
+                "可在 close_session / send_message 的 notes.add 中顺手记下（memo 仅用于下轮瞬时衔接）。"
+            )
         items.sort(
             key=lambda p: (
                 1 if (p.due_at is not None and p.due_at <= current) else 0,

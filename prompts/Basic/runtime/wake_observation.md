@@ -17,7 +17,7 @@
 
 {{skills_section}}
 
-请决定下一步（展开了多个群与印象不代表都要回复）：
-- 没啥想说或话题已冷：直接 `close_session` 潜水（备忘可留空，可顺手带 `react="赞"/"笑哭"/"poke"` 或 `notes` 记/续火中期事）；
-- 单群或跨群/跨支线回复后即撤：直接 `send_message`（多条用 `messages=[{chat_id,text,reply_to}]` 打包错峰发，跨支线填 `reply_to="mN"`，带 `and_close=true`，可附带 `notes`）；
-- 想翻前文、深查长期记忆、切其他群或私聊 1v1 连聊：再按需调 `read_chat` / `memory` / `listen_chat`。
+请决定下一步（无论休息还是活跃都可用同一套批读/批发/记事能力；不代表每个群都要回复）：
+- 跨群回复或混排贴表情/戳一戳后收尾：1 步调 `send_message(messages=[{chat_id,text,reply_to,react}], and_close=true, notes={...})`（纯 `react`/`poke` 不占文字配额，跨支线填 `reply_to="mN"`）；
+- 都不想发言但有值得记 1–3 天的群话题/人物近况，或只想轻互动潜水：直接 `close_session(react=..., notes={add/boost/drop})`（纯潜水备忘可留空）；
+- 想批量翻/速览多群前文、深查长期记忆或私聊 1v1 连聊：调 `read_chat(chat_ids=[...])` / `memory` / `listen_chat`。

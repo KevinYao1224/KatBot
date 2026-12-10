@@ -98,7 +98,7 @@ class WakeContextBuilder:
         # 1. 按并发上限与字符预算打包 1~G 个优先会话（先对全部选中会话触发旧 Outbox 取消，再读快照）
         unreads = self._db.get_unread_summaries()
         ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
-        preview_section, rag_queries, present_speakers = self._build_wake_preview(
+        preview_section, rag_queries, present_speakers, previewed_ids = self._build_wake_preview(
             signal=signal,
             ranked_unreads=[u for u, _ in ranked_unreads],
             now=now,
@@ -134,9 +134,30 @@ class WakeContextBuilder:
             preloaded_rag_items=merged_preload,
             prebuilt_unreads=ranked_unreads,
             prebuilt_preview=preview_section,
+            prebuilt_previewed_ids=previewed_ids,
             collect_rag_query_only=False,
         )
         return rendered
+
+    def _format_chat_tail_snippet(self, chat_id: str, max_msgs: int = 2) -> str:
+        """为列表扫视/未展开红点会话生成极简最后 1-2 句单行预览（不推进游标，不计入已观察区间）。"""
+        latest = self._db.get_latest_messages(chat_id, max_msgs)
+        if not latest:
+            return ""
+        parts: list[str] = []
+        for m in latest:
+            speaker = (
+                "你"
+                if m.is_self
+                else self._state.get_canonical_name(m.sender_id, m.sender_name)
+            )
+            txt = " ".join((m.content or "").strip().split())
+            if not txt:
+                continue
+            if len(txt) > 26:
+                txt = txt[:25].rstrip() + "…"
+            parts.append(f"{speaker}「{txt}」")
+        return (" | 最新: " + " / ".join(parts)) if parts else ""
 
     def _prepare_and_render_wake(
         self,
@@ -148,6 +169,7 @@ class WakeContextBuilder:
         preloaded_rag_items: list[MemoryItem] | None = None,
         prebuilt_unreads: list[tuple[UnreadSummary, object]] | None = None,
         prebuilt_preview: str | None = None,
+        prebuilt_previewed_ids: set[str] | None = None,
         collect_rag_query_only: bool = False,
     ) -> tuple[str, str]:
         _ = collect_rag_query_only
@@ -170,8 +192,9 @@ class WakeContextBuilder:
             )
         else:
             heartbeat_desc = (
-                "休息期例行瞥一眼手机（你可以只看一眼直接潜水，也可以随口回一两句后选 next_mode='rest' 保持休息不进活跃期；"
-                "仅当真遇到想连续对聊的话题时，才通过 enter_active=true 或 next_mode='active'/'active_soon' 主动进入 ACTIVE）"
+                "休息期上线刷群（与活跃期使用同一套多群批读/跨群错峰回复/顺手贴表情或戳一戳及退场 notes 维护中期记忆池能力，"
+                "仅单轮配额更紧[单群≤2/跨群≤4]、优先 1–2 步高效处理完后按 next_mode='rest' 回归休息节律；"
+                "若真撞上想连续对聊的话题可带 enter_active=true 或 next_mode='active'/'active_soon' 转入活跃）"
             )
         reason_map = {
             WakeReason.HEARTBEAT: heartbeat_desc,
@@ -212,15 +235,30 @@ class WakeContextBuilder:
         cleaned_extras.extend(b.strip() for b in (extra_blocks or []) if b.strip())
         extra_blocks_section = "\n\n".join(cleaned_extras)
 
-        # 极简未读红点栏（按开发者私聊 > @了你 > 预期心情/精力 ROI 排序，不含正文）
+        # 极简未读红点栏（按开发者私聊 > @了你 > 预期心情/精力 ROI 排序；未展开的第 4+ 会话附带最后 1-2 句扫视摘要）
         if prebuilt_unreads is not None:
             ranked_unreads = prebuilt_unreads
         else:
             unreads = self._db.get_unread_summaries()
             ranked_unreads = self._state.rank_unreads_for_wake(unreads, now) if unreads else []
 
+        # 先构建多群自动预览以明确哪些会话已展开，避免红点栏重复附带摘要
+        rag_queries: list[str] = []
+        present_speakers: list[str] = []
+        previewed_ids: set[str] = set(prebuilt_previewed_ids or set())
+        if prebuilt_preview is not None:
+            preview_section = prebuilt_preview
+        else:
+            preview_section, rag_queries, present_speakers, previewed_ids = self._build_wake_preview(
+                signal=signal,
+                ranked_unreads=[u for u, _ in ranked_unreads],
+                now=now,
+                ctx=ctx,
+            )
+
         if ranked_unreads:
             unread_lines = []
+            show_tail_snippets = bool(self._cfg.horizon.wake_preview_enabled)
             for u, roi_ev in ranked_unreads[:12]:
                 tags = []
                 if u.has_at_bot:
@@ -237,25 +275,17 @@ class WakeContextBuilder:
                     tags.append(roi_ev.vibe_tag)
                 tag_str = f" [{' | '.join(tags)}]" if tags else ""
                 rel = format_relative_time(u.latest_at, now)
+                tail_snip = (
+                    self._format_chat_tail_snippet(u.chat_id, max_msgs=2)
+                    if (show_tail_snippets and u.chat_id not in previewed_ids)
+                    else ""
+                )
                 unread_lines.append(
-                    f"- {u.chat_name} ({u.chat_id})：{u.unread_count} 条未读{tag_str} · 最新在 {rel}"
+                    f"- {u.chat_name} ({u.chat_id})：{u.unread_count} 条未读{tag_str} · 最新在 {rel}{tail_snip}"
                 )
             unread_section = "【QQ 消息列表红点】\n" + "\n".join(unread_lines)
         else:
             unread_section = "【QQ 消息列表红点】\n目前没有未读红点。"
-
-        # v1.9.0 多群并发分档字符预算预览（自动展开 1~G 个优先会话 + #m 精确句柄 + 统一在场人物印象）
-        rag_queries: list[str] = []
-        present_speakers: list[str] = []
-        if prebuilt_preview is not None:
-            preview_section = prebuilt_preview
-        else:
-            preview_section, rag_queries, present_speakers = self._build_wake_preview(
-                signal=signal,
-                ranked_unreads=[u for u, _ in ranked_unreads],
-                now=now,
-                ctx=ctx,
-            )
 
         # 同步调用路径（无 preloaded_rag_items）同样支持 0-Embedding 人物标签直查
         effective_preloaded = list(preloaded_rag_items or [])
@@ -370,11 +400,11 @@ class WakeContextBuilder:
         now: float,
         ctx: ToolExecutionContext | None,
         on_chats_selected: Any | None = None,
-    ) -> tuple[str, list[str], list[str]]:
-        """v1.9.0/v1.11.0 多群并发醒来预览：展开 1~G 个高优会话，返回 (preview_text, rag_queries, present_speaker_ids)。"""
+    ) -> tuple[str, list[str], list[str], set[str]]:
+        """v1.9.0/v1.11.0 多群并发醒来预览：展开 1~G 个高优会话，返回 (preview_text, rag_queries, present_speaker_ids, previewed_ids)。"""
         h_cfg = self._cfg.horizon
         if not h_cfg.wake_preview_enabled:
-            return "", [], []
+            return "", [], [], set()
 
         high_intent = signal.reason in _HIGH_INTENT_WAKE_REASONS
         raw_limit = (
@@ -383,7 +413,7 @@ class WakeContextBuilder:
             else int(h_cfg.wake_preview_messages or 0)
         )
         if raw_limit <= 0:
-            return "", [], []
+            return "", [], [], set()
         single_char_budget = (
             int(h_cfg.wake_preview_active_max_chars or 900)
             if high_intent
@@ -412,7 +442,7 @@ class WakeContextBuilder:
                 selected_ids.append(u.chat_id)
 
         if not selected_ids:
-            return "", [], []
+            return "", [], [], set()
 
         # 先通知清理所有被选中群的旧 Outbox 草稿，彻底关闭 await RAG 窗口期竞态
         if on_chats_selected is not None:
@@ -425,7 +455,7 @@ class WakeContextBuilder:
             if fetched:
                 valid_chats.append((cid, fetched))
         if not valid_chats:
-            return "", [], []
+            return "", [], [], set()
 
         n_chats = len(valid_chats)
         chat_blocks: list[str] = []
@@ -587,4 +617,5 @@ class WakeContextBuilder:
         joined = "\n\n".join(chat_blocks)
         if brief_txt:
             joined = f"{joined}\n\n{brief_txt}"
-        return joined, rag_queries, present_speakers
+        previewed_ids = {cid for cid, _ in valid_chats[: len(chat_blocks)]}
+        return joined, rag_queries, present_speakers, previewed_ids
