@@ -1,24 +1,24 @@
-# KatBot 初版架构设计（v1.0.0 历史基线）
+# KatBot 架构设计文档（v1.16.1）
 
 > **项目定位**：一个独立、轻量、拟人化、非工具向的实验性 QQ 机器人运行时（Standalone Cognitive Bot Runtime）。  
-> **核心理念**：以“坦荡知道自己由 LLM 驱动的普通群友机器人”为定位，不围绕“来一条消息就回一条”的被动客服管线运行，而是模拟真人周期性刷手机、按注意力选会话、渐进翻阅聊天记录、进入连续聊天或直接潜水的**节律驱动 Agent Session 架构**。  
-> **快速交接总览**：项目意图、核心硬限制与后续迭代计划请见根目录 [`AGENTS.md`](../AGENTS.md)。
+> **核心理念**：以“坦荡知道自己由 LLM 驱动的普通群友机器人”为定位，不采用“来一条消息就回一条”的被动客服管线，而是通过**异步双平面解耦**、**第一性原理预算与节律规划**、**三层有限视野**与**昼夜双轨主观记忆**驱动有界生命周期的 Agent Session。  
+> **快速交接与红线**：请见根目录 [`AGENTS.md`](../AGENTS.md)；五层提示词包规范见 [`prompts/README.md`](../prompts/README.md)。
 
 ---
 
 ## 1. 设计目标与反目标
 
 ### 1.1 设计目标
-1. **去工具化与强拟人**：既不承担助手职责，也不承担迎合式情感陪伴；表现得像一个活在 QQ 群和私聊里的普通群友——有作息节律、会潜水、会连发短句、会串群吃瓜、会忘事、会突然想起旧梗。
-2. **低成本下的高思考上限**：通过消息蓄水池与节律唤醒大幅减少无效 LLM 调用，将算力和 Token 预算集中用于**少数高密度的深度思考回合**（长上下文理解 + 思维链 CoT + 多步 Tool Calling + 跨会话决策）。
-3. **有限视界与真实记忆边界**：模拟人类视野与记忆的自然衰减（近景原文 → 中景模糊速览 → 远景翻不到/遗忘），防止高频群聊冲垮注意力。
-4. **轻量与源码级可扩展**：纯 Python `asyncio` + 单文件 SQLite（WAL），零外部重型中间件；不引入复杂插件规范与社区脚手架，通过极简代码抽象（`Capability` / `Tool` / `Skill`）实现快速实验与扩展。
-5. **与通讯层彻底解耦**：主协议直连 LuckyLilliaBot（OneBot v11 反向 WebSocket），同时内建 CLI 本地仿真器，支持零 QQ 风控的离线调试。
+1. **去工具化与强拟人**：既不承担客服/助手职责，也不做迎合式情感陪伴；表现得像一个活在 QQ 群和私聊里的普通群友——有作息节律、会潜水、会连发短句、会串群吃瓜、会忘事、会突然想起旧梗。
+2. **预算可控下的高思考上限**：平时普通消息静默入库，按节律与日/月 Token 预算在少数高思考密度回合集中投入算力（场景化思考档位 + 滚动 Compact + 多步并发 Tool Calling + 跨会话决策）。
+3. **有限视界与真实记忆边界**：近景原文 → 中景模糊速览 → 远景“翻不到”，且严守**所见即所记（Observed-Only）**，未看过的刷屏消息绝不进入长期记忆。
+4. **轻量与零重型依赖**：纯 Python `asyncio` + 单文件 SQLite WAL（仅依赖 `httpx` 与 `websockets`），常驻内存约 `16–40 MB`，适合 3–4 GiB 轻量云主机。
+5. **通讯解耦与可观测**：直连 LuckyLilliaBot（OneBot v11 反向 WebSocket），内建离线 CLI 仿真器（`--sim`）与纯标准库四台 WebUI。
 
 ### 1.2 明确的反目标（Non-Goals）
-- 不做大而全的多平台 Bot 聚合框架（不与 AstrBot / NoneBot2 竞争平台生态）。
-- 不依赖重型独立向量库/图数据库（如 Milvus / Neo4j），确保在 3–4 GB 内存的轻量云主机上常驻内存 < 100 MB。
-- 不追求“全知全能的聊天记录检索机”——机器人**没看过的消息不进入长期记忆**，太久远的原文**刻意限制为翻不到**。
+- 不做大而全的多平台聚合框架或重型插件生态（扩展集中在 `prompts/` 五层包、轻量 `skills/*.md` 与源码级 `Capability`）。
+- 不引入 Milvus / Neo4j / Redis / 本地大尺寸 Embedding 模型。
+- 不追求全知全能的历史搜索机，也不引入复杂的群间/私聊人格隔离分支。
 
 ---
 
@@ -29,242 +29,207 @@ KatBot 严格以异步事件总线为界，划分为 **Plane 1（世界底座与
 ```mermaid
 flowchart TB
     subgraph P1["Plane 1：底座与能力层（常驻异步 I/O，永不阻塞于大脑推理）"]
-        Transport["Transport\nOneBot v11 反向 WS / MockTransport"]
-        LLM["LLM Gateway\n多模型路由 (main / skim / memory)"]
-        MsgStore["Message & Inbox Store\nSQLite 全量消息流 + 游标 + 速览缓存"]
-        MemSys["Memory System\n短期交接 + 长期记忆(FTS5) + 计划 + 随机联想"]
-        SkillSys["Skill System\n渐进式披露 (索引 → 按需加载)"]
-        Caps["Capabilities\n源码级小型扩展能力"]
-        Broker["Tool Registry & Broker\n统一工具抽象、动态挂载与护栏"]
+        Transport["Transport & QQ Faces (OneBot v11 WS / Mock)"]
+        Outbox["PacedOutbox (同群错峰 · 跨群并发异步出站)"]
+        LLM["LLM Gateway & Thinking Router (main / skim / memory / embedding)"]
+        Store["SQLite WAL Store (消息流 / 游标 / 记忆 / 档案 / 账本 / 审计)"]
+        BotState["BotState 统一状态门面 (交接 / 中期池 / 长期记忆 / 人物 / 节律规划 / 控制台)"]
+        Prompts["PromptManager & SubagentRegistry (五层提示词包 + 4 子代理)"]
+        Skills["SkillManager & Capabilities (按需 Skill + 源码扩展)"]
+        Broker["ToolBroker (12 核心工具 + 动态工具挂载与护栏)"]
+        WebUI["四台 WebUI (监控 / 配置 / 提示词工坊 / 调试台)"]
     end
 
-    Bus(("Async Event Bus\nWakeSignal / ChatMessageEvent\nSessionClosedEvent / PendingNotice"))
+    Bus(("AsyncEventBus\nWakeSignal / NewMessageEvent\nSessionClosedEvent / PendingNotice"))
 
-    subgraph P2["Plane 2：调度与认知会话层（单意识周期调度）"]
-        Rhythm["Rhythm Engine\nACTIVE / RESTING / SLEEPING 状态机"]
-        Sched["Scheduler\n心跳 + @ / 管理员 / 计划 / Hook 唤醒源"]
-        Ctx["Wake Context Builder\n人设 + 交接备忘 + 最后5-10句原文 + 联想 + 红点"]
-        Sess["Agent Session Runner\n单一 Think-Act 循环 + listen_chat 连聊 + 软/硬退出"]
+    subgraph P2["Plane 2：调度与认知会话层（单意识锁内运行）"]
+        Planner["RhythmState & RhythmPlanner (ACTIVE / RESTING / SLEEPING + 预算排期)"]
+        Policy["SessionPolicy (8 唤醒源 × 3 节律唯一策略源)"]
+        Sched["CognitiveScheduler (单意识锁 / @门控 / PendingNotice / 夜间整理调度)"]
+        Ctx["WakeContextBuilder (多群批预览 + 在场人物 + 混合 RAG + 交接尾巴)"]
+        Sess["AgentSessionRunner (定长 4 消息滚动 Compact + 并发只读工具 + 软硬退场)"]
     end
 
-    Transport -->|"1. 原始消息毫秒级入库"| MsgStore
-    Transport -->|"2. 投递轻量信号"| Bus
-    MemSys -->|"计划到点触发"| Bus
+    Transport -->|"1. 毫秒级落盘"| Store
+    Transport -->|"2. 轻量信号"| Bus
+    BotState -->|"计划到点 / 主动话题"| Bus
     Bus -->|"异步唤醒"| Sched
-    Sched <--> Rhythm
+    Sched <--> Planner
+    Sched --> Policy
     Sched -->|"单意识锁内启动"| Sess
     Sess --> Ctx
-    Sess <-->|"一切读写发查统一经 Tool"| Broker
-    Broker --> Transport
-    Broker --> MsgStore
-    Broker --> MemSys
-    Broker --> SkillSys
-    Broker --> Caps
-    Sess <-->|"推理 / CoT"| LLM
-    Sess -.->|"SessionClosedEvent\n仅携带本轮实际观察区间"| Bus
-    Bus -.->|"异步后台记忆巩固"| MemSys
+    Ctx --> Prompts
+    Ctx --> BotState
+    Sess <-->|"一切读写发查经 Tool"| Broker
+    Broker --> Outbox
+    Outbox --> Transport
+    Broker --> Store
+    Broker --> BotState
+    Broker --> Skills
+    Sess <-->|"推理 / 场景思考档位"| LLM
+    Sess -.->|"SessionClosedEvent (ObservedSpan)"| Bus
+    Bus -.->|"入队睡眠整理 / 熟络度演进"| BotState
+    WebUI <--> BotState
+    WebUI <--> Prompts
 ```
 
 ### 双平面异步契约
 | 交互方向 | 通道 | 特性与约束 |
 | :--- | :--- | :--- |
-| **Plane 1 → Plane 2** | `AsyncEventBus`（`WakeSignal` / `NewMessageEvent`） | **Fire-and-Forget**。通讯层把消息落盘 SQLite 后立刻投递轻量事件并返回，绝不等待大模型推理。 |
-| **Plane 2 → Plane 1** | `ToolBroker.execute(name, args, session_ctx)` | Session 层**零直接依赖** OneBot/SQLite/Skill 实现细节；所有读、写、查、发动作全部经中间层注册为标准 Tool。 |
-| **Plane 2 → Plane 1（退场）** | `SessionClosedEvent` | Session 结束时只同步写极轻的 Handoff 交接数据，立即释放单意识锁；重型记忆提取由 Plane 1 后台异步执行。 |
+| **Plane 1 → Plane 2** | `AsyncEventBus`（`WakeSignal` / `NewMessageEvent`） | **Fire-and-Forget**。收包繁忙时有界排队，落盘 SQLite 后立刻投递轻量事件，绝不阻塞于 LLM 推理。 |
+| **Plane 2 → Plane 1** | `ToolBroker.execute(name, args, ctx)` | Session 层不直接耦合 OneBot 或 SQLite 细节；发信批量包交由 `PacedOutbox` 异步发射，立刻释放单意识锁。 |
+| **Plane 2 → Plane 1（退场）** | `SessionClosedEvent` | 同步写入轻量交接与中期笔记（`notes`），记录本轮 `ObservedSpan` 进睡眠整理队列并做 0-Token 熟络度演进；重型长期记忆巩固延后至夜间 `SLEEPING` 统一执行。 |
 
 ---
 
 ## 3. 核心机制详细设计
 
-### 3.1 节律状态机与唤醒调度（`runtime/rhythm.py` & `runtime/scheduler.py`）
+### 3.1 第一性原理预算与滚动节律规划（`state/planner.py`, `state/energy.py`, `runtime/rhythm.py`）
 
-机器人具备三个自然节律状态，而非固定轮询定时器：
+机器人具备三个自然节律状态（`ACTIVE` / `RESTING` / `SLEEPING`），由 **`VariantCostEstimator` + `RhythmPlanner`** 驱动而非固定轮询或旧版虚拟电量：
 
 ```mermaid
 stateDiagram-v2
     [*] --> RESTING
-    SLEEPING --> ACTIVE : 管理员私聊 / 强唤醒
     SLEEPING --> RESTING : 到达白天基线时段
-    RESTING --> ACTIVE : 被 @ / 管理员私聊 / 醒来后主动发言 / 计划到点
-    RESTING --> SLEEPING : 进入深夜时段且长时间无互动
-    ACTIVE --> RESTING : 连续空闲超时 (如 2~5 分钟无新互动)
+    SLEEPING --> ACTIVE : 管理员 / 特殊强唤醒
+    RESTING --> ACTIVE : ACTIVE_ARMED 蓄势点火 / 自主 enter_active / 调试强切
+    ACTIVE --> RESTING : 波次额度耗尽 / 冷场退出 / 主动退回休息
+    RESTING --> SLEEPING : 进入深夜静默窗口（每日至多触发 1 次 sleep_consolidate）
 ```
 
-- **L0 零 Token 心跳**：
-  - `ACTIVE`：每 `5–10` 秒（带随机抖动）执行一次纯代码巡检；仅当存在未读消息且通过自然防抖窗口（如最新消息已静默 `2–4` 秒）时才唤醒 Session。
-  - `RESTING`：每 `2–10` 分钟（随机抖动）巡检一次。
-  - `SLEEPING`：深夜低频巡检（如 `20–60` 分钟），默认仅响应管理员或明确配置的强唤醒。
-- **单意识模型（Single Active Session）与旁路提醒**：
-  - 全局同一时刻最多只存在 **1 个活跃 Agent Session**，避免并行意识往同一群发冲突回复。
-  - 若 Session 运行期间收到新的高优先级触发器（如管理员私聊、另一群被 `@`），调度器不新建第二个 Session，而是：
-    1. 将其写入 `PendingNotice` 队列，附加到当前 Session 下一轮 `tool_result` 末尾；
-    2. 若当前 Session 正处于 `listen_chat` 挂起等待中，立即中断等待并将提醒交由当前 Session 自行决断（先收尾当前聊天还是立刻切群）。
+1. **两层变体单耗估算（`VariantCostEstimator`）**：
+   - 静态层：实时测算当前激活提示词包与工具 Schema 的底盘 Token；
+   - 动态层：针对 5 类标准变体（`rest_peek`、`rest_light`、`direct_call`、`active_turn`、`sleep_consolidate`）做在线 Winsorize EMA 自校准，结果可通过 `[calibration].variants_json` 随配置包共享，实现同模型新实例免磨合冷启动。
+2. **星期/时段加权日预算与自然月硬护栏**：
+   - 按本地自然月总预算与剩余天数动态计算今日可用额度（支持周末权重如 `1.5x` 与昼夜分时段活跃密度权重），安静日结余 100% 滚入剩余月池；
+   - 月度硬限额按已入账等效 Token 严格执行，触顶后**不豁免管理员**，阻止新付费调用。
+3. **会话后滚动规划（`RhythmPlanner`）**：
+   - 将 **活跃波次（`ActiveBoutEnvelope`）** 与单轮 **Session Turn** 解耦；
+   - 支持 `ACTIVE_ARMED` 0-Token 蓄势点火（有新聊天才真正消耗波次）、冷场假启动保护以及 `RESTING` 轻巡检通过 `enter_active` 提前兑换波次；
+   - 配合死区心情控制器（`MoodTracker`）、群/用户预期性价比（`ROIStateManager`）、0-Token 泊松主动挑话题（`ProactiveTopicManager`）与热投喂（`token_feeds`）。
 
 ---
 
-### 3.2 Agent Session 生命周期与连续专注对话（`runtime/session.py`）
+### 3.2 统一会话策略、多群批唤醒与滚动 Compact（`runtime/policy.py`, `context.py`, `session.py`）
 
-每次被唤醒创建一个独立生命周期的 `AgentSession`：
-
-1. **Wake（醒来注入）**：
-   - **System Prompt（高稳定性，最大化命中 Prefix KV Cache）**：角色人格、去工具化行为准则（不允许说“根据记忆库/已记录”、允许沉默潜水、发消息简短口语）。
-   - **Initial User Observation（醒来脑内快照）**：
-     - 唤醒原因与当前时间节律（如 `周三 15:10 · 常规心跳` 或 `在 [测试群] 被 [阿明] @ 了`）；
-     - **上一世短期交接备忘**（`short_term_memo`，50–100 字宏观状态）；
-     - **最后 5–10 句原文直接引用**（`recent_verbatim_tail`，自动从上一世最后聚焦会话提取，原汁原味保留语感、心情与对话主题）；
-     - **计划栈**（`plans`，待办/未完意图）；
-     - **随机联想**（`serendipity_sparks`，非紧急唤醒时由纯代码加权随机抽样 1–2 条旧记忆碎片，零额外 LLM 成本）；
-     - **极简未读红点栏**（仅列会话名与未读数，不直接展开正文）；
-     - **Skill 目录索引**（每个 Skill 仅一行名称与触发简介）。
-2. **Think-Act 单一主循环**：
-   - 模型输出文本/Reasoning 内容**仅作为内部思维链（CoT）记录，永不直接发往 QQ**；
-   - 一切外部行为（读群、翻历史、速览、查记忆、发消息、贴表情、戳一戳、载入 Skill、等待回复、退场）全部通过 Tool Calling 完成。
-3. **连续专注对话模式（`listen_chat` Tool）**：
-   - 当机器人认为当前对话连续性重要时，不退出 Session，而是调用 `listen_chat(chat_id, max_wait_sec=30)`；
-   - 工具内部异步等待该 `chat_id` 的新消息到达，收到首条后叠加 `2–4` 秒短防抖聚合连发短句，直接作为 `tool_result` 返回给**当前同一个 Session**；
-   - 整个连续聊天过程保持同一上下文与 100% KV Cache 命中，直到模型主动调用 `close_session`、切去别的群、等待超时或触发程序退出护栏。
-4. **两段式优雅退场（Soft Prompt → Hard Close）**：
-   - 每个 Session 受三项预算约束：`max_duration`、`max_steps`、`max_messages_sent`。
-   - 达到 **85% 预算** 时，向 `tool_result` 注入温和倦意提示，让机器人自然收尾并调用 `close_session`；
-   - 达到 **100% 预算** 仍未退出时，运行时强制收尾并生成兜底交接状态。
-5. **Close 交接与异步沉淀**：
-   - 同步写入新的 `short_term_memo`、更新 `plans`、自动截取最后聚焦会话的最后 `5–10` 句原文存为下一世 `recent_verbatim_tail`；
-   - 释放单意识锁，并根据 `next_wake_hint` 微调节律；
-   - 异步发射 `SessionClosedEvent(observed_spans=...)`，供记忆系统在后台巩固长期记忆。
+1. **单一事实来源 `SessionPolicy`**：
+   - 收口全部 8 种 `WakeReason`（`HEARTBEAT` / `AT_BOT` / `ADMIN_MESSAGE` / `SPECIAL_PRIVATE` / `PLAN_DUE` / `PROACTIVE_TOPIC` / `ACTIVE_CYCLE` / `CUSTOM_HOOK`）× 3 种节律的视野规模、单发/批量发信配额、最大步数/时长/Token 软硬帽以及两段式唤醒引导语。
+   - `ACTIVE` 正常收尾省略 `next_mode` 时默认维持 `active`；单意识锁内运行期间的高优新事件写入 `PendingNotice` 并可打断 `listen_chat` 等待。
+2. **多群并发批唤醒（`WakeContextBuilder`）**：
+   - 最多并行展开 3 个高优未读会话（单群 10 条/900 字、总字数 1,600 硬帽），每条消息附 `[m1]..[mN]` 局部精确引用句柄与该群最近一次互动锚点；未展开红点附末尾 1–2 句扫视摘要；
+   - 底部合并注入统一在场人物印象档案、0-Embedding 在场人物标签记忆直查（与中期池去重）、以及高阈值混合 RAG 预浮现（`touch=False`、短超时降级）。
+3. **定长 4 消息滚动 Compact 与单步真并发**：
+   - Session 主循环采用固定 4 消息滚动工作记忆（$O(N)$，不随步数线性膨胀上下文），兼顾 Prefix KV Cache 命中率；
+   - 单步内多个只读工具（含 `read_chat(chat_ids=[...])`）经 `asyncio.gather` 真并发执行；
+   - `listen_chat` 保持双轨硬限次（群聊 1 次 / 私聊 3 次）防退化为逐条轮询；
+   - 思考期过时检查默认阈值 `35` 条（可设为 `0` 关闭，带 `reply_to` 引用豁免）。
 
 ---
 
-### 3.3 视野分辨率衰减模型与相对坐标工具（`tools/builtin_chat.py`）
+### 3.3 视野分辨率、出站队列与双向 QQ 表情（`tools/builtin_chat.py`, `transport/`）
 
-机器人访问聊天消息时，底层为每个 Session 维护一份隐式 **视口指针（Viewport）**，彻底屏蔽数据库 `msg_id`，全部采用**相对坐标**与**时间锚点**：
-
-| 分辨率层级 | 判定边界（默认可配） | 工具返回行为 |
+| 视野层级 | 判定边界（默认可配） | 工具行为 |
 | :--- | :--- | :--- |
-| **近景层（Near）** | 进群默认返回最新 `8` 条（可配 `5–10`）；往上翻屏在最近 `60` 条且 `2` 小时内 | **高清原文直接引用**（保留完整语气、昵称、相对时间） |
-| **中景层（Mid）** | 更早的积压未读，或 `60–400` 条 / `2 小时–3 天` 内的消息 | 调用独立轻量 **Skim Subagent** 生成 2–4 句口语化模糊印象（附 SQLite 区间缓存，不把几十条原文塞进主大脑） |
-| **远景界（Far）** | 超过 `400` 条或 `3 天` 之前 | **硬截断**，直接返回拟人化提示：*“太往前了，划了半天翻不到，也想不起来具体说过啥了。”* |
+| **近景层（Near）** | 进群默认最新 `8–10` 条；上翻在最近 `60` 条且 `2` 小时内 | 高清原文引用，附相对时间与固定称呼 |
+| **中景层（Mid）** | 更早未读，或 `60–400` 条 / `2 小时–3 天` 内 | 调用 `skim_chat` 子代理生成口语化模糊印象（`skim_cache` 区间缓存） |
+| **远景界（Far）** | 超过 `400` 条或 `3 天` 之前 | 硬截断返回“翻不到/想不起来” |
 
-核心消息视野工具：
-- `open_chat(chat_id)`：进入会话，默认显示底部最新 `8` 条原文，并提示前面还积压多少条更早未读；同时将该会话未读红点清零（推进 `read_cursor`），并登记已观察区间。
-- `scroll_up(chat_id, steps=1)`：将当前视口相对向上滑动 `steps` 屏（无需模型自己算条数或记 ID）；跨出近景层时提示改用速览，撞到远景界时直接返回“翻不到”。
-- `skim_chat(chat_id, target="earlier_unread")`：驱动 **Skim Subagent** 速览积压未读或按相对时间锚点（如 `"30分钟前"`、`"2小时前"`、`"昨晚"`、`"昨天下午"`）查找某时刻附近对话的模糊印象；超过远景界直接返回“翻不到”。
-- `glance_keyword(chat_id, keyword)`：仅在近/中景边界内粗略搜索最近提及，搜不到远古消息。
+- **路由安全与 `PacedOutbox`**：发信必须可唯一定位会话（群与好友同号须带前缀）；`send_message` 支持单发、批量包与 `and_close=true`；批量包提交至 Plane 1 `PacedOutbox` 按拟人节拍同群错峰、跨群并发发射，真实送达后才落盘并记录互动锚点，默认关闭刷屏截断且绝不腰斩已开始的连发气泡。
+- **双向 QQ 表情（`transport/qq_faces.py`）**：覆盖 240+ QQ 系统小黄脸静态表与同义词，入站 0 成本解析小黄脸/`mface`/引用/合并转发（懒拉取缓存），出站自动将 `[表情:名称]` 转回 OneBot `face` 消息段。
 
 ---
 
-### 3.4 记忆系统与“所见即所记”原则（`memory/manager.py`）
+### 3.4 昼夜双轨主观记忆与人物档案（`state/short_term.py`, `plans.py`, `long_term.py`, `people.py`）
 
-1. **所见即所记（Observed-Only Memory）**：
-   - 只有在本轮 Session 中被机器人**实际看过原文**（`open_chat` / `scroll_up` / `listen_chat`）或**速览过**（`skim_chat`）的消息区间（`ObservedSpan`），才会被送入后台异步记忆巩固。跳过没看的凌晨刷屏不会神奇地出现在机器人的记忆里。
-2. **统一轻量记忆池（不做复杂私聊隔离）**：
-   - `user:<uid>`：跨会话跟随某个人的印象与偏好；
-   - `group:<gid>`：群内公共梗、共识与群氛围；
-   - `self`：机器人自身的经历与自我一致性；
-   - 统一归入同一召回与随机联想池，降低系统复杂度并方便未来各类小扩展直接复用记忆接口。
-3. **检索与遗忘**：
-   - 混合本地检索：SQLite **FTS5（中文 unigram+bigram）** + 可选远程 **Embedding（SQLite `float32 BLOB` + 内存余弦相似度）** → **RRF 融合** + 综合评分：
-     $$\text{score} = w_{\text{rel}} \cdot \text{relevance} + w_{\text{imp}} \cdot \text{importance} \cdot \exp\left(-\frac{\Delta t}{\tau \cdot (1 + \alpha \ln(1 + c))}\right)$$
-     （其中 $c$ 为命中强化次数，$\tau$ 由记忆类型决定半衰期；若未配置 Embedding 或接口超时，自动静默降级为纯 FTS5）。
-   - 被召回命中时自动刷新 `last_accessed_at` 与 `access_count`；休息期定期将低分过期记忆软归档。
-4. **随机联想（Serendipity Spark）**：
-   - 纯代码在非紧急心跳醒来时，从活跃长期记忆中按“近期微加权 + 趣味/重要度”随机抽样 1–2 条注入 Wake Context，不消耗额外 LLM 调用。
+1. **四层记忆闭环**：
+   - **短期交接（`HandoffState`）**：上一世简短备忘 + 最后聚焦会话的 5–10 句真实原文尾巴（`verbatim_tail`）。
+   - **优先级衰减中期记忆池（`plans` / `notes`）**：默认 8 条 / 320 字，`low/mid/high` 三档半衰期衰减，保护未到点定时提醒，支持 `boost` 续火、`replace` 去重及双条件自动晋升长期记忆；集成在 `close_session` 与 `send_message(..., and_close=true)` 的 `notes` 参数中实现 0 额外步数维护。
+   - **白天主观人物印象（`notes.people`）+ 客观熟络度演进**：主模型白天可用自身人格直接微调人物印象与好感，`陌生→眼熟→熟络` 由程序按互动记录 0-Token 自动演进；同时记录 `ObservedSpan` 至 `sleep_consolidation_queue`。
+   - **长期记忆库（`memories`）+ 夜间全局整理（`sleep_consolidate`）**：统一池（`user` / `group` / `self`），CJK unigram+bigram FTS5 + `float32 BLOB` 余弦相似度 RRF 融合 + 艾宾浩斯遗忘强化；多人物标签（`memory_person_tags`）锚定底层 `user_id` 改名零滞后同步；夜间进入 `SLEEPING` 后每日至多执行 1 次全局单阶段睡眠整理（亦可由 WebUI 调试台或 `katbot memory consolidate` 手动触发）。
+2. **人物命名与 `@`/私聊对称门控（`PeopleStateManager`）**：
+   - 首次见到某 QQ 号时 0-Token 优先以 QQ 昵称分配全局唯一 `canonical_name`（撞名附初识群简称或“私聊”），支持 `rename_person` 改外号；
+   - 全身份层级「私聊 == 群内 `@`」对称；开发者与特殊私聊 100% 豁免，普通群友基础响应率 `0.70`（上限 `0.95`），叠加熟络度三档倍率（`0.85x / 1.00x / 1.15x`）、频率负反馈、好感指数与 ROI 因子；冷却按会话独立且不拦截运行中 Session 的 `PendingNotice`。
 
 ---
 
-### 3.5 Skill 系统与源码级可扩展性（`skills/` & `capabilities/`）
+### 3.5 五层提示词包、子代理与场景思考档位（`prompts/`, `subagents/`, `llm/thinking.py`）
 
-- **渐进式披露 Skill（`skills/*.md`）**：
-  - 每个 Markdown Skill 文件用顶部元数据声明 `name`、`description`、`tools`（可选绑定工具名）；
-  - Wake 开头只放一行目录；只有当模型调用 `load_skill(name)` 后，才将正文指引返回并把该 Skill 专属工具**动态挂载到当前 Session 的活跃工具集**中，Session 结束自动卸载，保持常驻工具永远精简（约 8–10 个）。
-- **源码级 Capability 扩展（`capabilities/base.py`）**：
-  - 只需继承 `Capability` 并实现任意子集方法（`tools()`、`on_message()`、`build_wake_blocks()`、`on_rest_tick()`），在启动入口列表注册即可生效，无复杂插件打包或发现协议。
+- **五层正交结构**：`persona/`（性格与口吻）· `harness/`（运行时机制与醒来指引）· `tools/overrides.toml`（工具与参数文案无侵入覆写）· `state/`（身心状态块）· `context/`（动态观察装配）+ `subagents/`（`skim_chat`、`sleep_consolidate`、`memory_extract`、`memory_dedup`）。
+- 支持 `pack.toml` 多级 `extends`、`{other.md}` / `{Basic/...}` 显式跨包引用、`{{#if}}` 条件块、循环检测、热重载与缺文件内置兜底。
+- **场景思考档位（`katbot/llm/thinking.py`）**：统一按场景配置 `off/minimal/low/medium/high`（主对话基准 `low`，`active` / `multi_chat` / `sleep_consolidate` 自动升 `medium`，`skim` / `memory_consolidate` 默认 `off`），按模型族映射 `thinking_budget` 或 `reasoning_effort`；模型路由 `enable_thinking=false` 为硬总闸。
 
-### 3.6 包式可组合提示词体系与多源模型路由（`prompts/` & `config.py`）
+---
 
-- **Prompt Pack 包式继承体系（`prompts/Basic/` + 扩展包）**：
-  - `prompts/Basic/` 为完整基础包，包含 `system.md`、`personas/`、`rules/`、`subagents/`、`runtime/` 全部模块；
-  - 新人格只需新建扩展包目录（如 `prompts/SleepyCat/`）并仅覆写需要修改的文件（甚至只需 1 个 `personas/persona.md`），未写的所有文件自动沿继承链（支持可选 `pack.toml` 多级 `extends`）回退到 `Basic`；
-  - 包内普通引用（如 `{personas/persona.md}`）按激活包继承链解析；显式跨包引用（如 `{Basic/rules/behavior_guidelines.md}` 或 `{@Basic/...}`）直达目标包，支持同名文件“继承 `Basic` 并追加规则”（`super()` 模式）且零循环冲突。
-- **Provider 源定义 + 独立 `models.toml`（防密钥泄露）**：
-  - 将各服务商/中转站的 `api_base`、`api_key` / `api_key_env` 与 `timeout_sec` 独立存放在 `models.toml`（已加入 `.gitignore`，仓库仅保留 `models.example.toml` 模板）；
-  - `config.toml` 中通过 `[llm].models_file = "models.toml"` 加载，并让 `[llm.main]`、`[llm.skim]`、`[llm.memory]` 与可选的 `[llm.embedding]` 按 `source = "<name>"` 引用，彻底分离敏感密钥与常规行为配置。
+### 3.6 工具系统、Skill 与内置四台 WebUI（`tools/`, `skills/`, `webui/`）
+
+- **工具与 Skill**：12 个常驻核心工具（`read_chat`、`glance_keyword`、`send_message`、`react_or_poke`、`listen_chat`、`close_session`、`load_skill`、`memory`、`note_impression`、`check_person`、`update_person_impression`、`rename_person`），配合 `skills/*.md` 渐进式披露按需解锁专属工具（如 `casual_games` → `roll_or_pick`）以及 `Capability` 源码扩展。
+- **内置四台 WebUI（`127.0.0.1:3090`，零第三方框架，内置同源 + `X-KatBot-CSRF` 校验）**：
+  1. **监控台**：总览与预算排期推演、24h/7d 用量与思考归因分析、长期记忆浏览与同源 RAG 检索（单条作废/硬删、`POST /api/memories/purge_person`、`POST /api/memories/purge_all`）、用户画像与 `@` 门控拆解、会话与游标、实时 CoT/Tool 轨迹；
+  2. **配置台**：热改配置并持久化至 `<data_dir>/runtime_config.toml`、脱敏配置包管理、v3 状态包导出与原子恢复；
+  3. **提示词工坊（`prompt_routes.py`）**：五层文件树在线编辑、引用 DAG 与变量透视、Tools/Skills 编辑、Subagents 管理、只读全量场景模拟器与双包 Unified Diff；
+  4. **调试台（`console_routes.py`）**：统一经 `DeveloperConsoleManager` 干预心情/月额度/节律/活跃波次/睡眠整理/单条记忆与人物档案/分项批量清空全部 RAG 长期记忆与人物档案、发送可撤销 `Console Message` 并记录 `console_events` 审计日志。
 
 ---
 
 ## 4. 数据存储设计（SQLite WAL 单文件）
 
-单文件 `data/katbot.db` 承载全部持久态：
+单文件 `data/katbot.db` 承载全部持久态，启动时自动执行向前列/索引迁移：
 
 | 表名 | 用途 | 关键字段 |
 | :--- | :--- | :--- |
-| `chats` | 会话元信息 | `chat_id (PK)`, `chat_type (group/private)`, `name`, `last_active_at`, `status (active/left)` |
-| `messages` | 全量 Append-Only 原始消息流 | `seq (PK AUTOINCREMENT)`, `chat_id`, `platform_msg_id`, `sender_id`, `sender_name`, `is_self`, `content`, `reply_to_seq`, `is_at_bot`, `created_at` |
+| `chats` | 会话元信息与互动锚点 | `chat_id (PK)`, `chat_type`, `name`, `last_active_at`, `status (active/left)`, `last_interaction_summary`, `last_interaction_at` |
+| `messages` | 全量 Append-Only 原始消息流 | `seq (PK AUTOINCREMENT)`, `chat_id`, `platform_msg_id`, `sender_id`, `sender_name`, `is_self`, `content`, `reply_to_seq`, `is_at_bot`, `created_at`, `raw_json` |
 | `chat_cursors` | 各会话未读红点游标 | `chat_id (PK)`, `last_read_seq`, `updated_at` |
-| `memories` | 长期记忆条目 | `id (PK)`, `scope_type`, `scope_id`, `category`, `content`, `keywords`, `embedding (BLOB float32)`, `importance`, `confidence`, `access_count`, `created_at`, `last_accessed_at`, `expires_at`, `status (active/invalidated/archived)` |
-| `memories_fts` | FTS5 虚拟全文索引表 | `content`, `keywords`（与 `memories` 同步维护） |
+| `memories` | 长期记忆条目（含向量） | `id (PK)`, `scope_type`, `scope_id`, `category`, `content`, `keywords`, `search_tokens`, `embedding (BLOB float32)`, `importance`, `confidence`, `access_count`, `created_at`, `last_accessed_at`, `expires_at`, `status` |
+| `memories_fts` | FTS5 虚拟全文索引表 | `search_tokens`（经触发器与 `memories` 同步，支持 CJK unigram+bigram） |
+| `memory_person_tags` | 长期记忆多人物锚定表 | `(memory_id, user_id)` 复合主键，改名零滞后同步 |
 | `skim_cache` | Skim Subagent 速览缓存 | `chat_id`, `start_seq`, `end_seq`, `impression`, `created_at` |
-| `plans` | 机器人自主计划/意图栈 | `id (PK)`, `content`, `due_at`, `chat_id`, `status (pending/done/cancelled)`, `created_at` |
-| `runtime_state` | 交接备忘与节律持久化 KV | `key (PK)`, `value_json`, `updated_at`（存 `handoff`, `rhythm_state` 等） |
+| `plans` | 中期记忆笔记板与定时提醒 | `id (PK)`, `content`, `due_at`, `chat_id`, `status`, `base_priority`, `priority_tier`, `last_boosted_at`, `boost_count`, `promoted_to_ltm`, `person_ids_json`, `created_at` |
+| `user_profiles` | 群成员个人印象档案 | `user_id (PK)`, `canonical_name (UNIQUE)`, `last_nickname`, `aliases_json`, `impression`, `familiarity`, `affinity`, `at_attempt_ts_json`, `at_success_ts_json`, `last_interaction_summary`, `first_seen_chat_id`, `first_seen_chat_name`, `updated_at` |
+| `runtime_state` | 运行态 KV 持久化 | `key (PK)`, `value_json`, `updated_at`（存 `handoff`、`last_wake`、`mood`、`cost_variants`、`rhythm_planner`、`proactive_state`、`sleep_consolidation_queue`、`sleep_consolidation_state` 等） |
+| `token_usage` | 细粒度 LLM 用量与思考归因账本 | `ts`, `day_key`, `role`, `model`, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `reasoning_tokens`, `effective_tokens`, `session_id`, `wake_reason`, `step_index`, `thinking_enabled`, `thinking_level`, `thinking_scene`, `compact_chars` |
+| `token_feeds` | 开发者热投喂记录 | `id`, `day_key`, `amount`, `mood_bonus`, `note`, `source`, `consumed_at`, `created_at` |
+| `roi_stats` | 群/用户预期性价比统计 | `entity_key (PK)`, `eff_n`, `pos_weight`, `neg_weight`, `ema_mood_delta`, `ema_cost`, `last_seen_at`, `updated_at` |
+| `console_events` | 开发者调试台审计与消息队列表 | `id (PK)`, `action`, `changes_json`, `console_message`, `notify_ai`, `source`, `created_at`, `consumed_at` |
 
 ---
 
-## 5. 目录结构
+## 5. 目录结构（v1.16.1）
 
 ```text
 KatBot/
-├── pyproject.toml              # 项目元信息与最小依赖定义
-├── config.example.toml         # 完整中文注释配置模板
-├── README.md                   # 快速上手、CLI 仿真与 LLBot 对接指南
+├── pyproject.toml              # 项目元信息与最小依赖（httpx / websockets）
+├── config.example.toml         # 行为、预算、思考与记忆配置模板
+├── models.example.toml         # 独立供应商密钥与定价模板（真实文件入 .gitignore）
+├── AGENTS.md                   # 开发者与 AI Agent 交接总览与不可违背红线
+├── README.md                   # 项目简介、快速上手与常用 CLI 命令
 ├── docs/
-│   └── ARCHITECTURE.md         # 本文档：完整架构设计说明
-├── prompts/                    # 包式可组合提示词目录（Basic 基础包 + 扩展包自动回退）
+│   └── ARCHITECTURE.md         # 本文档：v1.16.1 完整架构设计说明
+├── prompts/                    # 五层正交提示词包（Basic 基础包 + 扩展包）
 │   ├── README.md
-│   ├── Basic/                  # 完整基础包（system.md / personas / rules / subagents / runtime）
-│   └── SleepyCat/              # 示例人格扩展包（仅覆写 personas/persona.md，其余回退 Basic）
-├── skills/                     # Markdown 声明式 Skill 示例
-│   └── casual_games.md         # 示例 Skill：群里玩轻量抛硬币/抽签互动
+│   ├── Basic/                  # persona / harness / tools / state / context / subagents
+│   └── SleepyCat/              # 示例人格扩展包
+├── skills/                     # Markdown 声明式按需 Skill（含 casual_games.md）
 ├── katbot/
-│   ├── __init__.py
-│   ├── config.py               # TOML 配置加载（含 [prompts] 与 [llm.sources]）
-│   ├── prompts/                # 可组合提示词加载器（{other.md} 展开、循环检测、热重载）
+│   ├── __init__.py             # 版本号定义
+│   ├── config.py               # TOML 配置模型、预算校验与热覆写加载
+│   ├── config_packs.py         # 零密钥脱敏配置包继承、导入导出与校准先验
 │   ├── bus.py                  # Plane 1 // Plane 2 异步事件总线
-│   ├── app.py                  # 顶层装配器（组装双平面并管理启停）
-│   ├── main.py                 # 正式启动入口（支持 --config / --sim）
-│   ├── cli_sim.py              # 本地交互式 CLI 仿真器（离线测试节律/连聊/视野/记忆）
-│   ├── store/
-│   │   ├── models.py           # 核心领域模型（Message/WakeSignal/MemoryItem/Handoff 等）
-│   │   └── db.py               # SQLite WAL 存储实现（含 FTS5 与区间查询）
-│   ├── transport/
-│   │   ├── base.py             # 通讯层抽象基类
-│   │   ├── onebot_ws.py        # OneBot v11 反向 WebSocket 服务端（直连 LuckyLilliaBot）
-│   │   └── mock.py             # 本地仿真/单测用 MockTransport
-│   ├── llm/
-│   │   ├── base.py             # 统一 LLM 接口与数据结构
-│   │   ├── openai_client.py    # OpenAI-Compatible 异步客户端（支持多模型路由）
-│   │   └── mock_llm.py         # 离线仿真/单测用脚本化 MockLLMClient
-│   ├── memory/
-│   │   └── manager.py          # 短期交接、长期记忆检索/衰减、随机联想与后台异步巩固
-│   ├── skills/
-│   │   └── manager.py          # 渐进式披露 Skill 加载器
-│   ├── tools/
-│   │   ├── registry.py         # 中间层 Tool Registry & Broker（常驻/动态两级挂载）
-│   │   ├── builtin_chat.py     # 视野工具(open/scroll/skim/glance) + 发消息 + listen_chat + close_session
-│   │   └── builtin_memory.py   # recall_memory / note_impression / manage_plan / load_skill
-│   ├── capabilities/
-│   │   ├── base.py             # 源码级极简 Capability 扩展基类
-│   │   └── fun_dice.py         # 示例源码扩展：抽签/抛硬币/随机数（配合 Skill 按需挂载）
-│   └── runtime/
-│       ├── rhythm.py           # ACTIVE / RESTING / SLEEPING 节律状态机
-│       ├── scheduler.py        # 唤醒调度器（单意识锁、旁路提醒、休息期维护）
-│       ├── context.py          # Wake Context 组装与拟人行为 Prompt
-│       └── session.py          # Agent Session 统一主循环、预算软硬退出与观察区间追踪
-└── tests/
-    └── test_katbot_core.py     # 端到端异步测试（双平面解耦、三层视野、连聊、记忆、节律）
+│   ├── app.py                  # 顶层装配器（组装双平面、WebUI 与启停）
+│   ├── main.py                 # CLI 启动与子命令入口（feed/state/config/console/memory）
+│   ├── cli_sim.py              # 本地交互式 CLI 仿真器（--sim / --real-llm）
+│   ├── store/                  # SQLite WAL 存储（db.py）与核心领域模型（models.py）
+│   ├── transport/              # OneBot v11 WS、PacedOutbox、双向 QQ 表情、MockTransport
+│   ├── llm/                    # OpenAI-Compatible 客户端、场景思考路由（thinking.py）、MockLLM
+│   ├── state/                  # BotState 统一状态域（planner/energy/psyche/short_term/plans/
+│   │                           #   long_term/people/proactive/roi/console/tools/cli）
+│   ├── prompts/                # 五层包加载器（manager.py）、目录元数据（catalog.py）、场景预览（preview.py）
+│   ├── subagents/              # SubagentRegistry 统一注册与提示词绑定
+│   ├── skills/                 # 渐进式披露 Skill 管理器
+│   ├── tools/                  # ToolBroker 与 12 核心内置工具（builtin_chat / builtin_memory）
+│   ├── capabilities/           # 源码级极简 Capability 扩展基类与示例（fun_dice.py）
+│   ├── runtime/                # SessionPolicy、Rhythm、Scheduler、WakeContextBuilder、SessionRunner
+│   └── webui/                  # 纯 asyncio 四台 WebUI（server / console_routes / prompt_routes / dashboard.html）
+└── tests/                      # 20 个按领域拆分的离线自动化测试模块（131 项用例）
 ```
-
----
-
-## 6. 版本基线与演进路线
-
-- **`v1.0.0` 初版**实现了双平面、单 Session、分辨率视野、所见即所记与离线仿真。本文保留该版的设计和示例数值，不作为当前发布清单。
-- **当前版本与使用约束**见 [`README.md`](../README.md)，维护与演进计划见 [`AGENTS.md`](../AGENTS.md)。
