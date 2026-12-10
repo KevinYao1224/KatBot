@@ -184,17 +184,30 @@ class WakeContextBuilder:
         if r_val == "active":
             heartbeat_desc = (
                 "活跃期巡检（当前处于 ACTIVE，单轮允许连续发言约 7-8 条并配合 listen_chat 持续连聊；"
-                "这轮聊完可在 close_session 中选 next_mode='rest' 退出活跃期，或选 'active_soon' 歇十几秒再来一轮）"
+                "支持多群批读/跨群错峰回复/贴表情与退场 notes 维护中期记忆池；"
+                "聊完可在 close_session 选 next_mode='rest' 退出活跃，或选 'active_soon' 歇十几秒再来一轮）"
+            )
+            direct_wake_guidance = (
+                "（优先回应主触发会话；既然已醒来且下方同步展开了其他未读群，也可顺手用同一套多群批读/跨群错峰回复/贴表情及退场 notes 维护中期记忆池；"
+                "当前处于 ACTIVE，单轮可发 7–8 条，私聊 1v1 或明确追问可按需 listen_chat）"
             )
         elif r_val == "sleeping":
             heartbeat_desc = (
                 "深夜休眠期迷迷糊糊瞥一眼手机（当前处于 SLEEPING，只看一眼直接潜水或极简回一句后选 next_mode='sleep'/'rest' 继续睡）"
             )
+            direct_wake_guidance = (
+                "（当前处于 SLEEPING，请优先简短回应主触发消息，有要记的事可顺手带 notes，完事选 next_mode='sleep'/'rest' 继续睡）"
+            )
         else:
             heartbeat_desc = (
                 "休息期上线刷群（与活跃期使用同一套多群批读/跨群错峰回复/顺手贴表情或戳一戳及退场 notes 维护中期记忆池能力，"
-                "仅单轮配额更紧[单群≤2/跨群≤4]、优先 1–2 步高效处理完后按 next_mode='rest' 回归休息节律；"
+                "仅单轮配额更紧[单群≤2/跨群≤4，纯轻互动不占文字配额]、优先 1–2 步高效处理完后按 next_mode='rest' 回归休息节律；"
                 "若真撞上想连续对聊的话题可带 enter_active=true 或 next_mode='active'/'active_soon' 转入活跃）"
+            )
+            direct_wake_guidance = (
+                "（优先回应主触发会话；既然已醒来且下方同步展开了其他未读群，也可在同一轮用 send_message(messages=[...], and_close=true, notes={...}) "
+                "顺手跨群回句/贴表情并维护中期记忆池[单群≤2/跨群≤4，纯轻互动不占文字配额]；"
+                "私聊 1v1 期待立即续聊时可 listen_chat，否则完事按 next_mode='rest' 回归休息，想连聊可带 enter_active=true）"
             )
         reason_map = {
             WakeReason.HEARTBEAT: heartbeat_desc,
@@ -227,6 +240,8 @@ class WakeContextBuilder:
         reason_desc = reason_map.get(signal.reason, signal.reason.value)
         if signal.summary:
             reason_desc += f"（{signal.summary}）"
+        if signal.reason not in (WakeReason.HEARTBEAT, WakeReason.ACTIVE_CYCLE):
+            reason_desc += direct_wake_guidance
 
         # 开发者投喂特殊事件 + 源码扩展注入的额外状态块
         cleaned_extras: list[str] = []

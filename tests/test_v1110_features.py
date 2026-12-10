@@ -557,9 +557,11 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             await app.stop()
 
     async def test_7_unified_resting_preview_list_snippets_batch_read_and_concurrent_reads(self) -> None:
-        """验证非活跃/活跃视野一致化、空池提示、红点与 list 末尾消息预览、read_chat(chat_ids) 批量并发及同一步只读并发。"""
+        """验证非活跃/活跃视野一致化（含群@与私聊唤醒）、空池提示、红点与 list 末尾消息预览、read_chat(chat_ids) 批量并发及同一步只读并发。"""
         import asyncio
+        from katbot import __version__
 
+        self.assertEqual(__version__, "1.11.2")
         cfg = _make_v1110_config(self._tmp_dir / "t7", self._repo_root)
         self.assertEqual(cfg.horizon.wake_preview_messages, cfg.horizon.wake_preview_active_messages)
         self.assertEqual(cfg.horizon.wake_preview_max_chars, cfg.horizon.wake_preview_active_max_chars)
@@ -635,6 +637,36 @@ class V1110FeaturesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("最新:", obs)
             self.assertIn("群4消息第2条内容", obs)
             self.assertEqual(app.db.get_read_cursor("group:704"), 0)
+
+            # 1b. 验证群 @ 与私聊唤醒同样同步了多群展开、跨群批处理与退场 notes 引导
+            await transport.inject_message(
+                chat_id="private:8888",
+                chat_name="老朋友",
+                sender_id="8888",
+                sender_name="老朋友",
+                content="在吗，周末有空吗",
+                raw={"sender": {"nickname": "老朋友"}},
+            )
+            obs_at = await app.context_builder.build_wake_observation_async(
+                WakeSignal(reason=WakeReason.AT_BOT, priority=50, chat_id="group:701", meta={"sender_id": "u_1"})
+            )
+            self.assertIn("有人在群里直接 @ 了你", obs_at)
+            self.assertIn("顺手跨群回句/贴表情并维护中期记忆池", obs_at)
+            self.assertIn("测试群1", obs_at)
+            self.assertIn("测试群2", obs_at)
+
+            obs_dm = await app.context_builder.build_wake_observation_async(
+                WakeSignal(
+                    reason=WakeReason.AT_BOT,
+                    priority=50,
+                    chat_id="private:8888",
+                    meta={"sender_id": "8888", "is_private_dm": True},
+                )
+            )
+            self.assertIn("有人发来私聊找你", obs_dm)
+            self.assertIn("顺手跨群回句/贴表情并维护中期记忆池", obs_dm)
+            self.assertIn("老朋友", obs_dm)
+            self.assertIn("测试群1", obs_dm)
 
             # 2. 验证 read_chat(action="list") 附带各群最新消息预览，且不推进第 4 群游标
             ctx = ToolExecutionContext(session_id="s_batch")
