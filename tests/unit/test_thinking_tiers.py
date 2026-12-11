@@ -501,8 +501,10 @@ class ThinkingTiersTests(AsyncTestCase):
 
     def test_4_config_toml_and_pack_roundtrip(self) -> None:
         cfg_file = self._tmp_dir / "config.toml"
+        data_dir = (self._tmp_dir / "data_rt").as_posix()
         cfg_file.write_text(
-            """
+            f"""
+data_dir = "{data_dir}"
 [thinking]
 default = "low"
 resting_heartbeat = "off"
