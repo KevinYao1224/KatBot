@@ -60,7 +60,7 @@ async def smoke() -> None:
     try:
         assert app.webui is not None
         await app.webui.start()
-        async with httpx.AsyncClient(base_url=app.webui.url, trust_env=False, timeout=5) as client:
+        async with httpx.AsyncClient(base_url=app.webui.url, verify=False, trust_env=False, timeout=5) as client:
             root = await client.get("/")
             root.raise_for_status()
             assert 'name="katbot-csrf"' in root.text and "KatBot" in root.text

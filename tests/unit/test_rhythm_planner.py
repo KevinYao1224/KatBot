@@ -20,7 +20,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
 
 from katbot.app import KatBotApp
 from katbot.config import KatBotConfig
@@ -67,13 +66,10 @@ def _make_planner_cfg(tmp_dir: Path, repo_root: Path) -> KatBotConfig:
     return cfg
 
 
-class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parents[1]
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_planner_test_"))
+from tests.helpers import AsyncTestCase, InProcessWebUIClient
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+class RhythmPlannerTests(AsyncTestCase):
 
     async def test_1_five_variants_structural_prior_online_ema_and_pack_export(self) -> None:
         """验证 5 类变体结构化单耗随思考档位/提示词自动联动、在线 Winsorize EMA 收敛及配置包往返。"""
@@ -509,10 +505,8 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
         cfg.webui.host = "127.0.0.1"
         cfg.webui.port = 0
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
-        await app.start()
         try:
-            assert app.webui is not None
-            async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
+            async with InProcessWebUIClient(app) as client:
                 ov = (await client.get("/api/overview")).json()
                 self.assertIn("rhythm_plan", ov)
                 self.assertIn("variants", ov["rhythm_plan"])
@@ -659,8 +653,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_7_rhythm_bout_sync_reschedule_and_webui_fields(self) -> None:
         """验证 v1.16.2 节律与活跃波次双向一致性、调度器提前打断长休眠及 WebUI 展示字段对齐。"""
         import time
-        import httpx
-
+        
         now_hr = dt.datetime.now().hour
         cfg = _make_planner_cfg(self._tmp_dir / "t7", self._repo_root)
         cfg.rhythm.sleep_start_hour = (now_hr + 4) % 24
@@ -671,9 +664,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
         cfg.webui.port = 0
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         try:
-            await app.start()
-            assert app.webui is not None
-            base = app.webui.url
+            await app.scheduler.start()
             planner = app.state.psyche.energy_engine.planner
             assert planner is not None
 
@@ -689,7 +680,7 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(bd["planned_duration_sec"] / 60.0, bd["planned_duration_min"], delta=0.2)
 
             # 2. 空闲超过 active_idle_decay_sec 后，请求 WebUI /api/overview 必须同步收敛 rhythm 与 bout（绝不分裂）
-            async with httpx.AsyncClient(base_url=base, timeout=5.0) as client:
+            async with InProcessWebUIClient(app) as client:
                 r_ov = await client.get("/api/overview")
                 self.assertEqual(r_ov.status_code, 200)
                 ov = r_ov.json()
@@ -983,6 +974,131 @@ class RhythmPlannerTests(unittest.IsolatedAsyncioTestCase):
             _, _, rates = planner.costs.snapshot_entries()
             self.assertEqual(rates["rest_wake_prob"], round(expected_wake_prob * 0.92 + 0.08, 3))
             self.assertEqual(rates["rest_reply_prob"], round(initial["rest_reply_prob"] * 0.90 + 0.10, 3))
+        finally:
+            await app.stop()
+
+    async def test_learned_diurnal_and_weekday_weights_from_messages(self) -> None:
+        """验证规划器从 messages 表平滑学习 24h 与星期活跃曲线，并支持开关与手动 weekday_weights 覆写。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "learned_weights", self._repo_root)
+        cfg.energy.auto_activity_weights = True
+        cfg.energy.activity_learn_days = 14
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            # 构造过去 5 个不同星期（周一~周五）的消息：上午 10 点巨热、傍晚 18 点很冷，且周三流量远高于周四
+            base_monday = dt.datetime(2026, 6, 8, 10, 0, 0)  # 周一
+            for day_off, count_10h, count_18h in [
+                (0, 60, 5),   # 周一
+                (1, 60, 5),   # 周二
+                (2, 220, 10), # 周三（最热）
+                (3, 20, 5),   # 周四（最冷）
+                (4, 60, 5),   # 周五
+            ]:
+                t_10 = (base_monday + dt.timedelta(days=day_off)).timestamp()
+                t_18 = (base_monday + dt.timedelta(days=day_off, hours=8)).timestamp()
+                for i in range(count_10h):
+                    app.db.append_message(
+                        Message("group:1", "group", "u1", "甲", f"早安{i}", created_at=t_10 + i),
+                        chat_name="测试群",
+                    )
+                for i in range(count_18h):
+                    app.db.append_message(
+                        Message("group:1", "group", "u2", "乙", f"晚安{i}", created_at=t_18 + i),
+                        chat_name="测试群",
+                    )
+
+            now_ts = dt.datetime(2026, 6, 13, 9, 0, 0).timestamp()
+            planner = app.state.psyche.energy_engine.planner
+            plan = planner.evaluate(now_ts, recompute_window=True)
+            ap = plan.activity_profile
+            self.assertEqual(ap["source"], "learned")
+            self.assertGreater(ap["hourly_blend"], 0.4)
+            self.assertGreater(ap["weekday_blend"], 0.2)
+            # 上午 10 点实测权重应显著反超傍晚 18 点（覆盖默认 早0.65 < 晚1.60 先验）
+            self.assertGreater(ap["hourly_weights"][10], ap["hourly_weights"][18])
+            # 周三 (idx=2) 学到的权重应高于周四 (idx=3)
+            self.assertGreater(plan.weekday_weights[2], plan.weekday_weights[3])
+
+            # 若用户显式提供 7 天 weekday_weights，必须尊重用户手写值
+            cfg.energy.weekday_weights = [1.0, 1.0, 0.8, 1.8, 1.0, 1.2, 1.2]
+            planner.set_full_config(cfg)
+            plan_manual_wd = planner.evaluate(now_ts, recompute_window=True)
+            self.assertAlmostEqual(plan_manual_wd.weekday_weights[2], 0.8, places=2)
+            self.assertAlmostEqual(plan_manual_wd.weekday_weights[3], 1.8, places=2)
+
+            # 关闭 auto_activity_weights 后完全回到纯静态三段先验
+            cfg.energy.weekday_weights = []
+            cfg.energy.auto_activity_weights = False
+            planner.set_full_config(cfg)
+            plan_prior = planner.evaluate(now_ts, recompute_window=True)
+            self.assertEqual(plan_prior.activity_profile["source"], "prior")
+            self.assertLess(
+                plan_prior.activity_profile["hourly_weights"][10],
+                plan_prior.activity_profile["hourly_weights"][18],
+            )
+        finally:
+            await app.stop()
+
+    async def test_planner_single_track_does_not_write_legacy_battery_or_calibration(self) -> None:
+        """验证 planner_enabled=True 时不再双轨读写旧 social_battery/energy_calibration，且忽略遗留 recharging 脏标记。"""
+        cfg = _make_planner_cfg(self._tmp_dir / "single_track", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            eng = app.state.psyche.energy_engine
+            eng.record_usage(role="main", model="qwen3.8-flash", prompt_tokens=5000, cached_tokens=2000, completion_tokens=300)
+            eng.record_session_activity(
+                sent_count=1,
+                steps=2,
+                session_effective_tokens=4200.0,
+                was_active=False,
+                wake_reason="heartbeat",
+                prompt_tokens=5000,
+                cached_tokens=2000,
+                completion_tokens=300,
+            )
+            eng.apply_feed(10_000)
+            self.assertIsNone(app.db.get_state("social_battery"))
+            self.assertIsNone(app.db.get_state("energy_calibration"))
+            self.assertIsNone(app.db.get_state("energy_recharging"))
+            self.assertIsNotNone(app.db.get_state("cost_variants"))
+            self.assertIsNotNone(app.db.get_state("rhythm_planner"))
+
+            # 即使旧库中残留 social_battery.recharging=True，规划器单轨下 is_recharging() 也只认月度耗尽
+            app.db.set_state("social_battery", {"battery": 10.0, "recharging": True, "window_cooldown": True})
+            self.assertFalse(eng.is_recharging())
+        finally:
+            await app.stop()
+
+
+    async def test_monthly_budget_hot_reload_and_feed_no_double_count_with_planner(self) -> None:
+        """验证开启 RhythmPlanner 时，热改 monthly_effective_budget 立即反映到剩余月池，且投喂不重复计入。"""
+        from katbot.state.energy import local_day_key
+
+        cfg = _make_planner_cfg(self._tmp_dir / "hot_reload_budget", self._repo_root)
+        cfg.energy.monthly_effective_budget = 10_000_000
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            eng = app.state.psyche.energy_engine
+            t_cur = dt.datetime(2026, 6, 15, 14, 0, 0).timestamp()
+            eng.record_usage(role="main", model="qwen3.8-flash", prompt_tokens=200_000, now=t_cur)
+            snap_before = eng.evaluate(t_cur)
+            self.assertAlmostEqual(snap_before.remaining_month, 9_800_000.0, delta=50.0)
+
+            # Hot-reload monthly budget downward -> remaining_month shifts immediately
+            cfg.energy.monthly_effective_budget = 6_000_000
+            snap_after = eng.evaluate(t_cur)
+            self.assertAlmostEqual(snap_after.remaining_month, 5_800_000.0, delta=50.0)
+
+            # Feed 50,000 tokens -> increases remaining_month by exactly 50,000 (no double-count)
+            app.db.add_token_feed(
+                day_key=local_day_key(t_cur),
+                amount=50_000,
+                mood_bonus=3.0,
+                note="加鸡腿",
+                created_at=t_cur,
+            )
+            eng.apply_feed(50_000, now=t_cur)
+            snap_fed = eng.evaluate(t_cur)
+            self.assertAlmostEqual(snap_fed.remaining_month, 5_850_000.0, delta=50.0)
         finally:
             await app.stop()
 

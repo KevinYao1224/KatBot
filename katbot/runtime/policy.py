@@ -251,8 +251,10 @@ def resolve_session_policy(
 
     # 3. 步数、时长、单轮 Token 软帽与 listen_chat 双轨上限
     blocked_low = (e.tier == "critical" or e.recharging) and not is_admin_wake
-    eff_extra_steps = 0 if blocked_low else max(0, int(extra_steps))
-    eff_extra_dur = 0.0 if blocked_low else max(0.0, float(extra_duration_sec))
+    # 休息期普通巡检（is_rest_patrol）不吃未读积压 catchup 步数/时长膨胀，想补课深聊应兑换 ACTIVE 波次
+    skip_catchup = blocked_low or is_rest_patrol
+    eff_extra_steps = 0 if skip_catchup else max(0, int(extra_steps))
+    eff_extra_dur = 0.0 if skip_catchup else max(0.0, float(extra_duration_sec))
     base_dur = float(s_cfg.active_max_duration_sec if is_active else s_cfg.max_duration_sec)
     max_steps = int(e.effective_max_steps) + eff_extra_steps
     if is_rest_patrol:

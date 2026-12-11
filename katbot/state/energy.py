@@ -706,6 +706,10 @@ class TokenEnergyEngine:
         for w in warnings:
             logger.warning("Token 预算校验告警: %s", w)
 
+    def _use_planner(self) -> bool:
+        """是否由新版第一性原理滚动节律规划器单轨接管（避免同时维护已退场的旧社交电量双轨）。"""
+        return bool(getattr(self._cfg, "planner_enabled", True)) and self.planner is not None
+
     def set_full_config(self, full_cfg: KatBotConfig | None) -> None:
         self._full_cfg = full_cfg
         self.calibrator.set_full_config(full_cfg)
@@ -738,8 +742,9 @@ class TokenEnergyEngine:
         else:
             self.planner.set_full_config(full_cfg)
         ts = now if now is not None else time.time()
-        st = self._load_battery(ts)
-        self.planner.replan(ts, month_offset=st.month_offset)
+        self.planner.replan(ts, month_offset=self.get_console_month_offset(ts))
+        if self._use_planner():
+            return self.calibrator.snapshot(ts)
         return self.calibrator.on_config_changed(full_cfg, now=ts)
 
     def _load_chatter(self) -> None:
@@ -804,6 +809,8 @@ class TokenEnergyEngine:
         )
 
     def is_recharging(self) -> bool:
+        if self._use_planner():
+            return self.is_month_budget_exhausted()
         raw = self._db.get_state(self._BATTERY_KEY)
         if isinstance(raw, dict) and "recharging" in raw:
             return bool(raw.get("recharging", False) or raw.get("window_cooldown", False))
@@ -1156,8 +1163,8 @@ class TokenEnergyEngine:
             thinking_scene=str(m.get("thinking_scene") or ""),
             compact_chars=int(m.get("compact_chars") or 0),
         )
-        if eff <= 0:
-            return 0.0
+        if eff <= 0 or self._use_planner():
+            return eff
         self.calibrator.add_pending_tokens(eff, now=ts)
 
         st = self._load_battery(ts)
@@ -1212,6 +1219,51 @@ class TokenEnergyEngine:
     ) -> dict[str, Any]:
         """Session 结束时更新 5 类变体单耗表、推进活跃波次信封，并触发会话后滚动节律重算。"""
         ts = now if now is not None else time.time()
+        loop_steps = max(0, int(steps))
+        is_quick_peek = (not was_active) and (int(sent_count) == 0) and (loop_steps <= 1)
+
+        if self._use_planner():
+            assert self.planner is not None
+            bout_exhausted = False
+            v_key = self.planner.costs.classify_session(
+                wake_reason=wake_reason or ("active_cycle" if was_active else "heartbeat"),
+                was_active=was_active,
+                steps=max(1, loop_steps),
+                sent_count=int(sent_count),
+            )
+            if session_effective_tokens > 0:
+                self.planner.costs.record_observation(
+                    variant_key=v_key,
+                    effective_tokens=float(session_effective_tokens),
+                    steps=max(1, loop_steps),
+                    prompt_tokens=int(prompt_tokens),
+                    cached_tokens=int(cached_tokens),
+                    completion_tokens=int(completion_tokens),
+                    now=ts,
+                )
+            if was_active:
+                _bout, bout_exhausted = self.planner.record_bout_turn(
+                    effective_tokens=float(session_effective_tokens),
+                    sent_count=int(sent_count),
+                    now=ts,
+                )
+            plan_after = self.planner.replan(ts, month_offset=self.get_console_month_offset(ts))
+            today_ratio = max(
+                0.0, min(1.0, plan_after.remaining_today / max(1.0, float(plan_after.today_effective_budget)))
+            )
+            eff_energy_pct = 0.0 if plan_after.remaining_month <= 0.0 else round(
+                max(0.22, min(1.0, 0.38 + 0.62 * today_ratio)) * 100.0, 1
+            )
+            return {
+                "social_drain": 0.0,
+                "total_drain": 0.0,
+                "battery_after": eff_energy_pct,
+                "is_idle_peek": is_quick_peek,
+                "bout_exhausted": bout_exhausted,
+                "calibration": self.calibrator.snapshot(ts).to_dict(),
+                "plan": plan_after.to_dict(ts),
+            }
+
         st = self._load_battery(ts)
         cal_before = self.calibrator.snapshot(ts)
         b1 = self._compute_layer1_budget(
@@ -1237,8 +1289,6 @@ class TokenEnergyEngine:
         w_tok = max(0.0, float(getattr(self._cfg, "drain_per_10k_tokens", 0.8)))
         mood_drain_mult = max(0.85, min(1.15, 1.0 - (float(mood_score) - 50.0) / 333.0))
 
-        loop_steps = max(0, int(steps))
-        is_quick_peek = (not was_active) and (int(sent_count) == 0) and (loop_steps <= 1)
         if is_quick_peek:
             social_drain = (w_sess * 0.25) * mood_drain_mult
         else:
@@ -1301,10 +1351,14 @@ class TokenEnergyEngine:
         }
 
     def apply_feed(self, amount: int, now: float | None = None) -> None:
-        """开发者投喂 Token：财务额度自动计入 token_feeds，同时立刻给社交电量补一针并按需解锁。"""
+        """开发者投喂 Token：财务额度自动计入 token_feeds，规划器单轨下直接重排当日剩余额度。"""
         ts = now if now is not None else time.time()
         amt = float(max(0, int(amount)))
         if amt <= 0:
+            return
+        if self._use_planner():
+            assert self.planner is not None
+            self.planner.replan(ts, month_offset=self.get_console_month_offset(ts))
             return
         st = self._load_battery(ts)
         cal = self.calibrator.snapshot(ts)
@@ -1406,9 +1460,10 @@ class TokenEnergyEngine:
             self._save_chatter()
 
         if reset_calibration:
-            self.calibrator.reset(now=ts, ignore_pack_prior=True)
             if self.planner is not None:
                 self.planner.costs.reset()
+            if not self._use_planner():
+                self.calibrator.reset(now=ts, ignore_pack_prior=True)
 
         if self.planner is not None:
             self.planner.replan(ts, month_offset=st.month_offset)
@@ -1444,17 +1499,10 @@ class TokenEnergyEngine:
     ) -> EnergySnapshot:
         """实时评估拟人社交电量、在线自校准 PFM 速率与 5h/月弹性配额。"""
         ts = now if now is not None else time.time()
-        m_score = mood_score if mood_score is not None else self._current_mood_score(ts)
         cal = self.calibrator.snapshot(ts)
         st = self._load_battery(ts)
         b1 = self._compute_layer1_budget(
             ts, month_offset=st.month_offset, window_5h_offset=st.window_5h_offset
-        )
-        pfm = self._compute_pfm_rates(
-            daily_target=b1["daily_target"],
-            awake_hours=b1["awake_hours"],
-            cal=cal,
-            mood_score=m_score,
         )
 
         cutoff_15m = ts - 900.0
@@ -1477,6 +1525,13 @@ class TokenEnergyEngine:
             plan = self.planner.evaluate(ts, month_offset=st.month_offset)
 
         if not self._cfg.enabled:
+            m_score = mood_score if mood_score is not None else self._current_mood_score(ts)
+            pfm = self._compute_pfm_rates(
+                daily_target=b1["daily_target"],
+                awake_hours=b1["awake_hours"],
+                cal=cal,
+                mood_score=m_score,
+            )
             return EnergySnapshot(
                 tier="abundant",
                 energy=1.0,
@@ -1682,6 +1737,13 @@ class TokenEnergyEngine:
                 plan=plan,
             )
 
+        m_score = mood_score if mood_score is not None else self._current_mood_score(ts)
+        pfm = self._compute_pfm_rates(
+            daily_target=b1["daily_target"],
+            awake_hours=b1["awake_hours"],
+            cal=cal,
+            mood_score=m_score,
+        )
         evolved = self._evolve_battery(
             st,
             ts,
@@ -1961,5 +2023,8 @@ class EnergyPaceController:
     def reset_adaptive(self, now: float | None = None) -> EnergyAdaptiveSnapshot:
         ts = now if now is not None else time.time()
         if self._engine is not None:
-            self._engine.calibrator.reset(now=ts, ignore_pack_prior=True)
+            if self._engine.planner is not None:
+                self._engine.planner.costs.reset()
+            if not self._engine._use_planner():
+                self._engine.calibrator.reset(now=ts, ignore_pack_prior=True)
         return self.evaluate(ts)

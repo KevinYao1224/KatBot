@@ -129,11 +129,13 @@ def resolve_main_thinking(
 
     base_lv = base_override or default_lv
     base_rank = THINKING_RANK[base_lv]
+    is_rest_heartbeat = reason_str == "heartbeat" and not is_active
 
     candidates: list[tuple[str, str]] = []
     if is_active and mod_active:
         candidates.append((mod_active, "active"))
-    if int(chat_count or 0) >= 2 and mod_multi_chat:
+    # 休息期普通心跳巡检不因多群同时有未读自动升档（留给 ACTIVE / 直接触发 / 主动等场景），避免巡检耗费翻倍
+    if int(chat_count or 0) >= 2 and mod_multi_chat and not is_rest_heartbeat:
         candidates.append((mod_multi_chat, "multi_chat"))
     if int(step_index or 1) >= 2 and mod_multi_step:
         candidates.append((mod_multi_step, "multi_step"))

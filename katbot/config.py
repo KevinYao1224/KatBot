@@ -649,8 +649,10 @@ class EnergyConfig:
     rhythm_style: str = "balanced_waves"  # "balanced_waves" | "long_deep" | "frequent_short" | "custom"
     target_active_bouts_per_day: int = 3  # 期望每日活跃波次数（超出物理/预算边界时自动截断并告警）
     target_active_bout_minutes: float = 20.0  # 期望单次活跃波次持续分钟数（硬边界 5~60m）
-    evening_activity_weight: float = 1.6  # 晚间黄金档（18:00~入睡）活跃分布密度权重
-    morning_activity_weight: float = 0.65  # 早间（起床~12:00）活跃分布密度权重
+    evening_activity_weight: float = 1.6  # 晚间黄金档（18:00~入睡）活跃分布密度先验权重
+    morning_activity_weight: float = 0.65  # 早间（起床~12:00）活跃分布密度先验权重
+    auto_activity_weights: bool = True  # 自动从 messages 表近 N 天消息分布平滑学习 24h 与星期活跃权重（混合上述先验）
+    activity_learn_days: int = 14  # 自动学习群活跃曲线的滚动历史天数窗口（3~60 天）
     max_active_duty_ratio: float = 0.40  # 防话痨硬上限：每日总活跃时长最多占清醒时长的比例
     rest_patrol_per_chat_messages: int = 1  # 休息期普通心跳单群轻发言上限（0 表示沿用 session.max_messages_sent）
     rest_patrol_total_messages: int = 2  # 休息期普通心跳跨群总发言上限
@@ -766,6 +768,8 @@ class MemoryConfig:
     consolidation_schedule: str = "sleep_nightly"  # v1.14.0: "sleep_nightly"(夜晚睡眠全局单次巩固) | "realtime"(旧版每轮) | "off"
     consolidation_two_stage: bool = True  # realtime 模式下的两阶段精确巩固（sleep_nightly 默认单阶段全局整理）
     sleep_consolidation_min_interval_hours: float = 18.0  # 夜晚自动全局整理的最小间隔（防跨午夜同夜重复跑）
+    sleep_consolidation_max_retries_per_night: int = 2  # 每晚睡眠整理失败最大重试次数（达上限后暂停至次夜，防截断死循环烧钱）
+    sleep_consolidation_retry_backoff_sec: float = 1800.0  # 睡眠整理失败后的最小重试冷却（秒，默认 30 分钟）
     sleep_consolidation_max_transcript_chars: int = 3600  # 夜晚整理注入当天已观察聊天片段的总字符硬上限
     sleep_consolidation_max_recent_memories: int = 24  # 夜晚整理注入今日新增与相关旧记忆的最大条数
     sleep_consolidation_max_profiles: int = 12  # 夜晚整理注入今日活跃人物档案的最大人数

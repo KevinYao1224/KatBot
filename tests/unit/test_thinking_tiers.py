@@ -84,16 +84,23 @@ class _FakeHTTPClient:
         return None
 
 
-class ThinkingTiersTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parent.parent
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_thinking_"))
+from tests.helpers import AsyncTestCase
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+class ThinkingTiersTests(AsyncTestCase):
 
     def test_1_scene_resolver_and_fingerprint(self) -> None:
         t = ThinkingConfig()
+
+        # 休息期普通心跳巡检不因多群未读自动升档，但直接 @ 或活跃期多群正常升档
+        self.assertEqual(
+            resolve_main_thinking(t, wake_reason=WakeReason.HEARTBEAT, is_active=False, chat_count=3, step_index=1),
+            ("low", "default"),
+        )
+        self.assertEqual(
+            resolve_main_thinking(t, wake_reason=WakeReason.AT_BOT, is_active=False, chat_count=3, step_index=1),
+            ("medium", "multi_chat"),
+        )
 
         # 默认全量 low 基准
         self.assertEqual(
@@ -109,9 +116,14 @@ class ThinkingTiersTests(unittest.IsolatedAsyncioTestCase):
             resolve_main_thinking(t, wake_reason=WakeReason.HEARTBEAT, is_active=True, chat_count=1, step_index=1),
             ("medium", "active"),
         )
-        # 多群并发自动提档 medium
+        # 休息期普通心跳遇多群未读不自动提档（省钱控耗）
         self.assertEqual(
             resolve_main_thinking(t, wake_reason=WakeReason.HEARTBEAT, is_active=False, chat_count=2, step_index=1),
+            ("low", "default"),
+        )
+        # 非休息巡检（如被 @ / 计划到点）多群并发自动提档 medium
+        self.assertEqual(
+            resolve_main_thinking(t, wake_reason=WakeReason.AT_BOT, is_active=False, chat_count=2, step_index=1),
             ("medium", "multi_chat"),
         )
         # ACTIVE + 多群并发同时命中
@@ -120,7 +132,7 @@ class ThinkingTiersTests(unittest.IsolatedAsyncioTestCase):
             ("medium", "active+multi_chat"),
         )
 
-        # 自定义降档：休息期普通心跳关闭，但遇多群并发仍提档到 medium
+        # 自定义降档：休息期普通心跳关闭后，多群未读也不强行提档；但强触发多群仍提档到 medium
         t.resting_heartbeat = "off"
         self.assertEqual(
             resolve_main_thinking(t, wake_reason=WakeReason.HEARTBEAT, is_active=False, chat_count=1, step_index=1),
@@ -128,6 +140,10 @@ class ThinkingTiersTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             resolve_main_thinking(t, wake_reason=WakeReason.HEARTBEAT, is_active=False, chat_count=2, step_index=1),
+            ("off", "resting_heartbeat"),
+        )
+        self.assertEqual(
+            resolve_main_thinking(t, wake_reason=WakeReason.AT_BOT, is_active=False, chat_count=2, step_index=1),
             ("medium", "multi_chat"),
         )
 
@@ -434,7 +450,7 @@ class ThinkingTiersTests(unittest.IsolatedAsyncioTestCase):
             )
             await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="巡检", chat_id="group:1")
 
-            # 2) 双群并发未读 -> multi_chat -> medium
+            # 2) 双群并发未读且强触发(@Bot) -> multi_chat -> medium
             app.db.append_message(
                 Message(chat_id="group:1", chat_type="group", sender_id="u1", sender_name="小明", content="群A继续聊"),
                 chat_name="群A",
@@ -443,7 +459,7 @@ class ThinkingTiersTests(unittest.IsolatedAsyncioTestCase):
                 Message(chat_id="group:2", chat_type="group", sender_id="u2", sender_name="小红", content="群B也在聊"),
                 chat_name="群B",
             )
-            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="双群并发巡检")
+            await app.trigger_manual_wake(reason=WakeReason.AT_BOT, summary="双群并发响应", chat_id="group:1")
 
             # 3) 上一轮已置 ACTIVE，单群新消息 -> active -> medium
             app.db.append_message(
@@ -580,6 +596,102 @@ budget_medium = 1280
             self.assertNotIn("think_next", rt_text)
         finally:
             await app.stop()
+
+
+    async def test_openai_client_embed_success_error_and_budget_guard(self) -> None:
+        """验证 OpenAICompatibleLLMClient.embed() 的向量排序、维度传递、长度不匹配降级与异常静默降级。"""
+        from katbot.config import EmbeddingRouteConfig
+        from katbot.llm.base import LLMBudgetExhausted
+
+        llm_cfg = LLMConfig(
+            provider="openai",
+            embedding=EmbeddingRouteConfig(
+                enabled=True,
+                model="BAAI/bge-m3",
+                api_base="https://api.example/v1",
+                api_key="sk-emb",
+                dimensions=3,
+            ),
+        )
+        client = OpenAICompatibleLLMClient(llm_cfg)
+        fake_http = _FakeHTTPClient()
+        # Deliberately out-of-order indices to verify index sorting
+        fake_http.response_payload = {
+            "data": [
+                {"index": 1, "embedding": [0.0, 1.0, 0.0]},
+                {"index": 0, "embedding": [1.0, 0.0, 0.0]},
+            ],
+            "usage": {"prompt_tokens": 42},
+        }
+        client._client = fake_http  # type: ignore[assignment]
+        emitted: list[tuple[Any, ...]] = []
+        client.set_on_usage(lambda role, model, p, c, comp, r, meta=None: emitted.append((role, model, p)))
+
+        vecs = await client.embed(["hello", "world"])
+        self.assertEqual(vecs, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        self.assertEqual(fake_http.sent_payloads[-1]["dimensions"], 3)
+        self.assertEqual(emitted, [("embedding", "BAAI/bge-m3", 42)])
+
+        # Length mismatch degrades cleanly to None
+        fake_http.response_payload = {"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}
+        self.assertIsNone(await client.embed(["a", "b"]))
+
+        # Budget guard exhaustion degrades embed() to None without sending HTTP
+        def _exhausted() -> None:
+            raise LLMBudgetExhausted("monthly cap")
+
+        client.set_request_guard(_exhausted)
+        before_cnt = len(fake_http.sent_payloads)
+        self.assertIsNone(await client.embed(["a"]))
+        self.assertEqual(len(fake_http.sent_payloads), before_cnt)
+
+        # HTTP error in embed() degrades cleanly to None
+        client.set_request_guard(None)
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("503 service unavailable")
+
+        fake_http.post = _boom  # type: ignore[method-assign]
+        self.assertIsNone(await client.embed(["a"]))
+
+    async def test_openai_client_malformed_tool_args_and_http_error(self) -> None:
+        """验证工具调用非 dict JSON 参数安全降级为空字典，以及 HTTP 错误正常向上抛出。"""
+        llm_cfg = LLMConfig(
+            provider="openai",
+            main=LLMRouteConfig(model="gpt-4o-mini", api_base="https://api.example/v1"),
+        )
+        client = OpenAICompatibleLLMClient(llm_cfg)
+        fake_http = _FakeHTTPClient()
+        fake_http.response_payload = {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "t1", "function": {"name": "read_chat", "arguments": "[1, 2, 3]"}},
+                            {"id": "t2", "function": {"name": "close_session", "arguments": {"next_mode": "rest"}}},
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+        client._client = fake_http  # type: ignore[assignment]
+        resp = await client.chat([{"role": "user", "content": "hi"}], role="main")
+        self.assertEqual(resp.tool_calls[0].arguments, {})
+        self.assertEqual(resp.tool_calls[1].arguments, {"next_mode": "rest"})
+
+        class _FailResp:
+            def raise_for_status(self) -> None:
+                raise RuntimeError("HTTP 429 Too Many Requests")
+
+        async def _rate_limited(*args, **kwargs):
+            return _FailResp()
+
+        fake_http.post = _rate_limited  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            await client.chat([{"role": "user", "content": "hi"}], role="main")
 
 
 if __name__ == "__main__":

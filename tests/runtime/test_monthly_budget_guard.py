@@ -1,4 +1,6 @@
 from __future__ import annotations
+import time
+from katbot.store.models import Message
 
 import asyncio
 import json
@@ -10,6 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from katbot.llm.mock_llm import MockLLMClient
+from katbot.transport.mock import MockTransport
+from tests.helpers import AsyncTestCase, InProcessWebUIClient, make_test_config
 
 from katbot.app import KatBotApp
 from katbot.capabilities.base import Capability
@@ -22,8 +27,9 @@ from katbot.store.db import KatBotDB
 from katbot.store.models import MemoryItem, WakeReason
 
 
-class MonthlyBudgetTests(unittest.IsolatedAsyncioTestCase):
+class MonthlyBudgetTests(AsyncTestCase):
     def setUp(self) -> None:
+        super().setUp()
         self.cfg = KatBotConfig(data_dir=Path(self.enterContext(tempfile.TemporaryDirectory())))
         self.cfg.energy.monthly_effective_budget = 10_000
         self.cfg.transport.mode = "mock"
@@ -205,3 +211,146 @@ class MonthlyBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts["memories"], 33)
         self.assertEqual(batches, [32])
         self.assertEqual(db.sum_effective_tokens_since(now), 10_000)
+
+    async def test_effective_token_kv_cache_weighting_and_monthly_hard_cap(self) -> None:
+        """验证等效 Token 加权计费（KV 缓存折扣）与月度硬上限耗尽守恒。"""
+        cfg = make_test_config(self._tmp_dir / 'mb_core')
+        cfg.data_dir = self._tmp_dir
+        cfg.session.max_messages_sent = 2
+        cfg.session.max_steps = 8
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        cfg.energy.monthly_effective_budget = 15_000_000
+        llm = MockLLMClient()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        try:
+            t0 = time.time()
+            snap_fresh = app.state.psyche.energy_engine.evaluate(t0)
+            self.assertEqual(snap_fresh.tier, "abundant")
+            self.assertTrue(snap_fresh.allow_active)
+            self.assertTrue(snap_fresh.allow_skim_llm)
+            self.assertIsNotNone(snap_fresh.plan)
+
+            # 记录带 KV 缓存命中的调用：prompt=2000, cached=1000(0.2x), completion=500(3.0x)
+            # uncached=1000*1 + cached=1000*0.2 + completion=500*3 = 2700 effective
+            eff = app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=2000,
+                cached_tokens=1000,
+                completion_tokens=500,
+                now=t0 - 120,
+            )
+            self.assertAlmostEqual(eff, 2700.0, places=2)
+
+            # 耗尽整个月度硬性总额度后，静置 6 小时仍保持 month_exhausted / critical
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=15_000_000,
+                now=t0,
+            )
+            snap_empty = app.state.psyche.energy_engine.evaluate(t0 + 6 * 3600, is_admin_wake=True)
+            self.assertTrue(snap_empty.month_exhausted)
+            self.assertEqual(snap_empty.remaining_month, 0.0)
+            self.assertEqual(snap_empty.tier, "critical")
+            self.assertEqual(snap_empty.effective_max_steps, 0)
+        finally:
+            await app.stop()
+
+    async def test_critical_energy_blocks_admin_group_chat_plans_and_webui_no_embedding_spam(self) -> None:
+        """验证当月预算耗尽（critical）时暂缓普通/特别私聊与到点计划，且 WebUI 用户详情零远程 Embedding 调用。"""
+        
+        embed_calls = 0
+
+        class _CountingEmbLLM(MockLLMClient):
+            async def embed(self, texts: list[str]) -> list[list[float]] | None:
+                nonlocal embed_calls
+                embed_calls += 1
+                return [[0.5, 0.5] for _ in texts]
+
+        cfg = make_test_config(self._tmp_dir / 'mb_core')
+        cfg.data_dir = self._tmp_dir
+        cfg.rhythm.sleep_start_hour = 0
+        cfg.rhythm.sleep_end_hour = 0
+        cfg.energy.monthly_effective_budget = 9_000_000
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+
+        llm = _CountingEmbLLM()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        try:
+            # 模拟当月额度耗尽进入 critical 档
+            app.state.psyche.energy_engine.adjust_state(month_val=0.0, mode="percent")
+            self.assertEqual(app.state.psyche.energy_engine.evaluate().tier, "critical")
+            app.bus.drain_wakes()
+
+            # 1. 开发者在群里发普通消息（未 @）-> 不触发任何强唤醒
+            await transport.inject_message(
+                chat_id="group:9900",
+                chat_name="测试群",
+                sender_id="10000",
+                sender_name="开发者",
+                content="我在群里和别人正常水群",
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+
+            # 2. 开发者在群里 @Bot -> 与开发者私聊完全等价，即使在 critical 电量下也立即以 ADMIN_MESSAGE 唤醒！
+            await transport.inject_message(
+                chat_id="group:9900",
+                chat_name="测试群",
+                sender_id="10000",
+                sender_name="开发者",
+                content="@Kat 出来聊两句",
+                is_at_bot=True,
+            )
+            at_wakes = app.bus.drain_wakes()
+            self.assertEqual(len(at_wakes), 1)
+            self.assertEqual(at_wakes[0].reason, WakeReason.ADMIN_MESSAGE)
+            self.assertEqual(at_wakes[0].priority, 80)
+
+            # 3. 特别私聊在 critical 档也被暂缓，避免 0 配额空烧 Token
+            await transport.inject_message(
+                chat_id="private:88888",
+                chat_name="特别好友",
+                sender_id="88888",
+                sender_name="特别好友",
+                content="在吗",
+            )
+            self.assertEqual(app.bus.drain_wakes(), [])
+
+            # 4. 到点计划在 critical 档自动延后，0 Token 跳过
+            app.state.plans.add("巡检群聊", delay_minutes=0, chat_id="group:9900")
+            tick_out = await app.scheduler._handle_heartbeat_tick()
+            self.assertIsNone(tick_out)
+
+            # 5. 开发者私聊（唯一紧急应急通道）-> 立即唤醒！
+            await transport.inject_message(
+                chat_id="private:10000",
+                chat_name="开发者",
+                sender_id="10000",
+                sender_name="开发者",
+                content="紧急检查状态",
+            )
+            wakes = app.bus.drain_wakes()
+            self.assertEqual(len(wakes), 1)
+            self.assertEqual(wakes[0].reason, WakeReason.ADMIN_MESSAGE)
+
+            # 6. WebUI /api/users/<uid> 自动刷新绝不触发远程 Embedding，仅 /api/memories/search 才调用
+            embed_calls = 0
+            async with InProcessWebUIClient(app) as client:
+                r_u = await client.get("/api/users/10000")
+                self.assertEqual(r_u.status_code, 200)
+                self.assertEqual(embed_calls, 0)
+
+                r_rag = await client.get("/api/memories/search", params={"q": "测试"})
+                self.assertEqual(r_rag.status_code, 200)
+                self.assertEqual(embed_calls, 1)
+        finally:
+            await app.stop()
+
+if __name__ == "__main__":
+    unittest.main()

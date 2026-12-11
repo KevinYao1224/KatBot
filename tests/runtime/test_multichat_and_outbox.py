@@ -75,13 +75,10 @@ def _make_v190_config(tmp_dir: Path, repo_root: Path) -> KatBotConfig:
     )
 
 
-class V190FeaturesTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parents[1]
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_v190_test_"))
+from tests.helpers import AsyncTestCase
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+class MultiChatAndOutboxTests(AsyncTestCase):
 
     async def test_1_multi_chat_concurrent_wake_unified_person_and_m_handles(self) -> None:
         """验证多群并发醒来（G<=3）、[m1..mN] 句柄分配、同人跨群统一人物印象（不重复/无隔离）与全游标推进。"""

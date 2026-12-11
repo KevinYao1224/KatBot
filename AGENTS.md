@@ -1,6 +1,6 @@
-# KatBot v0.16.4 — Agent 开发交接与项目总览
+# KatBot v0.16.5 — Agent 开发交接与项目总览
 
-> **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前 `v0.16.4` 基线及后续计划。架构、表结构与实现细节见 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
+> **本文档面向后续接手开发的 AI Agent 与维护者**：聚焦项目意图、不可违背的核心限制、当前 `v0.16.5` 基线及后续计划。架构、表结构与实现细节见 `docs/ARCHITECTURE.md`、`prompts/README.md` 及源码。
 
 ---
 
@@ -40,7 +40,7 @@
 
 ---
 
-## 3. 当前基线与核心模块（v0.16.4）
+## 3. 当前基线与核心模块（v0.16.5）
 
 ### 3.1 当前行为与系统基线
 - **预算与节律（`RhythmPlanner` + `VariantCostEstimator`）**：已彻底撤除旧虚拟社交电量、四池 ODE、5h/小憩滞回锁与 `15m` 防刷屏刹车；改为两层第一性原理变体单耗估算（静态底盘 + `rest_peek` / `rest_light` / `direct_call` / `active_turn` / `sleep_consolidate` 五类变体在线 Winsorize EMA 校准，支持 `[calibration].variants_json` 配置包共享）+ 星期/昼夜加权日额度（默认周末 `1.5x`、安静日结余 100% 滚入剩余月池）+ 会话后滚动节律规划（`ActiveBoutEnvelope` 活跃波次、`ACTIVE_ARMED` 0-Token 蓄势点火、冷场假启动保护、`RESTING` 轻巡检 + `enter_active` 提前兑换波次）。

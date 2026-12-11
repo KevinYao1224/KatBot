@@ -79,13 +79,10 @@ class _SemanticEmbedMockLLM(MockLLMClient):
         return vecs
 
 
-class V182FeaturesTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parents[1]
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_v182_test_"))
+from tests.helpers import AsyncTestCase
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+class InteractionAnchorsTests(AsyncTestCase):
 
     async def test_1_tiered_char_budget_and_hybrid_rag_preload_with_touch_false(self) -> None:
         """验证分档字符预算预览、混合 Embedding RAG 高阈值预注入（过滤低分噪声 + touch=False）与超时降级。"""

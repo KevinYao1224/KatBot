@@ -1,0 +1,1 @@
+"""KatBot test suite package."""

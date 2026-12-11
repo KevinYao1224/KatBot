@@ -625,9 +625,24 @@ class PsycheStateManager:
         )
         if self._full_cfg is not None:
             try:
-                drifted = self.energy_engine.calibrator.sync_to_config_if_drifted(
-                    self._full_cfg, now=ts
-                )
+                drifted = False
+                if self.energy_engine._use_planner() and self.energy_engine.planner is not None:
+                    v_json = self.energy_engine.planner.costs.export_compact_json()
+                    if v_json and v_json != (self._full_cfg.calibration.variants_json or ""):
+                        from .energy import compute_calibration_fingerprint
+
+                        cur_m, cur_p, cur_t = compute_calibration_fingerprint(self._full_cfg)
+                        cal = self._full_cfg.calibration
+                        cal.variants_json = v_json
+                        cal.source_model = cur_m
+                        cal.prompt_pack = cur_p
+                        cal.thinking_mode = cur_t
+                        cal.calibrated_at = ts
+                        drifted = True
+                else:
+                    drifted = self.energy_engine.calibrator.sync_to_config_if_drifted(
+                        self._full_cfg, now=ts
+                    )
                 if drifted and self._full_cfg.runtime_config_path.is_file():
                     from ..config_packs import ConfigPackManager
 

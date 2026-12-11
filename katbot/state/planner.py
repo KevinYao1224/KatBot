@@ -283,22 +283,118 @@ def diurnal_hour_weight(
     return max(0.3, min(4.0, float(evening_weight)))
 
 
+def learn_diurnal_hourly_weights(
+    *,
+    hourly_counts: list[int] | None,
+    rhythm_cfg: RhythmConfig | None = None,
+    morning_weight: float = 0.65,
+    evening_weight: float = 1.60,
+    prior_strength: float = 400.0,
+) -> tuple[list[float], float, int]:
+    """用 messages 24h 分布与三段先验做经验贝叶斯融合，返回 `(24h 权重, 实测融合占比, 清醒消息样本数)`。"""
+    prior_24 = [
+        diurnal_hour_weight(h, morning_weight=morning_weight, evening_weight=evening_weight)
+        for h in range(24)
+    ]
+    if not hourly_counts or len(hourly_counts) != 24:
+        return [round(w, 3) for w in prior_24], 0.0, 0
+
+    s_start = int(getattr(rhythm_cfg, "sleep_start_hour", 1) if rhythm_cfg else 1) % 24
+    s_end = int(getattr(rhythm_cfg, "sleep_end_hour", 8) if rhythm_cfg else 8) % 24
+
+    def _is_sleep_hr(h: int) -> bool:
+        if s_start == s_end:
+            return False
+        if s_start < s_end:
+            return s_start <= h < s_end
+        return h >= s_start or h < s_end
+
+    awake_idx = [h for h in range(24) if not _is_sleep_hr(h)] or list(range(24))
+    awake_msgs = sum(max(0, int(hourly_counts[h])) for h in awake_idx)
+    if awake_msgs <= 0:
+        return [round(w, 3) for w in prior_24], 0.0, 0
+
+    prior_awake_mean = sum(prior_24[h] for h in awake_idx) / max(1, len(awake_idx))
+    lam = min(0.85, float(awake_msgs) / (float(awake_msgs) + max(50.0, float(prior_strength))))
+    out: list[float] = []
+    for h in range(24):
+        cnt = max(0, int(hourly_counts[h]))
+        raw_emp = (cnt / float(awake_msgs)) * len(awake_idx) * prior_awake_mean
+        emp_clamped = max(0.25, min(3.0, raw_emp))
+        blended = (1.0 - lam) * prior_24[h] + lam * emp_clamped
+        out.append(round(max(0.20, min(3.0, blended)), 3))
+    return out, round(lam, 3), int(awake_msgs)
+
+
+def learn_weekday_weights(
+    *,
+    energy_cfg: EnergyConfig | None,
+    weekday_totals: list[int] | None,
+    weekday_days: list[int] | None,
+    min_observed_weekdays: int = 3,
+    min_total_messages: int = 150,
+) -> tuple[list[float], float]:
+    """用近 N 天每天平均消息量平滑校准周一~周日日预算权重（若用户已手写 7 天权重则原样尊重）。"""
+    prior_7 = resolve_weekday_weights(energy_cfg)
+    if energy_cfg is not None:
+        raw_manual = getattr(energy_cfg, "weekday_weights", None)
+        if isinstance(raw_manual, (list, tuple)) and len(raw_manual) == 7:
+            return prior_7, 0.0
+    if not weekday_totals or not weekday_days or len(weekday_totals) != 7 or len(weekday_days) != 7:
+        return prior_7, 0.0
+
+    obs = [
+        (d, max(0, int(weekday_totals[d])) / float(int(weekday_days[d])))
+        for d in range(7)
+        if int(weekday_days[d]) > 0 and int(weekday_totals[d]) > 0
+    ]
+    total_msgs = sum(max(0, int(x)) for x in weekday_totals)
+    if len(obs) < min_observed_weekdays or total_msgs < min_total_messages:
+        return prior_7, 0.0
+
+    avg_by_day = dict(obs)
+    overall_avg = sum(avg_by_day.values()) / max(1, len(avg_by_day))
+    prior_mean = sum(prior_7) / 7.0
+    coverage = len(obs) / 7.0
+
+    out: list[float] = []
+    lams: list[float] = []
+    for d in range(7):
+        if d in avg_by_day and overall_avg > 0.0:
+            emp_w = max(0.45, min(2.5, (avg_by_day[d] / overall_avg) * prior_mean))
+            days_d = float(int(weekday_days[d]))
+            lam_d = min(0.75, coverage * (days_d / (days_d + 1.5)))
+            lams.append(lam_d)
+            blended = (1.0 - lam_d) * prior_7[d] + lam_d * emp_w
+            out.append(round(max(0.40, min(2.5, blended)), 3))
+        else:
+            out.append(round(prior_7[d], 3))
+    avg_lam = sum(lams) / max(1, len(lams))
+    return out, round(avg_lam, 3)
+
+
 def integrate_diurnal_weight(
     start_ts: float,
     end_ts: float,
     *,
     morning_weight: float = 0.65,
     evening_weight: float = 1.60,
+    hourly_weights: list[float] | None = None,
 ) -> float:
     """在区间 `[start_ts, end_ts]` 上按 15 分钟切片积分日内活跃权重（单位：加权小时）。"""
     if end_ts <= start_ts:
         return 0.0
+    use_table = isinstance(hourly_weights, (list, tuple)) and len(hourly_weights) == 24
     total = 0.0
     t = start_ts
     while t < end_ts:
         dt = min(900.0, end_ts - t)
         mid_hr = datetime.datetime.fromtimestamp(t + dt * 0.5).hour
-        w = diurnal_hour_weight(mid_hr, morning_weight=morning_weight, evening_weight=evening_weight)
+        w = (
+            max(0.15, min(4.0, float(hourly_weights[mid_hr])))
+            if use_table
+            else diurnal_hour_weight(mid_hr, morning_weight=morning_weight, evening_weight=evening_weight)
+        )
         total += w * (dt / 3600.0)
         t += dt
     return total
@@ -311,16 +407,22 @@ def advance_by_diurnal_mass(
     *,
     morning_weight: float = 0.65,
     evening_weight: float = 1.60,
+    hourly_weights: list[float] | None = None,
 ) -> float:
     """从 `start_ts` 出发沿时间推进，直到累积满 `target_mass` 加权小时，返回目标时间戳。"""
     if target_mass <= 0.0 or end_ts <= start_ts:
         return start_ts
+    use_table = isinstance(hourly_weights, (list, tuple)) and len(hourly_weights) == 24
     acc = 0.0
     t = start_ts
     while t < end_ts:
         dt = min(300.0, end_ts - t)
         mid_hr = datetime.datetime.fromtimestamp(t + dt * 0.5).hour
-        w = diurnal_hour_weight(mid_hr, morning_weight=morning_weight, evening_weight=evening_weight)
+        w = (
+            max(0.15, min(4.0, float(hourly_weights[mid_hr])))
+            if use_table
+            else diurnal_hour_weight(mid_hr, morning_weight=morning_weight, evening_weight=evening_weight)
+        )
         dm = w * (dt / 3600.0)
         if acc + dm >= target_mass:
             frac = (target_mass - acc) / max(1e-9, dm)
@@ -489,6 +591,7 @@ class RhythmPlanSnapshot:
     notes: list[str] = field(default_factory=list)
     subjective_feel: str = ""
     effective_weights: dict[str, Any] = field(default_factory=dict)
+    activity_profile: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
         ts = now if now is not None else time.time()
@@ -547,6 +650,7 @@ class RhythmPlanSnapshot:
             "notes": list(self.notes),
             "subjective_feel": self.subjective_feel,
             "effective_weights": dict(self.effective_weights),
+            "activity_profile": dict(self.activity_profile),
         }
 
 
@@ -1022,6 +1126,9 @@ def solve_rhythm_plan_stateless(
     stored_next_active_at: float = 0.0,
     recompute_next_window: bool = False,
     effective_weights: dict[str, Any] | None = None,
+    hourly_weights: list[float] | None = None,
+    learned_weekday_weights: list[float] | None = None,
+    activity_profile: dict[str, Any] | None = None,
 ) -> RhythmPlanSnapshot:
     """纯函数式闭式滚动节律求解器（< 0.5 ms，运行时会话后重规划与 WebUI 配置实时预览 100% 同源）。"""
     from .energy import is_sleep_hour_at, local_month_bounds
@@ -1030,7 +1137,10 @@ def solve_rhythm_plan_stateless(
     _, _, m_end, days_in_month = local_month_bounds(now)
     rem_days_raw = max(1.0, (m_end - now) / 86400.0)
 
-    weights_7 = resolve_weekday_weights(energy_cfg)
+    if isinstance(learned_weekday_weights, (list, tuple)) and len(learned_weekday_weights) == 7:
+        weights_7 = [max(0.1, min(5.0, float(x))) for x in learned_weekday_weights]
+    else:
+        weights_7 = resolve_weekday_weights(energy_cfg)
     today_w = weights_7[anchor_date.weekday()]
     is_weekend = anchor_date.weekday() >= 5
 
@@ -1258,7 +1368,11 @@ def solve_rhythm_plan_stateless(
             next_win_at = stored_next_active_at
         else:
             rem_mass = integrate_diurnal_weight(
-                eff_plan_start, w_end, morning_weight=morning_w, evening_weight=evening_w
+                eff_plan_start,
+                w_end,
+                morning_weight=morning_w,
+                evening_weight=evening_w,
+                hourly_weights=hourly_weights,
             )
             # 在加权时间轴上均匀切分：黄金档权重高 -> 现实钟表间隔自动缩短，早间权重低 -> 间隔自动拉长
             step_mass = rem_mass / (n_eff + 0.65)
@@ -1268,6 +1382,7 @@ def solve_rhythm_plan_stateless(
                 step_mass * 0.65,
                 morning_weight=morning_w,
                 evening_weight=evening_w,
+                hourly_weights=hourly_weights,
             )
             min_gap_ts = now + HARD_MIN_BOUT_GAP_MIN * 60.0 if completed_bouts_today > 0 else now
             next_win_at = min(w_end - 300.0, max(min_gap_ts, cand_ts))
@@ -1344,6 +1459,7 @@ def solve_rhythm_plan_stateless(
         notes=notes,
         subjective_feel=feel,
         effective_weights=dict(effective_weights or {}),
+        activity_profile=dict(activity_profile or {}),
     )
 
 
@@ -1363,6 +1479,8 @@ class RhythmPlanner:
         self._cfg = full_cfg
         self.costs = cost_estimator or VariantCostEstimator(db, full_cfg=full_cfg)
         self._last_plan: RhythmPlanSnapshot | None = None
+        self._activity_cache_key: tuple[int, int] | None = None
+        self._activity_cache_val: dict[str, Any] | None = None
 
     def set_full_config(
         self,
@@ -1373,6 +1491,68 @@ class RhythmPlanner:
     ) -> None:
         self._cfg = full_cfg
         self.costs.bind_runtime(full_cfg=full_cfg, prompts=prompts, broker=broker)
+        self._activity_cache_key = None
+
+    def _resolve_activity_weights(
+        self, now: float
+    ) -> tuple[list[float] | None, list[float] | None, dict[str, Any]]:
+        """根据近 N 天 messages 表分布与先验融合生成 24h 与 7 天活跃权重（5 分钟内存缓存）。"""
+        e_cfg = self._cfg.energy
+        morning_w = float(getattr(e_cfg, "morning_activity_weight", 0.65) or 0.65)
+        evening_w = float(getattr(e_cfg, "evening_activity_weight", 1.60) or 1.60)
+        auto_enabled = bool(getattr(e_cfg, "auto_activity_weights", True))
+        learn_days = max(3, min(60, int(getattr(e_cfg, "activity_learn_days", 14) or 14)))
+
+        if not auto_enabled:
+            prior_24 = [
+                round(diurnal_hour_weight(h, morning_weight=morning_w, evening_weight=evening_w), 3)
+                for h in range(24)
+            ]
+            return None, None, {
+                "auto_enabled": False,
+                "source": "prior",
+                "learn_days": learn_days,
+                "total_messages": 0,
+                "distinct_days": 0,
+                "hourly_blend": 0.0,
+                "weekday_blend": 0.0,
+                "hourly_weights": prior_24,
+            }
+
+        bucket = int(now // 300.0)
+        cache_key = (learn_days, bucket)
+        if self._activity_cache_key == cache_key and self._activity_cache_val is not None:
+            raw_prof = self._activity_cache_val
+        else:
+            raw_prof = self._db.get_message_activity_profile(now - learn_days * 86400.0, until_ts=now)
+            self._activity_cache_key = cache_key
+            self._activity_cache_val = raw_prof
+
+        hourly_w, hr_blend, awake_msgs = learn_diurnal_hourly_weights(
+            hourly_counts=raw_prof.get("hourly_counts"),
+            rhythm_cfg=self._cfg.rhythm,
+            morning_weight=morning_w,
+            evening_weight=evening_w,
+        )
+        weekday_w, wd_blend = learn_weekday_weights(
+            energy_cfg=e_cfg,
+            weekday_totals=raw_prof.get("weekday_totals"),
+            weekday_days=raw_prof.get("weekday_days"),
+        )
+        source = "learned" if (hr_blend > 0.0 or wd_blend > 0.0) else "prior"
+        summary = {
+            "auto_enabled": True,
+            "source": source,
+            "learn_days": learn_days,
+            "total_messages": int(raw_prof.get("total_messages") or 0),
+            "awake_messages": awake_msgs,
+            "distinct_days": int(raw_prof.get("distinct_days") or 0),
+            "hourly_blend": hr_blend,
+            "weekday_blend": wd_blend,
+            "hourly_weights": hourly_w,
+            "weekday_weights": weekday_w,
+        }
+        return (hourly_w if hr_blend > 0.0 else None), (weekday_w if wd_blend > 0.0 else None), summary
 
     def _load_runtime_state(self, now: float) -> dict[str, Any]:
         awake_key, _, _, _, _ = resolve_awake_day_window(now, self._cfg.rhythm)
@@ -1517,6 +1697,7 @@ class RhythmPlanner:
             "completion": round(w_out, 4),
             "source": w_src,
         }
+        hourly_w, learned_wd_w, act_profile = self._resolve_activity_weights(ts)
         # 从近 24 小时被动直呼样本温和校准 direct_per_hour
         plan = solve_rhythm_plan_stateless(
             now=ts,
@@ -1537,6 +1718,9 @@ class RhythmPlanner:
             stored_next_active_at=st["next_active_window_at"],
             recompute_next_window=recompute_window or (st["next_active_window_at"] <= 0.0),
             effective_weights=eff_weights,
+            hourly_weights=hourly_w,
+            learned_weekday_weights=learned_wd_w,
+            activity_profile=act_profile,
         )
         if (persist_window or st["next_active_window_at"] <= 0.0) and (
             st["next_active_window_at"] != plan.next_active_window_at

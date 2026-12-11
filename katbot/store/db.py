@@ -2488,6 +2488,66 @@ class KatBotDB:
         ).fetchall()
         return {str(r["chat_id"]): int(r["cnt"]) for r in rows}
 
+    def get_message_activity_profile(
+        self,
+        since_ts: float,
+        *,
+        until_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """按本地时区聚合统计窗口内非己方消息的 24 小时与星期分布（供节律规划器自动学习群作息权重）。"""
+        where = "WHERE is_self = 0 AND created_at >= ?"
+        params: list[Any] = [float(since_ts)]
+        if until_ts is not None:
+            where += " AND created_at < ?"
+            params.append(float(until_ts))
+
+        hourly_counts = [0] * 24
+        hour_rows = self._conn.execute(
+            f"""
+            SELECT CAST(strftime('%H', created_at, 'unixepoch', 'localtime') AS INTEGER) AS hr,
+                   COUNT(*) AS cnt
+            FROM messages
+            {where}
+            GROUP BY hr
+            """,
+            tuple(params),
+        ).fetchall()
+        total_msgs = 0
+        for r in hour_rows:
+            hr = int(r["hr"] or 0) % 24
+            cnt = int(r["cnt"] or 0)
+            hourly_counts[hr] += cnt
+            total_msgs += cnt
+
+        weekday_totals = [0] * 7
+        weekday_days = [0] * 7
+        dow_rows = self._conn.execute(
+            f"""
+            SELECT CAST(strftime('%w', created_at, 'unixepoch', 'localtime') AS INTEGER) AS dow,
+                   COUNT(*) AS cnt,
+                   COUNT(DISTINCT date(created_at, 'unixepoch', 'localtime')) AS days
+            FROM messages
+            {where}
+            GROUP BY dow
+            """,
+            tuple(params),
+        ).fetchall()
+        distinct_days = 0
+        for r in dow_rows:
+            # SQLite %w: 0=周日, 1=周一..6=周六 -> 转为 Python weekday: 0=周一..6=周日
+            py_wd = (int(r["dow"] or 0) - 1) % 7
+            weekday_totals[py_wd] = int(r["cnt"] or 0)
+            weekday_days[py_wd] = int(r["days"] or 0)
+            distinct_days += int(r["days"] or 0)
+
+        return {
+            "total_messages": total_msgs,
+            "distinct_days": distinct_days,
+            "hourly_counts": hourly_counts,
+            "weekday_totals": weekday_totals,
+            "weekday_days": weekday_days,
+        }
+
     def get_token_analytics(
         self,
         *,

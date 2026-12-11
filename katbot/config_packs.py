@@ -77,28 +77,12 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "target_active_bout_minutes",
         "evening_activity_weight",
         "morning_activity_weight",
+        "auto_activity_weights",
+        "activity_learn_days",
         "max_active_duty_ratio",
         "rest_patrol_per_chat_messages",
         "rest_patrol_total_messages",
         "rest_patrol_max_steps",
-        "window_5h_budget",
-        "window_5h_ratio",
-        "window_5h_enter_pct",
-        "window_5h_exit_pct",
-        "comfort_waves_per_day",
-        "idle_budget_share",
-        "drain_per_session",
-        "drain_per_loop",
-        "drain_per_message",
-        "drain_per_active_min",
-        "drain_per_10k_tokens",
-        "abundant_threshold",
-        "normal_threshold",
-        "tired_threshold",
-        "recharge_enter_pct",
-        "recharge_exit_pct",
-        "chatter_soft_msgs_15m",
-        "chatter_hard_msgs_15m",
         "mood_baseline",
         "mood_half_life_hours",
         "mood_deadband_low",
@@ -235,6 +219,8 @@ SAFE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
         "consolidation_schedule",
         "consolidation_two_stage",
         "sleep_consolidation_min_interval_hours",
+        "sleep_consolidation_max_retries_per_night",
+        "sleep_consolidation_retry_backoff_sec",
         "sleep_consolidation_max_transcript_chars",
         "sleep_consolidation_max_recent_memories",
         "sleep_consolidation_max_profiles",
@@ -674,8 +660,14 @@ def apply_sanitized_payload_to_config(
                 coerced = max(1.0, min(180.0, float(coerced)))
             elif sec == "energy" and f in ("evening_activity_weight", "morning_activity_weight"):
                 coerced = max(0.15, min(4.0, float(coerced)))
+            elif sec == "energy" and f == "activity_learn_days":
+                coerced = max(3, min(60, int(coerced)))
             elif sec == "energy" and f == "max_active_duty_ratio":
                 coerced = max(0.10, min(0.60, float(coerced)))
+            elif sec == "memory" and f == "sleep_consolidation_max_retries_per_night":
+                coerced = max(1, min(10, int(coerced)))
+            elif sec == "memory" and f == "sleep_consolidation_retry_backoff_sec":
+                coerced = max(60.0, min(21600.0, float(coerced)))
             elif sec == "energy" and f in ("rest_patrol_per_chat_messages", "rest_patrol_total_messages"):
                 coerced = max(0, min(12, int(coerced)))
             elif sec == "energy" and f == "rest_patrol_max_steps":

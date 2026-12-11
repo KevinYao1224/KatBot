@@ -63,14 +63,13 @@ class _Socket:
         return action
 
 
-class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
+from tests.helpers import AsyncTestCase, make_test_config
+
+
+class OneBotProtocolAndFacesTests(AsyncTestCase):
     def setUp(self) -> None:
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.cfg = KatBotConfig()
-        self.cfg.data_dir = Path(tmp.name)
-        self.cfg.bot.self_id = "999"
-        self.cfg.webui.enabled = False
+        super().setUp()
+        self.cfg = make_test_config(self._tmp_dir / "ob", self_id="999")
 
     def _make_app(self) -> tuple[KatBotApp, OneBotReverseWSTransport]:
         transport = OneBotReverseWSTransport(self.cfg.transport, self.cfg.bot)
@@ -368,3 +367,137 @@ class OneBotIngressTests(unittest.IsolatedAsyncioTestCase):
 
         socket.disconnect()
         await asyncio.wait_for(connection, 2)
+
+    async def test_onebot_send_status_check_and_ws_disconnect_cleanup(self) -> None:
+        """验证 OneBot send_message 检查 status/retcode，断线时清理挂起 echo 并忽略非法包。"""
+        tr = OneBotReverseWSTransport(self.cfg.transport, self.cfg.bot)
+
+        async def _fail_status(action: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+            return {"status": "failed", "retcode": 100, "wording": "群已禁言"}
+
+        tr._call_api = _fail_status  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError) as cm:
+            await tr.send_message("group:1234", "hi")
+        self.assertIn("群已禁言", str(cm.exception))
+
+        async def _fail_retcode(action: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+            return {"status": "ok", "retcode": 1200, "msg": "rate_limited"}
+
+        tr._call_api = _fail_retcode  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            await tr.send_message("group:1234", "hi")
+
+        async def _ok_send(action: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+            return {"status": "ok", "retcode": 0, "data": {"message_id": 98765}}
+
+        tr._call_api = _ok_send  # type: ignore[method-assign]
+        self.assertEqual(await tr.send_message("group:1234", "hi"), "98765")
+
+        received: list[Message] = []
+
+        async def _on_msg(m: Message, name: str) -> None:
+            received.append(m)
+
+        tr.set_on_message(_on_msg)
+
+        class _FakeWS:
+            def __init__(self, frames: list[str]) -> None:
+                self._frames = frames
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                if not self._frames:
+                    raise StopAsyncIteration
+                return self._frames.pop(0)
+
+            async def close(self, **_kwargs: Any) -> None:
+                pass
+
+        loop = asyncio.get_running_loop()
+        pending_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        tr._pending_echo["echo_hanging"] = pending_fut
+        fake_ws = _FakeWS(
+            [
+                json.dumps([1, 2, 3]),
+                json.dumps(
+                    {
+                        "post_type": "message",
+                        "message_type": "group",
+                        "group_id": None,
+                        "self_id": self.cfg.bot.self_id,
+                        "user_id": 111,
+                        "message": "bad group",
+                    }
+                ),
+            ]
+        )
+        with patch.object(tr, "_sync_group_list", return_value=None):
+            await tr._handle_connection(fake_ws)
+            await tr.stop()
+
+        self.assertEqual(received, [])
+        self.assertTrue(pending_fut.done())
+        with self.assertRaises(ConnectionError):
+            pending_fut.result()
+
+    def test_parse_rich_segments_cq_codes_forwards_and_helpers(self) -> None:
+        """验证 OneBot 消息段（语音/视频/卡片/@全体/合并转发）、CQ 码与 _positive_qq_id 边界。"""
+        from katbot.transport.onebot_ws import (
+            _parse_chat_id,
+            _positive_qq_id,
+            normalize_forward_nodes,
+            parse_onebot_message_rich,
+        )
+
+        self.assertEqual(_positive_qq_id(12345), "12345")
+        self.assertEqual(_positive_qq_id("12345"), "12345")
+        self.assertEqual(_positive_qq_id(0), "")
+        self.assertEqual(_positive_qq_id(-5), "")
+        self.assertEqual(_positive_qq_id("0123"), "")
+        self.assertEqual(_positive_qq_id(True), "")
+        self.assertEqual(_parse_chat_id("group:900"), ("group", "900"))
+        with self.assertRaises(ValueError):
+            _parse_chat_id("900")
+
+        text, is_at, meta = parse_onebot_message_rich(
+            [
+                {"type": "reply", "data": {"id": "m42"}},
+                {"type": "at", "data": {"qq": "999"}},
+                {"type": "at", "data": {"qq": "all"}},
+                {"type": "record", "data": {}},
+                {"type": "video", "data": {}},
+                {"type": "json", "data": {"data": "{}"}},
+                {"type": "forward", "data": {"id": "fwd-1", "content": [{"user_id": 1, "nickname": "甲", "content": "hi"}]}},
+            ],
+            "999",
+        )
+        self.assertTrue(is_at)
+        self.assertEqual(meta["reply_to_pid"], "m42")
+        self.assertIn("@你", text)
+        self.assertIn("@全体成员", text)
+        self.assertIn("[语音]", text)
+        self.assertIn("[视频]", text)
+        self.assertIn("[卡片消息]", text)
+        self.assertIn("[合并转发(1条)]", text)
+
+        cq_text, cq_at, cq_meta = parse_onebot_message_rich(
+            "[CQ:reply,id=r9][CQ:at,qq=999][CQ:image,file=a.png][CQ:forward,id=f9]",
+            "999",
+        )
+        self.assertTrue(cq_at)
+        self.assertEqual(cq_meta["reply_to_pid"], "r9")
+        self.assertEqual(cq_meta["forwards"][0]["forward_id"], "f9")
+        self.assertIn("@你", cq_text)
+        self.assertIn("[图片]", cq_text)
+        self.assertIn("[合并转发]", cq_text)
+
+        # Reply-only empty message falls back to [引用回复]
+        r_only, _, _ = parse_onebot_message_rich([{"type": "reply", "data": {"id": "r1"}}], "999")
+        self.assertEqual(r_only, "[引用回复]")
+        self.assertEqual(normalize_forward_nodes("not-a-list", "999"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

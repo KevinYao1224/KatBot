@@ -16,8 +16,12 @@ from katbot.tools.registry import ToolBroker, ToolExecutionContext
 from katbot.transport.mock import MockTransport
 
 
-class ChatGuards1111Tests(unittest.IsolatedAsyncioTestCase):
+from tests.helpers import AsyncTestCase
+
+
+class ChatGuardsTests(AsyncTestCase):
     def setUp(self) -> None:
+        super().setUp()
         self.cfg = KatBotConfig()
         self.cfg.horizon.open_chat_latest_count = 1
         self.cfg.horizon.dynamic_unread_near_ratio = 0

@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import httpx
+from katbot.capabilities.fun_dice import FunDiceCapability
+from tests.helpers import AsyncTestCase, InProcessWebUIClient, make_test_config
 
 from katbot.app import KatBotApp
 from katbot.config import (
@@ -40,13 +41,7 @@ def _make_console_test_config(tmp_dir: Path, repo_root: Path) -> KatBotConfig:
     )
 
 
-class DeveloperConsoleTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parents[1]
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_console_test_"))
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+class DeveloperConsoleTests(AsyncTestCase):
 
     async def test_unified_console_actions_webui_and_wake_injection(self) -> None:
         """验证抽象后的 DeveloperConsoleManager：投喂统一路由、心情/精力/记忆/档案/节律/纯消息干预、撤销与单次唤醒消费。"""
@@ -78,13 +73,11 @@ class DeveloperConsoleTests(unittest.IsolatedAsyncioTestCase):
         cfg.webui.port = 0
         transport = MockTransport()
         app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
-        await app.start()
         try:
-            assert app.webui is not None
             app.state.people.observe_sender("55001", "小测试")
             app.state.people.record_at_success("55001")
 
-            async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
+            async with InProcessWebUIClient(app) as client:
                 # 1. 通过调试台统一接口投喂 Token（带自定义 console_message）
                 r_feed = await client.post(
                     "/api/console/action",
@@ -292,7 +285,7 @@ class DeveloperConsoleTests(unittest.IsolatedAsyncioTestCase):
         assert app.webui is not None
         await app.webui.start()
         try:
-            async with httpx.AsyncClient(base_url=app.webui.url, timeout=10.0) as client:
+            async with InProcessWebUIClient(app) as client:
                 r_old = await client.post("/api/feed", json={"amount": 25_000, "note": "旧入口投喂"})
                 self.assertEqual(r_old.status_code, 200)
                 self.assertIn("event", r_old.json())
@@ -315,6 +308,99 @@ class DeveloperConsoleTests(unittest.IsolatedAsyncioTestCase):
             await app.webui.stop()
             await app.stop()
 
+
+
+    async def test_developer_token_feeding_cli_webui_and_wake_notice(self) -> None:
+        """验证开发者「投喂 Token」全链路：CLI 与 WebUI POST /api/feed 提高本日精力上限与心情、下次唤醒收到特殊提示且消费后不重复。"""
+
+        from katbot.state.cli import feed_tokens_cli
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "f1",
+                            "close_session",
+                            {"short_term_memo": "收到投喂很开心", "session_vibe": "good"},
+                        )
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "f2",
+                            "close_session",
+                            {"short_term_memo": "第二次醒来不再重复投喂提示"},
+                        )
+                    ]
+                ),
+            ]
+        )
+        cfg = make_test_config(self._tmp_dir / 'feed_core')
+        cfg.data_dir = self._tmp_dir
+        cfg.energy.window_5h_budget = 100_000
+        cfg.energy.monthly_effective_budget = 1_800_000
+        cfg.webui.enabled = True
+        cfg.webui.host = "127.0.0.1"
+        cfg.webui.port = 0
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+
+            # 先消耗部分今日额度，验证投喂同时抬升今日有效额度、月总额度与心情
+            app.state.psyche.energy_engine.record_usage(
+                role="main",
+                model="test-flash",
+                prompt_tokens=40_000,
+                cached_tokens=0,
+                completion_tokens=0,
+            )
+            before_energy = app.state.psyche.energy_engine.evaluate()
+            before_mood = app.state.psyche.mood.evaluate()
+
+            # 1. 通过 WebUI POST /api/feed 投喂 60_000 Token
+            async with InProcessWebUIClient(app) as client:
+                r_feed = await client.post(
+                    "/api/feed",
+                    json={"amount": 60_000, "note": "晚上加个鸡腿"},
+                )
+                self.assertEqual(r_feed.status_code, 200)
+                body = r_feed.json()
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["feed"]["amount"], 60_000)
+                self.assertGreater(body["mood"]["score"], before_mood.score)
+
+                ov = (await client.get("/api/overview")).json()
+                self.assertEqual(ov["psyche"]["energy"]["fed_today"], 60_000)
+                self.assertGreater(
+                    ov["psyche"]["energy"]["daily_effective_budget"],
+                    before_energy.daily_effective_budget,
+                )
+                self.assertEqual(len(ov["feeds"]["pending"]), 1)
+
+            # 2. 通过 CLI 工具函数再投喂 40_000 Token（验证 SQLite WAL 跨路径热生效）
+            cli_res = feed_tokens_cli(cfg, 40_000, note="再补一杯冰美式")
+            self.assertEqual(cli_res["feed"]["amount"], 40_000)
+
+            after_energy = app.state.psyche.energy_engine.evaluate()
+            self.assertEqual(after_energy.fed_today, 100_000)
+            self.assertEqual(after_energy.monthly_effective_budget, 1_900_000)
+            self.assertGreater(after_energy.remaining_today, before_energy.remaining_today)
+
+            # 3. 唤醒 Session 1 -> 应当看到特殊投喂提示，包含两条投喂与附言
+            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="巡检")
+            s1_wake = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"][1]["content"]
+            self.assertIn("收到开发者的特殊投喂", s1_wake)
+            self.assertIn("晚上加个鸡腿", s1_wake)
+            self.assertIn("再补一杯冰美式", s1_wake)
+
+            # 4. 再次唤醒 Session 2 -> 已消费的投喂提示不再重复出现
+            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT, summary="二次巡检")
+            s2_wake = [c for c in llm.call_history if c["role"] == "main"][-1]["messages"][1]["content"]
+            self.assertNotIn("收到开发者的特殊投喂", s2_wake)
+        finally:
+            await app.stop()
 
 if __name__ == "__main__":
     unittest.main()

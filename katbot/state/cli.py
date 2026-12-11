@@ -268,6 +268,8 @@ def _render_state_markdown(bundle: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 二、拟人身心状态与 ROI（Psyche & ROI）")
     mood_d = psy.get("mood") or {}
+    plan_d = psy.get("rhythm_planner") or {}
+    cv_d = psy.get("cost_variants") or {}
     bat_d = psy.get("social_battery") or {}
     cal_d = psy.get("energy_calibration") or {}
     pro_d = psy.get("proactive_state") or {}
@@ -276,6 +278,21 @@ def _render_state_markdown(bundle: dict[str, Any]) -> str:
         f"(last_vibe={mood_d.get('last_vibe', 'neutral')}, long_ema={mood_d.get('long_ema', 50.0)}, "
         f"pos×{mood_d.get('pos_gain', 1.0)} / neg×{mood_d.get('neg_gain', 1.0)} / bias={mood_d.get('delta_bias', 0.0):+.2f})"
     )
+    if plan_d:
+        bout_d = plan_d.get("bout") if isinstance(plan_d.get("bout"), dict) else {}
+        lines.append(
+            f"- 节律规划器：{plan_d.get('awake_day_key', '-')} · 已完成波次 {int(plan_d.get('completed_bouts') or 0)} "
+            f"(进行中={bool(bout_d.get('active', False))})"
+        )
+    if cv_d and isinstance(cv_d.get("variants"), dict):
+        v_parts = [
+            f"{k}:{int(v.get('samples') or 0)}样本"
+            for k, v in cv_d["variants"].items()
+            if isinstance(v, dict) and float(v.get("samples") or 0) > 0
+        ]
+        lines.append(
+            f"- 变体单耗校准：{cv_d.get('model') or '-'} · " + (" / ".join(v_parts) if v_parts else "初始先验")
+        )
     if bat_d:
         lines.append(
             f"- 拟人社交电量：{bat_d.get('battery', 100.0):.1f}% "

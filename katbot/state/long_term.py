@@ -26,7 +26,7 @@ from uuid import uuid4
 
 from ..config import BotIdentityConfig, HorizonConfig, MemoryConfig, ThinkingConfig
 from ..llm.base import BaseLLMClient
-from ..llm.thinking import resolve_subtask_thinking
+from ..llm.thinking import resolve_subtask_thinking, thinking_budget_for_level
 from ..store.db import KatBotDB, tokenize_for_fts, unpack_embedding
 from ..store.models import HandoffState, MemoryItem, ObservedSpan, PlanItem, SessionClosedEvent
 from ..utils import format_relative_time
@@ -959,12 +959,25 @@ class LongTermMemoryState:
     def _load_sleep_state(self) -> dict[str, Any]:
         raw = self._db.get_state(self._SLEEP_STATE_KEY)
         if not isinstance(raw, dict):
-            return {"last_run_at": 0.0, "last_run_day": "", "last_stats": {}}
+            return {
+                "last_run_at": 0.0,
+                "last_run_day": "",
+                "last_run_id": "",
+                "last_stats": {},
+                "fail_day": "",
+                "fail_count": 0,
+                "last_fail_at": 0.0,
+                "last_fail_reason": "",
+            }
         return {
             "last_run_at": float(raw.get("last_run_at") or 0.0),
             "last_run_day": str(raw.get("last_run_day") or ""),
             "last_run_id": str(raw.get("last_run_id") or ""),
             "last_stats": raw.get("last_stats") if isinstance(raw.get("last_stats"), dict) else {},
+            "fail_day": str(raw.get("fail_day") or ""),
+            "fail_count": max(0, int(raw.get("fail_count") or 0)),
+            "last_fail_at": float(raw.get("last_fail_at") or 0.0),
+            "last_fail_reason": str(raw.get("last_fail_reason") or ""),
         }
 
     def _save_sleep_state(self, *, run_at: float, day_key: str, run_id: str, stats: dict[str, Any]) -> None:
@@ -975,8 +988,34 @@ class LongTermMemoryState:
                 "last_run_day": str(day_key),
                 "last_run_id": run_id,
                 "last_stats": dict(stats),
+                "fail_day": "",
+                "fail_count": 0,
+                "last_fail_at": 0.0,
+                "last_fail_reason": "",
             },
         )
+
+    def _record_sleep_failure(self, *, ts: float, day_key: str, reason: str) -> int:
+        """记录当晚失败次数与时间，防止截断/异常导致整夜死循环重试烧 Token。"""
+        st = self._load_sleep_state()
+        new_count = (st["fail_count"] + 1) if st["fail_day"] == day_key else 1
+        try:
+            self._db.set_state(
+                self._SLEEP_STATE_KEY,
+                {
+                    "last_run_at": st["last_run_at"],
+                    "last_run_day": st["last_run_day"],
+                    "last_run_id": st["last_run_id"],
+                    "last_stats": st["last_stats"],
+                    "fail_day": str(day_key),
+                    "fail_count": new_count,
+                    "last_fail_at": float(ts),
+                    "last_fail_reason": str(reason or "")[:200],
+                },
+            )
+        except Exception:
+            logger.debug("记录睡眠整理失败计数时写入 runtime_state 失败（已忽略）", exc_info=True)
+        return new_count
 
     def enqueue_sleep_observations(
         self,
@@ -1026,6 +1065,10 @@ class LongTermMemoryState:
             "last_run_at": st["last_run_at"],
             "last_run_day": st["last_run_day"],
             "last_stats": st["last_stats"],
+            "fail_day": st["fail_day"],
+            "fail_count": st["fail_count"],
+            "last_fail_at": st["last_fail_at"],
+            "last_fail_reason": st["last_fail_reason"],
             "next_eligible_in_sec": round(max(0.0, min_iv - elapsed), 1),
         }
 
@@ -1043,6 +1086,14 @@ class LongTermMemoryState:
         )
         if reason != "due":
             return False, reason
+        day_key = self._local_day_key(ts)
+        max_fail = max(1, int(getattr(self._cfg, "sleep_consolidation_max_retries_per_night", 2) or 2))
+        backoff_sec = max(0.0, float(getattr(self._cfg, "sleep_consolidation_retry_backoff_sec", 1800.0) or 0.0))
+        if st["fail_day"] == day_key:
+            if st["fail_count"] >= max_fail:
+                return False, f"retry_limit_reached({st['fail_count']}/{max_fail})"
+            if backoff_sec > 0.0 and st["last_fail_at"] > 0.0 and (ts - st["last_fail_at"]) < backoff_sec:
+                return False, "retry_backoff"
         spans, memos = self._load_sleep_queue()
         since_ts = st["last_run_at"] if st["last_run_at"] > 0 else (ts - 86400.0)
         new_mems = self._db.list_memories_created_since(since_ts, limit=1)
@@ -1279,6 +1330,9 @@ class LongTermMemoryState:
             sleep_level, sleep_scene = resolve_subtask_thinking(
                 self._thinking_cfg, "sleep_consolidate"
             )
+            # 推理模型的 max_tokens 包含 reasoning + JSON 正文，必须为思考预算留足余量防截断死循环
+            think_budget = thinking_budget_for_level(self._thinking_cfg, sleep_level)
+            sleep_max_tokens = max(1400, min(8192, think_budget + 1400))
             try:
                 resp = await self._llm.chat_safe(
                     [
@@ -1287,7 +1341,7 @@ class LongTermMemoryState:
                     ],
                     role="memory",
                     temperature=0.25,
-                    max_tokens=1200,
+                    max_tokens=sleep_max_tokens,
                     thinking_level=sleep_level,
                     usage_meta={
                         "session_id": run_id,
@@ -1297,11 +1351,16 @@ class LongTermMemoryState:
                     },
                 )
             except Exception as exc:
-                logger.exception("夜晚睡眠全局记忆整理调用失败（已保留待整理队列供下次重试）")
+                fail_cnt = self._record_sleep_failure(ts=ts, day_key=day_key, reason=f"llm_error: {exc}")
+                logger.exception(
+                    "夜晚睡眠全局记忆整理调用失败（今夜第 %d 次，已保留待整理队列）",
+                    fail_cnt,
+                )
                 return {
                     "ran": False,
                     "skipped_reason": f"llm_error: {exc}",
                     "applied": 0,
+                    "fail_count": fail_cnt,
                 }
 
             try:
@@ -1309,7 +1368,9 @@ class LongTermMemoryState:
                     return {"ran": False, "skipped_reason": "memory_reset", "applied": 0}
                 data = _extract_json(resp.content, strict=True)
                 if resp.finish_reason != "stop" or data is None:
-                    raise ValueError("incomplete consolidation response")
+                    raise ValueError(
+                        f"incomplete consolidation response (finish_reason={resp.finish_reason!r})"
+                    )
                 prepared = await self._prepare_consolidation(
                     data,
                     targets={m.id: m for m in payload["selected_mems"]},
@@ -1337,6 +1398,7 @@ class LongTermMemoryState:
                                     "category": str(row.get("category") or "").strip().lower(),
                                 }
                             )
+                usage = resp.usage or {}
                 with self._db.atomic(immediate=True):
                     if self._db.memory_work_generation() != generation:
                         return {"ran": False, "skipped_reason": "memory_reset", "applied": 0}
@@ -1355,14 +1417,19 @@ class LongTermMemoryState:
                         "total_memories_reviewed": len(payload["selected_mems"]),
                         "midterm_actions": parsed_midterm_actions,
                         "effective_tokens": self._db.sum_session_effective_tokens(run_id, role="memory"),
+                        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                        "cached_tokens": int(usage.get("cached_tokens") or 0),
+                        "completion_tokens": int(usage.get("completion_tokens") or 0),
                     }
                     self._save_sleep_state(run_at=ts, day_key=day_key, run_id=run_id, stats=stats)
             except ValueError as exc:
-                logger.warning("夜晚睡眠整理结果无效（已保留待整理队列）: %s", exc)
-                return {"ran": False, "skipped_reason": "invalid_response", "applied": 0}
-            except Exception:
-                logger.exception("夜晚睡眠整理应用失败（已保留待整理队列）")
-                return {"ran": False, "skipped_reason": "apply_error", "applied": 0}
+                fail_cnt = self._record_sleep_failure(ts=ts, day_key=day_key, reason=f"invalid_response: {exc}")
+                logger.warning("夜晚睡眠整理结果无效（今夜第 %d 次，已保留待整理队列）: %s", fail_cnt, exc)
+                return {"ran": False, "skipped_reason": "invalid_response", "applied": 0, "fail_count": fail_cnt}
+            except Exception as exc:
+                fail_cnt = self._record_sleep_failure(ts=ts, day_key=day_key, reason=f"apply_error: {exc}")
+                logger.exception("夜晚睡眠整理应用失败（今夜第 %d 次，已保留待整理队列）", fail_cnt)
+                return {"ran": False, "skipped_reason": "apply_error", "applied": 0, "fail_count": fail_cnt}
             logger.info(
                 "夜晚睡眠全局记忆整理完成: day=%s, applied=%d, profiles=%d, spans=%d, new_mems=%d",
                 day_key,

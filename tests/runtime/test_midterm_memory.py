@@ -1,6 +1,8 @@
 """中期记忆板快速衰减、自动过期、零开销 Ping 轻续命、显式/复用转长期、闲置评估、睡眠清理与手动编辑回归测试。"""
 
 from __future__ import annotations
+from katbot.store.models import WakeReason
+from katbot.tools.registry import ToolExecutionContext
 
 import datetime
 import json
@@ -10,7 +12,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-import httpx
+from tests.helpers import AsyncTestCase, InProcessWebUIClient, make_test_config
 
 from katbot.app import KatBotApp
 from katbot.config import KatBotConfig
@@ -41,9 +43,9 @@ def _make_cfg(data_dir: Path, repo_root: Path) -> KatBotConfig:
     return cfg
 
 
-class MidtermLifecycleAndEditorTests(unittest.IsolatedAsyncioTestCase):
+class MidtermMemoryTests(AsyncTestCase):
     def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parent.parent
+        self._repo_root = Path(__file__).resolve().parents[2]
         self._tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     async def test_1_fast_decay_auto_expire_and_timer_protection(self) -> None:
@@ -319,10 +321,9 @@ class MidtermLifecycleAndEditorTests(unittest.IsolatedAsyncioTestCase):
         app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
         server = WebUIServer(app, host="127.0.0.1", port=0)
         try:
-            await server.start()
             app.state.people.observe_sender("u9", "老周", raw_nickname="老周", chat_id="group:9", chat_name="技术群")
 
-            async with httpx.AsyncClient(base_url=server.url, timeout=5.0) as client:
+            async with InProcessWebUIClient(server) as client:
                 # 1. 手动新增
                 r_add = await client.post(
                     "/api/console/action",
@@ -428,13 +429,278 @@ class MidtermLifecycleAndEditorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("board_review_idle_wakes = 3", exported)
             self.assertIn("board_auto_ping_enabled = true", exported)
         finally:
-            await server.stop()
             await app.stop()
 
 
+
+    async def test_1_priority_decay_pool_auto_evict_boost_and_dual_promotion(self) -> None:
+        """验证 8 条优先级衰减池：快速衰减、定时提醒保护、自动淘汰最低有效优先级、boost 续火与双条件自动晋升长期记忆。"""
+        cfg = _make_cfg(self._tmp_dir / "t1", self._repo_root)
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            self.assertEqual(cfg.memory.board_max_items, 8)
+            self.assertEqual(cfg.memory.wake_rag_top_k, 2)
+
+            now = time.time()
+            app.state.people.observe_sender("u1", "阿杰", raw_nickname="阿杰", chat_id="group:1", chat_name="游戏群")
+
+            # 1. 写入 8 条填满中期记忆池：其中 #1 为 30 小时前的 low（有效优先级最低），#2 为未到点提醒（受 +0.35 保护）
+            n1 = app.state.plans.add(
+                "很早之前的碎念",
+                priority="low",
+                created_at=now - 30 * 3600,
+                last_boosted_at=now - 30 * 3600,
+            )
+            n2 = app.state.plans.add(
+                "明晚提醒群里开黑",
+                priority="low",
+                due_at=now + 3600,
+                created_at=now - 36 * 3600,
+                last_boosted_at=now - 36 * 3600,
+            )
+            for i in range(6):
+                app.state.plans.add(
+                    f"常规话题条目{i}",
+                    priority="mid",
+                    created_at=now - 2 * 3600,
+                    last_boosted_at=now - 2 * 3600,
+                )
+
+            self.assertLess(
+                app.state.plans.compute_effective_priority(n1, now),
+                0.20,
+            )
+            self.assertGreater(
+                app.state.plans.compute_eviction_score(n2, now),
+                app.state.plans.compute_eviction_score(n1, now),
+            )
+
+            # 2. 满额写入第 9 条 -> 自动淘汰有效优先级最低的 n1（保留定时提醒 n2）
+            ok, msg, added = app.state.plans.add_note(
+                "阿杰打算周六通宵打黑神话DLC",
+                priority="high",
+                people=["阿杰"],
+                chat_id="group:1",
+                now=now,
+            )
+            self.assertTrue(ok)
+            self.assertIsNotNone(added)
+            self.assertIn("自动淘汰", msg)
+            pending_ids = {p.id for p in app.state.plans.list_pending()}
+            self.assertEqual(len(pending_ids), 8)
+            self.assertNotIn(n1.id, pending_ids)
+            self.assertIn(n2.id, pending_ids)
+            self.assertEqual(app.db.get_plan(n1.id).status, "evicted")
+
+            # 3. 相似度 >= 0.75 自动原地合并续火而非重复占坑
+            ok_dup, msg_dup, merged = app.state.plans.add_note(
+                "阿杰打算周六通宵打黑神话DLC！",
+                priority="high",
+                people=["阿杰"],
+                now=now + 60,
+            )
+            self.assertTrue(ok_dup)
+            self.assertEqual(merged.id, added.id)
+            self.assertEqual(merged.boost_count, 1)
+            self.assertIn("合并续火", msg_dup)
+
+            # 4. boost 续火重置衰减计时并温和升档
+            boosted = app.state.plans.boost_note(merged.id, now=now + 13 * 3600)
+            self.assertEqual(boosted.boost_count, 2)
+            # 满足高频续火条件（boost_count >= 2 且驻留 >= 12h）-> 自动晋升长期记忆并保留人物标签
+            promoted_cnt = await app.state.promote_due_midterm_items(now=now + 13 * 3600)
+            self.assertGreaterEqual(promoted_cnt, 1)
+            self.assertTrue(app.db.get_plan(merged.id).promoted_to_ltm)
+
+            ltm_for_u1 = app.db.list_memories_by_person("u1")
+            self.assertEqual(len(ltm_for_u1), 1)
+            self.assertIn("黑神话", ltm_for_u1[0].content)
+            self.assertIn("u1", ltm_for_u1[0].person_ids)
+
+            # 5. 重复晋升检查：已标记 promoted_to_ltm 不重复写入
+            promoted_again = await app.state.promote_due_midterm_items(now=now + 40 * 3600)
+            self.assertEqual(promoted_again, 0)
+        finally:
+            await app.stop()
+
+    async def test_2_close_session_and_send_message_inline_notes_zero_extra_steps(self) -> None:
+        """验证 close_session(notes=...) 与 send_message(..., and_close=True, notes=...) 0 额外步数更新中期记忆池。"""
+        cfg = _make_cfg(self._tmp_dir / "t2", self._repo_root)
+        llm = MockLLMClient(
+            scripted_responses=[
+                # Session 1: 1 步 send_message(and_close=True, notes=...) 回复并写入中期记忆池
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "s1",
+                            "send_message",
+                            {
+                                "chat_id": "group:200",
+                                "text": "周末我也来围观",
+                                "and_close": True,
+                                "session_vibe": "good",
+                                "notes": {
+                                    "add": [
+                                        {
+                                            "text": "阿杰和小美约周日一起烤肉",
+                                            "priority": "high",
+                                            "people": ["阿杰", "小美"],
+                                        }
+                                    ]
+                                },
+                            },
+                        )
+                    ]
+                ),
+                # Session 2: 1 步 close_session(notes={boost:[1]}) 纯潜水顺手续火
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            "c2",
+                            "close_session",
+                            {
+                                "notes": {
+                                    "boost": [1],
+                                    "add": [{"text": "群里新出的奶茶梗", "priority": "low"}],
+                                }
+                            },
+                        )
+                    ]
+                ),
+            ]
+        )
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[])
+        try:
+            await transport.inject_message(
+                chat_id="group:200",
+                chat_name="日常群",
+                sender_id="u_ajie",
+                sender_name="阿杰",
+                content="周日和小美去烤肉",
+                raw={"sender": {"card": "工位A-杰", "nickname": "阿杰"}},
+            )
+            await transport.inject_message(
+                chat_id="group:200",
+                chat_name="日常群",
+                sender_id="u_xiaomei",
+                sender_name="小美",
+                content="记得带冰可乐",
+                raw={"sender": {"card": "小美", "nickname": "小美"}},
+            )
+
+            out1 = await app.scheduler.run_session_once(
+                WakeSignal(reason=WakeReason.AT_BOT, priority=50, chat_id="group:200")
+            )
+            self.assertEqual(out1.steps, 1)
+            self.assertEqual(out1.messages_sent, 1)
+
+            pend = app.state.plans.list_pending()
+            self.assertEqual(len(pend), 1)
+            self.assertEqual(pend[0].person_ids, ["u_ajie", "u_xiaomei"])
+
+            # Session 2 醒来快照应自动展示中期记忆池（含 @阿杰 @小美 标签与热度）
+            out2 = await app.scheduler.run_session_once(
+                WakeSignal(reason=WakeReason.HEARTBEAT, priority=10, chat_id="group:200")
+            )
+            self.assertEqual(out2.steps, 1)
+            s2_wake = llm.call_history[-1]["messages"][1]["content"]
+            self.assertIn("中期记忆池", s2_wake)
+            self.assertIn("@阿杰", s2_wake)
+            self.assertIn("@小美", s2_wake)
+
+            # Session 2 close_session(notes=...) 完成了 boost + add
+            p1 = app.db.get_plan(pend[0].id)
+            self.assertEqual(p1.boost_count, 1)
+            self.assertEqual(len(app.state.plans.list_pending()), 2)
+        finally:
+            await app.stop()
+
+    async def test_2_mid_term_note_board_limits_and_promote_to_long_term(self) -> None:
+        """验证自主中期记忆笔记板：无定时写入、严格条数与总字数上限拦截、删除时可选转存长期记忆或忘掉。"""
+        cfg = make_test_config(self._tmp_dir / 'nb_t2')
+        cfg.memory.board_max_items = 2
+        cfg.memory.board_max_total_chars = 40
+        cfg.memory.board_max_item_chars = 25
+        app = KatBotApp(cfg, transport=MockTransport(), llm=MockLLMClient(), capabilities=[])
+        try:
+            app.state.people.observe_sender("u_cat", "猫猫同学")
+            ctx = ToolExecutionContext(session_id="s_board", focus_chat_id="group:700", focus_chat_type="group")
+
+            # 1. 单条超长被拒
+            r_too_long = await app.broker.execute(
+                "manage_notes", {"action": "add", "content": "这是一条明显超过二十五个字的超级啰嗦的中期笔记测试条目"}, ctx
+            )
+            self.assertIn("单条笔记过长", r_too_long)
+
+            # 2. 写入 2 条无定时笔记（共 22 字，带不同优先级）
+            r1 = await app.broker.execute(
+                "manage_notes", {"action": "add", "content": "猫猫同学周末去漫展", "priority": "high"}, ctx
+            )
+            self.assertIn("已写入中期记忆池", r1)
+            r2 = await app.broker.execute(
+                "manage_notes", {"action": "add", "content": "群里在聊黑神话DLC", "priority": "low"}, ctx
+            )
+            self.assertIn("已写入中期记忆池", r2)
+
+            # 3. 满条数上限 (2/2) -> v1.11.0 自动淘汰最低优先级旧条目（#2），无需拒绝重试
+            r_evict = await app.broker.execute(
+                "memory", {"action": "add", "text": "第三条自动挤掉低优条目", "priority": "mid"}, ctx
+            )
+            self.assertIn("自动淘汰", r_evict)
+            self.assertEqual(len(app.state.plans.list_pending()), 2)
+
+            # 4. 唤醒快照注入中期记忆池容量与内容
+            wake_sec = app.state.plans.format_wake_section()
+            self.assertIn("中期记忆池", wake_sec)
+            self.assertIn("2/2 条", wake_sec)
+            self.assertIn("猫猫同学周末去漫展", wake_sec)
+
+            # 5. 删除第 1 条并选择沉淀进长期记忆（关联到 猫猫同学 -> user:u_cat）
+            items = app.state.plans.list_pending()
+            id1 = next(p.id for p in items if "漫展" in p.content)
+            id2 = next(p.id for p in items if p.id != id1)
+            r_prom = await app.broker.execute(
+                "manage_notes",
+                {
+                    "action": "remove",
+                    "note_id": id1,
+                    "promote_to_long_term": True,
+                    "about_nickname": "猫猫同学",
+                    "category": "episode",
+                },
+                ctx,
+            )
+            self.assertIn("沉淀进长期记忆", r_prom)
+            self.assertIn("user:u_cat", r_prom)
+            mems = app.db.list_active_memories(limit=10)
+            self.assertEqual(len(mems), 1)
+            self.assertEqual(mems[0].scope_type, "user")
+            self.assertEqual(mems[0].scope_id, "u_cat")
+            self.assertIn("漫展", mems[0].content)
+
+            # 6. 删除第 2 条并直接忘掉（不进长期记忆）
+            r_forget = await app.broker.execute(
+                "manage_notes", {"action": "remove", "note_id": id2, "promote_to_long_term": False}, ctx
+            )
+            self.assertIn("直接忘掉", r_forget)
+            self.assertEqual(len(app.db.list_active_memories(limit=10)), 1)
+            self.assertEqual(len(app.state.plans.list_pending()), 0)
+
+            # 7. 总字数超限自动淘汰旧条目（1 条 22 字 + 1 条 22 字 > 40 字 -> 淘汰第一条，仅留新条）
+            await app.broker.execute("manage_notes", {"action": "add", "content": "A" * 22, "priority": "low"}, ctx)
+            r_char_evict = await app.broker.execute(
+                "manage_notes", {"action": "add", "content": "B" * 22, "priority": "high"}, ctx
+            )
+            self.assertIn("自动淘汰", r_char_evict)
+            self.assertEqual(len(app.state.plans.list_pending()), 1)
+            self.assertEqual(app.state.plans.list_pending()[0].content, "B" * 22)
+        finally:
+            await app.stop()
+
 class MidtermBoardCLITests(unittest.TestCase):
     def setUp(self) -> None:
-        self._repo_root = Path(__file__).resolve().parent.parent
+        self._repo_root = Path(__file__).resolve().parents[2]
         self._tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_cli_memory_plans_crud(self) -> None:

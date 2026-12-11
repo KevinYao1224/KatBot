@@ -502,6 +502,9 @@ class BotState:
                     variant_key="sleep_consolidate",
                     effective_tokens=eff_used,
                     steps=1,
+                    prompt_tokens=int(stats.get("prompt_tokens") or 0),
+                    cached_tokens=int(stats.get("cached_tokens") or 0),
+                    completion_tokens=int(stats.get("completion_tokens") or 0),
                     now=ts,
                 )
         return stats

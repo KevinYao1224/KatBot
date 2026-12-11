@@ -6,6 +6,11 @@
 """
 
 from __future__ import annotations
+from katbot.capabilities.fun_dice import FunDiceCapability
+from katbot.store.db import KatBotDB
+from katbot.llm.mock_llm import MockLLMClient
+from katbot.state.long_term import _extract_json
+from katbot.store.models import MemoryItem
 
 import asyncio
 import datetime
@@ -18,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import httpx
+from tests.helpers import AsyncTestCase, InProcessWebUIClient, collect_tool_outputs, make_test_config
 
 from katbot import __version__
 from katbot.app import KatBotApp
@@ -90,10 +95,15 @@ class _SleepProbeLLM(BaseLLMClient):
         return self._main_steps[idx]
 
 
-class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
+class DayNightMemoryTests(AsyncTestCase):
+    def _build_app(self, llm: MockLLMClient):
+        cfg = make_test_config(self._tmp_dir / "core_mem")
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        return app, transport
     def setUp(self) -> None:
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_v1140_"))
-        self._repo_root = Path(__file__).resolve().parent.parent
+        self._repo_root = Path(__file__).resolve().parents[2]
         self.addCleanup(shutil.rmtree, self._tmp_dir, ignore_errors=True)
 
     async def test_1_version_budget_subjective_notes_people_and_auto_familiarity(self) -> None:
@@ -396,6 +406,8 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_nightly_results_leave_all_evidence_available_for_retry(self) -> None:
         cfg = _make_v1140_config(self._tmp_dir / "invalid-night", self._repo_root)
+        cfg.memory.sleep_consolidation_max_retries_per_night = 10
+        cfg.memory.sleep_consolidation_retry_backoff_sec = 0.0
         llm = _SleepProbeLLM()
         app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
         self.addAsyncCleanup(app.stop)
@@ -428,6 +440,58 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await memory.run_sleep_consolidation(now=now))["ran"])
         self.assertIn("captured evidence", llm.memory_calls[-1]["user"])
         self.assertEqual(memory.get_sleep_consolidation_status(now)["pending_spans"], 0)
+
+    async def test_nightly_sleep_consolidation_scales_max_tokens_and_caps_retries(self) -> None:
+        """验证睡眠整理按思考预算动态放大 max_tokens 防截断，且每晚失败重试受退避与次数上限保护。"""
+        cfg = _make_v1140_config(self._tmp_dir / "sleep-retry-cap", self._repo_root)
+        cfg.thinking.sleep_consolidate = "medium"
+        cfg.thinking.budget_medium = 1536
+        cfg.memory.sleep_consolidation_max_retries_per_night = 2
+        cfg.memory.sleep_consolidation_retry_backoff_sec = 1800.0
+        llm = _SleepProbeLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        self.addAsyncCleanup(app.stop)
+        memory = app.state.long_term
+        import datetime as _dt
+        now = _dt.datetime(2026, 12, 11, 2, 0, 0).timestamp()
+        msg = app.db.append_message(Message("group:1", "group", "102", "Alice", "测试睡眠整理截断保护"))
+        memory.enqueue_sleep_observations([ObservedSpan(msg.chat_id, msg.chat_type, msg.seq, msg.seq)], now=now)
+
+        truncated = LLMResponse(content="", finish_reason="length")
+        with patch.object(llm, "chat_safe", wraps=llm.chat_safe) as spied:
+            with patch.object(llm, "chat_safe", return_value=truncated) as mocked:
+                s1 = await app.state.maybe_run_sleep_consolidation(now=now)
+                self.assertFalse(s1["ran"])
+                self.assertEqual(s1["fail_count"], 1)
+                self.assertEqual(mocked.call_count, 1)
+                # max_tokens 必须大于 budget_medium(1536) 至少留出 1400 给 JSON 正文
+                self.assertGreaterEqual(mocked.call_args.kwargs["max_tokens"], 2900)
+
+                # 10 分钟后仍在 30 分钟退避期内 -> 直接跳过，不再调用 LLM
+                s_backoff = await app.state.maybe_run_sleep_consolidation(now=now + 600)
+                self.assertFalse(s_backoff["ran"])
+                self.assertEqual(s_backoff["skipped_reason"], "retry_backoff")
+                self.assertEqual(mocked.call_count, 1)
+
+                # 35 分钟后第 2 次重试仍失败 -> 达到每晚 2 次上限
+                s2 = await app.state.maybe_run_sleep_consolidation(now=now + 2100)
+                self.assertFalse(s2["ran"])
+                self.assertEqual(s2["fail_count"], 2)
+                self.assertEqual(mocked.call_count, 2)
+
+                # 2 小时后依然受当晚重试上限拦截，绝不再整夜死循环烧钱
+                s3 = await app.state.maybe_run_sleep_consolidation(now=now + 7200)
+                self.assertFalse(s3["ran"])
+                self.assertIn("retry_limit_reached", s3["skipped_reason"])
+                self.assertEqual(mocked.call_count, 2)
+            _ = spied
+
+        # 手动 force=True 仍可强制恢复，成功后清零失败计数
+        s_force = await app.state.maybe_run_sleep_consolidation(force=True, now=now + 7500)
+        self.assertTrue(s_force["ran"])
+        st = memory.get_sleep_consolidation_status(now + 7500)
+        self.assertEqual(st["fail_count"], 0)
+        self.assertEqual(st["fail_day"], "")
 
     async def test_realtime_batch_with_only_malformed_operations_retries_captured_evidence(self) -> None:
         cfg = _make_v1140_config(self._tmp_dir / "realtime-retry", self._repo_root)
@@ -690,14 +754,13 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
         app = KatBotApp(cfg, transport=MockTransport(), llm=_SleepProbeLLM(), capabilities=[])
         self.addAsyncCleanup(app.stop)
         server = WebUIServer(app, port=0)
-        await server.start()
         self.addAsyncCleanup(server.stop)
         app.state.people.observe_sender("102", "Alice")
         app.state.long_term.note_impression(content="tagged lifetime memory", person_ids=["102"])
         plan = app.db.add_plan("midterm note", person_ids=["102"])
         app.state.long_term.enqueue_sleep_observations([], memo="queued memo")
 
-        async with httpx.AsyncClient(base_url=server.url, timeout=2, trust_env=False) as client:
+        async with InProcessWebUIClient(server) as client:
             for endpoint, flags in (
                 ("purge_person", ("include_profiles", "clear_midterm_person_tags")),
                 ("purge_all", ("include_memories", "include_profiles", "clear_midterm_person_tags", "clear_sleep_queue")),
@@ -729,6 +792,571 @@ class TestV1140DayNightMemory(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(app.state.people.get("102"))
             self.assertEqual(app.state.long_term.get_sleep_consolidation_status()["pending_memos"], 1)
 
+
+
+    async def test_memory_recall_serendipity_and_progressive_skill(self) -> None:
+        """验证统一长期记忆池召回、随机联想抽样以及 Skill 动态挂载按需工具。"""
+        llm = MockLLMClient(
+            scripted_responses=[
+                # 1. 打开群聊
+                LLMResponse(tool_calls=[ToolCall("m1", "open_chat", {"chat_id": "group:4004"})]),
+                # 2. 统一记忆池中 recall_memory 可同时检索 user 与 group 印象
+                LLMResponse(
+                    tool_calls=[ToolCall("m2", "recall_memory", {"query": "烤肉 奶茶"})]
+                ),
+                # 3. 尚未加载 skill 时尝试调用动态工具 roll_or_pick 应被拦截
+                LLMResponse(
+                    tool_calls=[ToolCall("m3", "roll_or_pick", {"mode": "coin"})]
+                ),
+                # 4. 加载 casual_games Skill 后再调用 roll_or_pick 应成功
+                LLMResponse(
+                    tool_calls=[ToolCall("m4", "load_skill", {"skill_name": "casual_games"})]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("m5", "roll_or_pick", {"mode": "pick", "options": ["火锅", "烧烤"]})
+                    ]
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        ToolCall("m6", "close_session", {"short_term_memo": "测试完毕"})
+                    ]
+                ),
+            ]
+        )
+        app, transport = self._build_app(llm)
+        try:
+            app.memory.note_impression(
+                content="小明之前提过超爱吃韩式烤肉",
+                scope_type="user",
+                scope_id="2001",
+                keywords="烤肉 小明",
+                importance=0.9,
+            )
+            app.memory.note_impression(
+                content="群里大家都觉得周四拼奶茶最划算",
+                scope_type="group",
+                scope_id="4004",
+                keywords="奶茶 周四",
+                importance=0.8,
+            )
+            await transport.inject_message(
+                chat_id="group:4004",
+                chat_name="吃货群",
+                sender_id="u2",
+                sender_name="小红",
+                content="晚上吃火锅还是烧烤？",
+            )
+
+            await app.trigger_manual_wake(reason=WakeReason.HEARTBEAT)
+
+            # 验证非紧急心跳的 Wake Observation 里包含随机联想区块与 Skill 目录
+            wake_msg = llm.call_history[0]["messages"][1]["content"]
+            self.assertIn("随机飘过的零星联想", wake_msg)
+            self.assertIn("casual_games", wake_msg)
+
+            tool_outputs = collect_tool_outputs(llm.call_history)
+
+            # 统一记忆池应同时召回 user 与 group 印象
+            self.assertIn("拼奶茶", tool_outputs[1])
+            self.assertIn("韩式烤肉", tool_outputs[1])
+
+            # 未 load_skill 前调用动态工具应提示未启用；load_skill 后成功返回挑选项
+            self.assertIn("尚未启用", tool_outputs[2])
+            self.assertIn("已为你解锁专属工具：roll_or_pick", tool_outputs[3])
+            self.assertTrue("火锅" in tool_outputs[4] or "烧烤" in tool_outputs[4])
+        finally:
+            await app.stop()
+
+    async def test_observed_only_memory_consolidation_and_example_config(self) -> None:
+        """验证“所见即所记”后台记忆巩固，并校验 config.example.toml 可正常加载。"""
+        from katbot.config import load_config
+
+        example_cfg = load_config(self._repo_root / "config.example.toml")
+        self.assertEqual(example_cfg.bot.name, "Kat")
+        self.assertEqual(example_cfg.horizon.handoff_tail_count, 8)
+        self.assertEqual(example_cfg.llm.models_file, "models.toml")
+        self.assertEqual(example_cfg.prompts.base_pack, "Basic")
+        self.assertEqual(example_cfg.prompts.pack, "Basic")
+        self.assertEqual(example_cfg.prompts.system, "system.md")
+
+        # 验证独立 models.toml 源加载与角色引用解析
+        tmp_cfg_dir = self._tmp_dir / "cfg_split"
+        tmp_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (tmp_cfg_dir / "models.toml").write_text(
+            '[sources.test_hub]\napi_base = "https://example.invalid/v1"\napi_key = "sk-test-local"\n',
+            encoding="utf-8",
+        )
+        (tmp_cfg_dir / "config.toml").write_text(
+            '[llm]\nmodels_file = "models.toml"\n'
+            '[llm.main]\nsource = "test_hub"\nmodel = "qwen3.8-flash"\n'
+            '[llm.skim]\nsource = "test_hub"\nmodel = "deepseek-v4.1-flash"\n',
+            encoding="utf-8",
+        )
+        split_cfg = load_config(tmp_cfg_dir / "config.toml")
+        self.assertEqual(split_cfg.llm.route("main").api_base, "https://example.invalid/v1")
+        self.assertEqual(split_cfg.llm.route("main").api_key, "sk-test-local")
+        self.assertEqual(split_cfg.llm.route("skim").model, "deepseek-v4.1-flash")
+
+        llm = MockLLMClient(
+            scripted_responses=[
+                LLMResponse(tool_calls=[ToolCall("o1", "open_chat", {"chat_id": "group:6006"})]),
+                LLMResponse(
+                    tool_calls=[ToolCall("o2", "close_session", {"short_term_memo": "只看了最新几句"})]
+                ),
+            ]
+        )
+        cfg = make_test_config(self._tmp_dir / 'obs_cfg')
+        cfg.data_dir = self._tmp_dir
+        cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "realtime"
+        cfg.horizon.open_chat_latest_count = 3
+        cfg.horizon.wake_preview_enabled = False
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=llm, capabilities=[FunDiceCapability()])
+        try:
+            # 灌入 10 条消息：前 7 条机器人不会看到，只看最后 3 条
+            for i in range(1, 11):
+                await transport.inject_message(
+                    chat_id="group:6006",
+                    chat_name="所见即所记测试群",
+                    sender_id="u1",
+                    sender_name="阿明",
+                    content=f"消息内容_{i:02d}",
+                )
+
+            await app.trigger_manual_wake()
+            await app.bus.wait_background_tasks(timeout=3.0)
+
+            mem_calls = [c for c in llm.call_history if c["role"] == "memory"]
+            self.assertEqual(len(mem_calls), 1)
+            mem_prompt = mem_calls[0]["messages"][1]["content"]
+            # 只有机器人实际看过的第 08、09、10 条被送进后台巩固，前 7 条绝不偷看
+            self.assertIn("消息内容_10", mem_prompt)
+            self.assertIn("消息内容_08", mem_prompt)
+            self.assertNotIn("消息内容_01", mem_prompt)
+            self.assertNotIn("消息内容_05", mem_prompt)
+        finally:
+            await app.stop()
+
+    async def test_embedding_hybrid_rrf_recall_and_graceful_fallback(self) -> None:
+        """验证 Embedding float32 BLOB 落库、无字面重合的语义召回(RRF)以及接口异常时静默降级为纯 FTS5。"""
+
+        def fake_embed(texts: list[str]) -> list[list[float]]:
+            vecs: list[list[float]] = []
+            for t in texts:
+                if any(k in t for k in ("怕冷", "羽绒服", "冬天", "保暖")):
+                    vecs.append([1.0, 0.0, 0.0])
+                elif any(k in t for k in ("游戏", "显卡", "开黑")):
+                    vecs.append([0.0, 1.0, 0.0])
+                else:
+                    vecs.append([0.0, 0.0, 1.0])
+            return vecs
+
+        llm = MockLLMClient(embed_fn=fake_embed)
+        app, _transport = self._build_app(llm)
+        try:
+            await app.memory.anote_impression(
+                content="阿明特别怕冷，天一凉就裹羽绒服",
+                scope_type="user",
+                scope_id="2001",
+                keywords="阿明 羽绒服",
+                importance=0.8,
+            )
+            await app.memory.anote_impression(
+                content="老王刚换了新显卡准备周末开黑",
+                scope_type="user",
+                scope_id="2002",
+                keywords="老王 显卡",
+                importance=0.8,
+            )
+
+            # 1. 查询词“冬天保暖习惯”与原文“怕冷/羽绒服”完全零字面重合，全靠 Embedding 语义召回！
+            hits = await app.memory.recall("冬天保暖习惯", top_k=2)
+            self.assertTrue(len(hits) >= 1)
+            self.assertIn("羽绒服", hits[0].content)
+
+            # 2. 模拟 Embedding 接口突发故障抛错 -> 应静默降级为纯 FTS5，不抛异常且仍可召回字面匹配
+            def broken_embed(_texts: list[str]) -> list[list[float]]:
+                raise RuntimeError("embedding api timeout")
+
+            llm._embed_fn = broken_embed
+            fallback_hits = await app.memory.recall("老王 显卡", top_k=2)
+            self.assertEqual(len(fallback_hits), 1)
+            self.assertIn("新显卡", fallback_hits[0].content)
+        finally:
+            await app.stop()
+
+    async def test_3_cjk_fts5_blindspot_fix_two_stage_mem0_and_speaker_attribution(self) -> None:
+        """验证 CJK FTS5 长查询修复、两阶段 Mem0 精确去重更新（UPDATE 而非重复 ADD）与 note_impression 群友归属。"""
+
+        class _TwoStageLLM(BaseLLMClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mem_calls: list[list[dict[str, Any]]] = []
+
+            async def chat(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                role: str = "main",
+                temperature: float | None = None,
+                max_tokens: int | None = None,
+            ) -> LLMResponse:
+                self.mem_calls.append(messages)
+                if len(self.mem_calls) == 1:
+                    # 阶段一：抽出候选原子事实
+                    return LLMResponse(
+                        content=json.dumps(
+                            {
+                                "candidates": [
+                                    {
+                                        "scope_type": "user",
+                                        "scope_id": "u_wang",
+                                        "category": "preference",
+                                        "content": "小王现在改喝冰美式了，不喝拿铁了",
+                                        "keywords": "小王 冰美式 拿铁 咖啡",
+                                        "importance": 0.8,
+                                        "confidence": 0.9,
+                                    }
+                                ],
+                                "profile_updates": [],
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                # 阶段二：看到逐条检索到的旧记忆 id -> 精确 UPDATE
+                user_txt = messages[1]["content"]
+                assert "小王喜欢喝拿铁咖啡" in user_txt, f"stage2 missing old memory: {user_txt}"
+                # 提取旧记忆 id
+                import re
+
+                m_id = re.search(r"id=(\d+)", user_txt)
+                assert m_id is not None
+                old_id = int(m_id.group(1))
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "operations": [
+                                {
+                                    "action": "UPDATE",
+                                    "target_id": old_id,
+                                    "scope_type": "user",
+                                    "scope_id": "u_wang",
+                                    "category": "preference",
+                                    "content": "小王以前爱喝拿铁，现在改喝冰美式了",
+                                    "keywords": "小王 冰美式 拿铁 咖啡",
+                                    "importance": 0.85,
+                                    "confidence": 0.92,
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        cfg = make_test_config(self._tmp_dir / 'fts_t3', background_consolidation=True)
+        cfg.memory.consolidation_schedule = "realtime"
+        cfg.memory.consolidation_two_stage = True
+        llm = _TwoStageLLM()
+        app = KatBotApp(cfg, transport=MockTransport(), llm=llm, capabilities=[])
+        try:
+            app.state.people.observe_sender("u_wang", "小王")
+
+            # 1. 验证 note_impression(about_nickname="小王") 自动归属到 user:u_wang
+            ctx = ToolExecutionContext(session_id="s_mem", focus_chat_id="group:800", focus_chat_type="group")
+            await app.broker.execute(
+                "note_impression",
+                {
+                    "content": "小王喜欢喝拿铁咖啡",
+                    "about_nickname": "小王",
+                    "category": "preference",
+                    "keywords": "拿铁 咖啡",
+                },
+                ctx,
+            )
+            mems_init = app.db.list_active_memories(limit=10)
+            self.assertEqual(len(mems_init), 1)
+            self.assertEqual(mems_init[0].scope_type, "user")
+            self.assertEqual(mems_init[0].scope_id, "u_wang")
+
+            # 2. 验证 CJK FTS5 盲区修复：长段落尾部第 25+ 汉字处的关键词依然能召回
+            long_query = "今天中午大家聊了天气预报和周末出游安排以及各种无关琐事之后突然提起拿铁咖啡"
+            fts_hits = app.db.search_memories_fts(long_query, limit=5)
+            self.assertGreaterEqual(len(fts_hits), 1)
+            self.assertEqual(fts_hits[0][0].id, mems_init[0].id)
+
+            # 3. 触发两阶段 Mem0 巩固 -> 应更新原记忆而非重复 ADD 出第二条
+            msg = app.db.append_message(
+                Message(
+                    chat_id="group:800",
+                    chat_type="group",
+                    sender_id="u_wang",
+                    sender_name="小王",
+                    content="最近戒奶了，改成天天喝冰美式",
+                ),
+                chat_name="咖啡群",
+            )
+            ev = SessionClosedEvent(
+                session_id="s_mem",
+                started_at=time.time() - 10,
+                ended_at=time.time(),
+                close_reason="model_closed",
+                observed_spans=[ObservedSpan("group:800", "group", msg.seq, msg.seq)],
+                short_term_memo="小王说改喝冰美式了",
+            )
+            res = await app.state.long_term.handle_session_closed(ev)
+            self.assertEqual(len(llm.mem_calls), 2)
+            self.assertEqual(res["applied"], 1)
+            mems_after = app.db.list_active_memories(limit=10)
+            self.assertEqual(len(mems_after), 1)
+            self.assertIn("冰美式", mems_after[0].content)
+        finally:
+            await app.stop()
+
+    async def test_4_consolidation_passes_existing_impressions_and_parses_people_tags(self) -> None:
+        """验证后台巩固会把本轮发言人已有印象传给整理 LLM（防盲目覆写），并解析 candidates.people 多人物标签。"""
+
+        class _ConsolidationProbeLLM(BaseLLMClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.captured_user_prompts: list[str] = []
+
+            async def chat(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                role: str = "main",
+                temperature: float | None = None,
+                max_tokens: int | None = None,
+                enable_thinking: bool | None = None,
+                usage_meta: dict[str, Any] | None = None,
+            ) -> LLMResponse:
+                self.captured_user_prompts.append(str(messages[-1]["content"]))
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "candidates": [
+                                {
+                                    "scope_type": "group",
+                                    "scope_id": "400",
+                                    "people": ["阿林", "6002"],
+                                    "category": "relation",
+                                    "content": "阿林和老周是大学舍友，经常互相吐槽",
+                                    "keywords": "阿林 老周 舍友",
+                                    "importance": 0.78,
+                                    "confidence": 0.9,
+                                }
+                            ],
+                            "profile_updates": [
+                                {
+                                    "user_id": "6001",
+                                    "nickname": "阿林",
+                                    "impression": "爱喝冰美式的熬夜党，也是老周的大学舍友",
+                                    "familiarity": "熟络",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        cfg = make_test_config(self._tmp_dir / 'tags_t4')
+        cfg.memory.enable_background_consolidation = True
+        cfg.memory.consolidation_schedule = "realtime"
+        probe_llm = _ConsolidationProbeLLM()
+        transport = MockTransport()
+        app = KatBotApp(cfg, transport=transport, llm=probe_llm, capabilities=[])
+        try:
+            app.state.people.observe_sender("6001", "阿林", raw_nickname="阿林", chat_id="group:400", chat_name="老友群")
+            app.state.people.observe_sender("6002", "老周", raw_nickname="老周", chat_id="group:400", chat_name="老友群")
+            app.state.people.update_impression("6001", impression="爱喝冰美式的熬夜党", familiarity="眼熟")
+
+            await transport.inject_message(
+                chat_id="group:400",
+                chat_name="老友群",
+                sender_id="6001",
+                sender_name="阿林",
+                content="我和老周大学当了四年舍友",
+                raw={"sender": {"nickname": "阿林"}},
+            )
+            await transport.inject_message(
+                chat_id="group:400",
+                chat_name="老友群",
+                sender_id="6002",
+                sender_name="老周",
+                content="别提了天天听你敲机械键盘",
+                raw={"sender": {"nickname": "老周"}},
+            )
+
+            latest = app.db.get_latest_messages("group:400", 5)
+            ev = SessionClosedEvent(
+                session_id="sess_cons",
+                started_at=time.time() - 5,
+                ended_at=time.time(),
+                close_reason="close_session",
+                observed_spans=[
+                    ObservedSpan("group:400", "group", latest[0].seq, latest[-1].seq, mode="verbatim")
+                ],
+                short_term_memo="听阿林和老周聊大学舍友趣事",
+                focus_chat_id="group:400",
+            )
+            await app.state.handle_session_closed(ev)
+
+            # 1. 验证传给巩固 LLM 的 Prompt 包含旧印象（增量融合依据）
+            self.assertEqual(len(probe_llm.captured_user_prompts), 1)
+            self.assertIn("爱喝冰美式的熬夜党", probe_llm.captured_user_prompts[0])
+            self.assertIn("增量融合", probe_llm.captured_user_prompts[0])
+
+            # 2. 验证合并后画像生效且长期记忆挂载双人物标签 (6001 & 6002)
+            p_lin = app.db.get_user_profile("6001")
+            self.assertIn("冰美式", p_lin.impression)
+            self.assertIn("舍友", p_lin.impression)
+            mems_lin = app.db.list_memories_by_person("6001")
+            mems_zhou = app.db.list_memories_by_person("6002")
+            self.assertEqual(len(mems_lin), 1)
+            self.assertEqual(mems_lin[0].id, mems_zhou[0].id)
+            self.assertEqual(set(mems_lin[0].person_ids), {"6001", "6002"})
+        finally:
+            await app.stop()
+
+    def test_p1_8_decay_asc_ttl_and_fts_trigger(self) -> None:
+        cfg = make_test_config(self._tmp_dir / "p1_8")
+        db = KatBotDB(cfg.db_path)
+        try:
+            trig = db._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_au'"
+            ).fetchone()
+            self.assertIsNotNone(trig)
+            self.assertIn("UPDATE OF search_tokens", str(trig["sql"]))
+
+            now = time.time()
+            # 1 expired TTL memory
+            exp_mem = db.add_memory(
+                MemoryItem(
+                    scope_type="self",
+                    scope_id="global",
+                    content="已过期的临时感冒记录",
+                    importance=0.9,
+                    created_at=now - 86400,
+                    last_accessed_at=now,
+                    expires_at=now - 10.0,
+                )
+            )
+            # 1 very old decayed memory
+            old_mem = db.add_memory(
+                MemoryItem(
+                    scope_type="self",
+                    scope_id="global",
+                    category="episode",
+                    content="很久以前忘记的小事",
+                    importance=0.2,
+                    created_at=now - 200 * 86400,
+                    last_accessed_at=now - 200 * 86400,
+                )
+            )
+            # 1 fresh memory
+            fresh_mem = db.add_memory(
+                MemoryItem(
+                    scope_type="self",
+                    scope_id="global",
+                    content="今天刚记住的重要事情",
+                    importance=0.9,
+                    created_at=now,
+                    last_accessed_at=now,
+                )
+            )
+            ltm = LongTermMemoryState(db, MockLLMClient(), cfg.memory, cfg.horizon)
+            archived_cnt = ltm.run_decay_maintenance()
+            self.assertEqual(archived_cnt, 2)
+
+            rows = {m.id: m.status for m, _ in db.list_memories_with_embeddings(status="all")}
+            self.assertEqual(rows[exp_mem.id], "archived")
+            self.assertEqual(rows[old_mem.id], "archived")
+            self.assertEqual(rows[fresh_mem.id], "active")
+        finally:
+            db.close()
+
+    async def test_p1_10_consolidation_hardening(self) -> None:
+        # 1. _extract_json handles fenced markdown + extra text
+        raw_fenced = (
+            '好的，这是提取结果：\n```json\n{"operations": [{"action": "ADD", "content": "测试"}], "profile_updates": []}\n```\n'
+            "注意：{这里有无关花括号}"
+        )
+        parsed = _extract_json(raw_fenced)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(len(parsed["operations"]), 1)
+
+        tmp = self._tmp_dir / "p1_10"
+        cfg = make_test_config(tmp)
+        db = KatBotDB(cfg.db_path)
+        try:
+            m1 = db.append_message(
+                Message(chat_id="group:1", chat_type="group", sender_id="u1", sender_name="小明", content="我爱喝拿铁"),
+                chat_name="咖啡群",
+            )
+
+            class _FlakyLLM(MockLLMClient):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.calls = 0
+
+                async def chat(self, *args: Any, **kwargs: Any) -> LLMResponse:
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise RuntimeError("temporary 503")
+                    return LLMResponse(
+                        content=json.dumps(
+                            {
+                                "operations": [
+                                    {"action": "ADD", "content": "坏条目", "importance": "not-a-float"},
+                                    {"action": "ADD", "content": "小明爱喝拿铁", "importance": 0.8},
+                                ],
+                                "profile_updates": [],
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+
+            cfg.memory.enable_background_consolidation = True
+            cfg.memory.consolidation_schedule = "realtime"
+            flaky = _FlakyLLM()
+            ltm = LongTermMemoryState(db, flaky, cfg.memory, cfg.horizon)
+            ev = SessionClosedEvent(
+                session_id="s1",
+                started_at=time.time() - 5,
+                ended_at=time.time(),
+                close_reason="model_closed",
+                observed_spans=[
+                    ObservedSpan(chat_id="group:1", chat_type="group", start_seq=m1.seq, end_seq=m1.seq)
+                ],
+                short_term_memo="聊咖啡",
+            )
+
+            # First call fails -> spans MUST remain in _deferred_spans!
+            res1 = await ltm.handle_session_closed(ev, consolidation_mode="normal")
+            self.assertEqual(res1["applied"], 0)
+            self.assertEqual(len(ltm._deferred_spans), 1)
+
+            # Second call succeeds -> retries deferred span, skips malformed op, saves valid op!
+            ev2 = SessionClosedEvent(
+                session_id="s2",
+                started_at=time.time(),
+                ended_at=time.time(),
+                close_reason="model_closed",
+                observed_spans=[],
+            )
+            res2 = await ltm.handle_session_closed(ev2, consolidation_mode="normal")
+            self.assertEqual(res2["applied"], 1)
+            self.assertEqual(len(ltm._deferred_spans), 0)
+            mems = db.list_active_memories(limit=10)
+            self.assertEqual(len(mems), 1)
+            self.assertEqual(mems[0].content, "小明爱喝拿铁")
+        finally:
+            db.close()
 
 if __name__ == "__main__":
     unittest.main()

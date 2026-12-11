@@ -1249,6 +1249,8 @@ class WebUIServer:
                     "target_active_bout_minutes": app.cfg.energy.target_active_bout_minutes,
                     "evening_activity_weight": app.cfg.energy.evening_activity_weight,
                     "morning_activity_weight": app.cfg.energy.morning_activity_weight,
+                    "auto_activity_weights": app.cfg.energy.auto_activity_weights,
+                    "activity_learn_days": app.cfg.energy.activity_learn_days,
                     "auto_weights_from_pricing": app.cfg.energy.auto_weights_from_pricing,
                     "prompt_weight": app.cfg.energy.prompt_weight,
                     "cached_weight": app.cfg.energy.cached_weight,
@@ -1883,6 +1885,58 @@ class WebUIServer:
         }
         st = planner._load_runtime_state(now)
         cur_bout = planner._parse_bout(st["bout"])
+        from ..state.planner import (
+            diurnal_hour_weight,
+            learn_diurnal_hourly_weights,
+            learn_weekday_weights,
+        )
+
+        sim_learn_days = max(3, min(60, int(getattr(sim_cfg.energy, "activity_learn_days", 14) or 14)))
+        sim_morn_w = float(getattr(sim_cfg.energy, "morning_activity_weight", 0.65) or 0.65)
+        sim_even_w = float(getattr(sim_cfg.energy, "evening_activity_weight", 1.60) or 1.60)
+        if bool(getattr(sim_cfg.energy, "auto_activity_weights", True)):
+            raw_act = app.db.get_message_activity_profile(now - sim_learn_days * 86400.0, until_ts=now)
+            sim_hourly_w, sim_hr_blend, sim_awake_msgs = learn_diurnal_hourly_weights(
+                hourly_counts=raw_act.get("hourly_counts"),
+                rhythm_cfg=sim_cfg.rhythm,
+                morning_weight=sim_morn_w,
+                evening_weight=sim_even_w,
+            )
+            sim_wd_w, sim_wd_blend = learn_weekday_weights(
+                energy_cfg=sim_cfg.energy,
+                weekday_totals=raw_act.get("weekday_totals"),
+                weekday_days=raw_act.get("weekday_days"),
+            )
+            sim_act_profile = {
+                "auto_enabled": True,
+                "source": "learned" if (sim_hr_blend > 0.0 or sim_wd_blend > 0.0) else "prior",
+                "learn_days": sim_learn_days,
+                "total_messages": int(raw_act.get("total_messages") or 0),
+                "awake_messages": sim_awake_msgs,
+                "distinct_days": int(raw_act.get("distinct_days") or 0),
+                "hourly_blend": sim_hr_blend,
+                "weekday_blend": sim_wd_blend,
+                "hourly_weights": sim_hourly_w,
+                "weekday_weights": sim_wd_w,
+            }
+            eff_sim_hourly = sim_hourly_w if sim_hr_blend > 0.0 else None
+            eff_sim_wd = sim_wd_w if sim_wd_blend > 0.0 else None
+        else:
+            sim_act_profile = {
+                "auto_enabled": False,
+                "source": "prior",
+                "learn_days": sim_learn_days,
+                "total_messages": 0,
+                "distinct_days": 0,
+                "hourly_blend": 0.0,
+                "weekday_blend": 0.0,
+                "hourly_weights": [
+                    round(diurnal_hour_weight(h, morning_weight=sim_morn_w, evening_weight=sim_even_w), 3)
+                    for h in range(24)
+                ],
+            }
+            eff_sim_hourly = None
+            eff_sim_wd = None
 
         live_plan = solve_rhythm_plan_stateless(
             now=now,
@@ -1903,6 +1957,9 @@ class WebUIServer:
             stored_next_active_at=0.0,
             recompute_next_window=True,
             effective_weights=eff_weights,
+            hourly_weights=eff_sim_hourly,
+            learned_weekday_weights=eff_sim_wd,
+            activity_profile=sim_act_profile,
         )
 
         # 同时推演一个「标准完整白昼（月初工作日 / 周末清晨起点）」基准，方便用户在深夜调参时直观看到全日效果
@@ -1926,6 +1983,9 @@ class WebUIServer:
             rates=rates,
             recompute_next_window=True,
             effective_weights=eff_weights,
+            hourly_weights=eff_sim_hourly,
+            learned_weekday_weights=eff_sim_wd,
+            activity_profile=sim_act_profile,
         )
         weekend_full = solve_rhythm_plan_stateless(
             now=wknd_dt.timestamp(),
@@ -1945,6 +2005,9 @@ class WebUIServer:
             rates=rates,
             recompute_next_window=True,
             effective_weights=eff_weights,
+            hourly_weights=eff_sim_hourly,
+            learned_weekday_weights=eff_sim_wd,
+            activity_profile=sim_act_profile,
         )
         unit_ref = sim_cfg.llm.estimate_effective_tokens_cost(1_000_000, sim_cfg.energy, role="main")
         return {

@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from katbot import __version__
 from katbot.app import KatBotApp
 from katbot.config import KatBotConfig
 from katbot.llm.base import BaseLLMClient, LLMResponse, ToolCall
@@ -59,17 +58,13 @@ class _ScriptedLLM(BaseLLMClient):
         return self._steps[idx]
 
 
-class TestV1120SessionPolicy(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="katbot_v1120_"))
-        self._repo_root = Path(__file__).resolve().parent.parent
+from tests.helpers import AsyncTestCase
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+class SessionPolicyTests(AsyncTestCase):
 
     async def test_1_version_and_unified_policy_matrix_all_wake_reasons(self) -> None:
-        """验证版本号为 1.13.0，且全部 8 种 WakeReason 在 RESTING/ACTIVE 下都共享统一能力与视野。"""
-        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (0, 13, 0))
+        """验证全部 8 种 WakeReason 在 RESTING/ACTIVE 下共享统一能力与视野。"""
         cfg = _make_v1120_config(self._tmp_dir / "t1", self._repo_root)
         app = KatBotApp(cfg, transport=MockTransport(), llm=_ScriptedLLM([LLMResponse()]), capabilities=[])
         try:
