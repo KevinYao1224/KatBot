@@ -1,3 +1,0 @@
-name = "SleepyCat"
-description = "示例人格扩展包：佛系潜水猫，仅覆写 persona/identity.md，其余五层与子代理自动继承 Basic"
-extends = "Basic"

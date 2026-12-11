@@ -1,2 +1,0 @@
-name = "Basic"
-description = "基础提示词包：五层职责正交划分（persona / harness / tools / state / context）+ subagents"

@@ -1,9 +1,14 @@
+# Python artifacts
 __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.pytest_cache/
+
+# Local private workspace (secrets, personal configs/prompts, staging, snapshots)
+local/
+
+# Legacy/root secret & runtime safety guards
 data/
 config.toml
 models.toml
-.pytest_cache/
-tests/_tmp_test_data/
